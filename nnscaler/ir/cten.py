@@ -651,6 +651,17 @@ class ValueTrack:
     # None: unknown dependencies
     # []: no dependencies
     deps: Optional[list[int]] = None
+    # Whether the value is declared dynamic by a graph input:
+    # a tensor dim marked by `mark_dynamic`, or a non-tensor graph input.
+    # Such a value always stays dynamic,
+    # even when it is found equivalent to a constant (see ValueTracker).
+    is_dynamic_input: bool = False
+    # (coef, value_ids): the value is exactly `coef` times the product of the values of these tracks
+    # (an id appears once per factor), e.g. a dim merged from (b, s, 4) by a view is (4, (b, s)).
+    # None if it is not known as such a product.
+    # Only dependencies tell that a value is derived from others, but not how,
+    # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
+    factors: Optional[tuple[int, tuple[int, ...]]] = None
 
     def with_no_dep(self) -> 'ValueTrack':
         """
@@ -695,6 +706,9 @@ class ValueTrack:
             self.deps = list(set(self.deps))
 
         self.is_constant = self.is_constant and other.is_constant
+        self.is_dynamic_input = self.is_dynamic_input or other.is_dynamic_input
+        if self.factors is None:
+            self.factors = other.factors
         return self
 
     @classmethod
@@ -712,6 +726,7 @@ class ValueTrack:
         Mark this ValueTrack as graph input, which should be not constant and have no dependencies.
         """
         self.is_constant = False
+        self.is_dynamic_input = True
         self.deps = []
         return self
 
@@ -993,6 +1008,7 @@ class IR:
 
                 for dyn_idx in get_dynamic(obj):
                     tensor.dim_tracks[dyn_idx].is_constant = False
+                    tensor.dim_tracks[dyn_idx].is_dynamic_input = True
 
                 if tosub:
                     tensor = tensor.tosub()

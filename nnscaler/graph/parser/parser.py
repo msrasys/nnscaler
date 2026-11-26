@@ -393,8 +393,16 @@ class FxModuleParser:
                     assert ir_node.output(i).shape == vals[i].shape, f'Expect shape {ir_node.output(i).shape} for output {i}, but got {vals[i].shape}'
                     # We need to copy dim tracks
                     # As we will use frame version as node output, instead of the placeholder created in function.py
+                    new_dim_tracks = list(vals[i].dim_tracks)
                     for dim in range(len(vals[i].shape)):
-                        vals[i].dim_tracks[dim].merge(ir_node.output(i).dim_tracks[dim])
+                        ir_dt = ir_node.output(i).dim_tracks[dim]
+                        if self.value_tracker.is_tracked(ir_dt.value_id):
+                            # Preserve identity when an op (e.g. CubeArange, Expand) explicitly reuses
+                            # an already-tracked ValueTrack from its inputs.
+                            new_dim_tracks[dim] = ir_dt
+                        else:
+                            new_dim_tracks[dim].merge(ir_dt)
+                    vals[i].dim_tracks = new_dim_tracks
                 ir_node.set_output(i, vals[i])
             elif isinstance(ir_node.output(i), IRObject) and ir_node.output(i).is_value_missing():
                 # output is IRObject with missing value

@@ -59,8 +59,9 @@ def test_Randn():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == ' -> 2 3 4'
 
     assert op.output(0).dim_tracks[0].deps == []
-    assert op.output(0).dim_tracks[1].deps == [op.kwargs['size'][1].value_track.value_id]
-    assert op.output(0).dim_tracks[2].deps == [op.kwargs['size'][2].value_track.value_id]
+    # a dim given by a size entry has exactly its length, so it shares the track
+    assert op.output(0).dim_tracks[1] is op.kwargs['size'][1].value_track
+    assert op.output(0).dim_tracks[2] is op.kwargs['size'][2].value_track
 
 
 def test_Eye():
@@ -77,12 +78,21 @@ def test_Eye():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == ' -> 3^ 4^'
 
 
+def _partition_expand(in_shape, out_shape, *size, dim):
+    """Partition an expand op along input `dim` into 2 and return the sub-op size kwargs."""
+    op = F.Expand(IRFullTensor(in_shape).tosub(), *size)
+    op.set_output(0, IRFullTensor(out_shape).tosub())
+    return [sub.kwargs['size'] for sub in op.algorithm('dim').instantiate(idx=0, dim=dim, num=2)]
+
+
 def test_Expand():
     inp = IRTensor([10, 1])
     out = IRTensor([10, 2])
     op = F.Expand(inp, 10, 2)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b^ -> a 2'
-    assert op.kwargs['size'] == [-1, 2]
+    # size arguments are kept as given; only a partitioned dim is rewritten to -1
+    assert op.kwargs['size'] == [10, 2]
+    assert _partition_expand([10, 1], [10, 2], 10, 2, dim=0) == [[-1, 2]] * 2
 
     op.new([inp], [out], size=[10, 2])
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b^ -> a 2'
@@ -112,18 +122,26 @@ def test_Expand():
     assert_anno(F.Expand(inp, o((10, 2))),  'a^ b^ -> 10 2')
 
     op = F.Expand(inp, o(10), o(2))
-    assert_anno(op,  'a^ b^ -> 10 2')
+    assert_anno(op,  'a b^ -> a 2')
     assert op.kwargs['size'][0].value == 10
     assert op.kwargs['size'][1].value == 2
+    for size in _partition_expand([10, 1], [10, 2], o(10), o(2), dim=0):
+        assert size[0] == -1
+        assert size[1].value == 2
 
     op = F.Expand(inp, o(10), o(-1))
-    assert_anno(op,  'a^ b^ -> 10 b^')
+    assert_anno(op,  'a b -> a b')
+    assert [s.value for s in op.kwargs['size']] == [10, -1]
+
+    op = F.Expand(inp, o(10), IRObject(value=-1, is_constant=False))
+    assert_anno(op,  'a b^ -> a b^')
     assert op.kwargs['size'][0].value == 10
     assert op.kwargs['size'][1].value == -1
 
     op = F.Expand(inp, 10, 10, 2)
     assert_anno(op, 'b c^ -> 10 b 2')
-    assert op.kwargs['size'] == [10, -1, 2]
+    assert op.kwargs['size'] == [10, 10, 2]
+    assert _partition_expand([10, 1], [10, 10, 2], 10, 10, 2, dim=0) == [[10, -1, 2]] * 2
 
 
 def test_variadic_extraction():
@@ -197,8 +215,12 @@ def test_Repeat():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'b^ -> 4 (2 b^)'
 
     inp = IRTensor([3])
+    # Constant IRObject(1) does not block partitioning; dynamic IRObject(1) does.
     op = F.Repeat(inp, (4, o(1)))
-    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'b^ -> 4 b^'
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'b -> 4 b'
+
+    op = F.Repeat(inp, (4, IRObject(value=1, is_constant=False)))
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'b^ -> 4 ?'
 
     inp = IRTensor([3, 2])
     op = F.Repeat(inp, (4, o(2)))
@@ -210,7 +232,7 @@ def test_Repeat():
 
     inp = IRTensor([3, 2])
     op = F.Repeat(inp, 4, 2, o(1), 2)
-    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'c^ d^ -> 4 2 c^ (2 d^)'
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'c d^ -> 4 2 c (2 d^)'
 
     inp = IRTensor([3, 2])
     with pytest.raises(ValueError):
@@ -227,8 +249,10 @@ def test_Topk():
 def test_Nonzero():
     op = F.Nonzero(IRTensor([3, 4, 5]), as_tuple=True)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^ -> ?, ?, ?'
+    # only the number of nonzero elements is unknown
     op = F.Nonzero(IRTensor([3, 4, 5]), as_tuple=False)
-    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^ -> ?'
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^ -> ? 3'
+    assert op.data_dependent_shape
 
 
 def test_Where():
@@ -317,17 +341,86 @@ def test_GetItem():
     op = F.GetItem(IRTensor([3, 4, 2]), [slice(None), IRTensor([3, 5], dtype=torch.int64)])
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b^ c, ?, d e -> a d e c'
     op = F.GetItem(IRTensor([3, 4, 2]), [slice(None), IRTensor([4, 2], dtype=torch.bool)])
-    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^, ?, d^ e^ -> ?'
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^, ?, d^ e^ -> a^ ?'
+    # a single bool mask keeps the dims after it partitionable
+    op = F.GetItem(IRTensor([3, 4, 2]), IRTensor([3, 4], dtype=torch.bool))
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c, d^ e^ -> ? c'
 
-    # obj is IRObject
+
+def test_irobject_args_constant_folding_false():
+    def T(*shape, dtype=torch.float32):
+        return IRFullTensor(shape, dtype=dtype).tosub()
+
+    def O(val):
+        return IRObject(value=val, is_constant=False)
+
+    def C(val):
+        return IRObject(value=val, is_constant=True)
+
+    # Representative ops across dim/dtype/mode/silent-branch/structured-arg categories.
+    pairs = [
+        (F.Softmax(T(2, 4), dim=O(-1)), F.Softmax(T(2, 4), dim=-1)),
+        (F.Sum(T(2, 4), dim=O((0, 1)), keepdim=O(False)), F.Sum(T(2, 4), dim=(0, 1), keepdim=False)),
+        (F.Mean(T(2, 4), dim=O(1), keepdim=O(True)), F.Mean(T(2, 4), dim=1, keepdim=True)),
+        (F.Norm(T(2, 4), dim=O(1), keepdim=O(True)), F.Norm(T(2, 4), dim=1, keepdim=True)),
+        (F.TorchAny(T(2, 4), dim=O(1), keepdim=O(False)), F.TorchAny(T(2, 4), dim=1, keepdim=False)),
+        (F.Transpose(T(2, 4), O(0), O(1)), F.Transpose(T(2, 4), 0, 1)),
+        (F.Permute(T(2, 3, 4), O((2, 0, 1))), F.Permute(T(2, 3, 4), (2, 0, 1))),
+        (F.Squeeze(T(2, 1, 4), dim=O(1)), F.Squeeze(T(2, 1, 4), dim=1)),
+        (F.Unsqueeze(T(2, 4), dim=O(-1)), F.Unsqueeze(T(2, 4), dim=-1)),
+        (F.Cat([T(2, 4), T(2, 4)], dim=O(1)), F.Cat([T(2, 4), T(2, 4)], dim=1)),
+        (F.Stack([T(2, 4), T(2, 4)], dim=O(1)), F.Stack([T(2, 4), T(2, 4)], dim=1)),
+        (F.Chunk(T(2, 4), O(2), dim=O(1)), F.Chunk(T(2, 4), 2, dim=1)),
+        (F.Split(T(2, 4), C(2), dim=O(1)), F.Split(T(2, 4), 2, dim=1)),
+        # dynamic size arguments change output lengths (see test_value_tracker.py), so size arguments are constant here
+        (F.Topk(T(2, 4), C(2), dim=O(1)), F.Topk(T(2, 4), 2, dim=1)),
+        (F.Flatten(T(2, 3, 4), O(1), O(-1)), F.Flatten(T(2, 3, 4), 1, -1)),
+        (F.LayerNorm(T(2, 4), O((4,)), T(4), T(4)), F.LayerNorm(T(2, 4), (4,), T(4), T(4))),
+        (F.Pad(T(2, 4), C((1, 1)), mode=O('constant'), value=O(0.0)),
+         F.Pad(T(2, 4), (1, 1), mode='constant', value=0.0)),
+        (F.FullSlice(T(2, 4), O(0)), F.FullSlice(T(2, 4), 0)),
+        (F.FullSlice(T(2, 4), C(slice(0, 2))), F.FullSlice(T(2, 4), slice(0, 2))),
+        (F.Zeros(O((2, 4)), dtype=O(torch.float32)), F.Zeros((2, 4), dtype=torch.float32)),
+        (F.FullLike(T(2, 4), O(1.0), dtype=O(torch.float32)), F.FullLike(T(2, 4), 1.0, dtype=torch.float32)),
+        (F.Arange(O(0), O(8), O(2), dtype=O(torch.int64)), F.Arange(0, 8, 2, dtype=torch.int64)),
+        (F.Div(T(2, 4), O(2.0), rounding_mode=O('floor')), F.Div(T(2, 4), 2.0, rounding_mode='floor')),
+        (F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=O(0), max_norm=O(None), norm_type=O(2.0), scale_grad_by_freq=O(False), sparse=O(False)),
+         F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=0)),
+        (F.Unfold(T(1, 3, 8, 8), C(3), C(1), C(0), C(1)), F.Unfold(T(1, 3, 8, 8), 3, 1, 0, 1)),
+        (F.IndexSelect(T(2, 4), O(1), T(2, dtype=torch.long)), F.IndexSelect(T(2, 4), 1, T(2, dtype=torch.long))),
+        # Silent branch bugs previously caused mismatched annotations.
+        (F.Nonzero(T(2, 4), as_tuple=O(False)), F.Nonzero(T(2, 4), as_tuple=False)),
+        (F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none')),
+         F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction='none')),
+        (F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)),
+         F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=False)),
+    ]
+    for op_ir, op_ref in pairs:
+        assert str(op_ir.anno) == str(op_ref.anno)
+
+    # Non-IRDimops ops with IRObject arguments.
+    sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')
+    assert isinstance(sz.output(0), IRObject) and sz.output(0).value == 4
+    ga = F.GetAttr(IRFullTensor((2, 4)), O('shape'), signature='builtins.getattr')
+    assert isinstance(ga.output(0), tuple) and len(ga.output(0)) == 2
+    assert F.FInfo(O(torch.float32)) == torch.finfo(torch.float32)
+
+
+    # obj is IRObject: the items of a dynamic object (or picked by a dynamic index) are dynamic
     op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=False), IRObject(value=0, is_constant=False), signature='operator.getitem')
-    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == True
+    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == False
     op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=False), IRObject(value=slice(0, 2, 1), is_constant=False), signature='operator.getitem')
-    assert op.outputs()[0].value == [3, 4] and op.outputs()[0].is_constant == True
+    assert op.outputs()[0].value == [3, 4] and op.outputs()[0].is_constant == False
     op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=False), 0, signature='operator.getitem')
-    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == True
+    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == False
     op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=False), slice(0, 2, 1), signature='operator.getitem')
-    assert op.outputs()[0].value == [3, 4] and op.outputs()[0].is_constant == True
+    assert op.outputs()[0].value == [3, 4] and op.outputs()[0].is_constant == False
+    op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=True), 0, signature='operator.getitem')
+    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == True
+    op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=True), IRObject(value=0, is_constant=False), signature='operator.getitem')
+    assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == False
+    op = F.GetItem(IRObject(value=[IRObject(value=3), IRObject(value=4)]), IRObject(value=0, is_constant=False), signature='operator.getitem')
+    assert op.outputs()[0].is_constant == False
 
     # obj is not a IRObject, index is a IRObject
     op = F.GetItem([1, 2, 3], IRObject(value=0, is_constant=False), signature='operator.getitem')
@@ -419,6 +512,45 @@ def test_ScaledDotProductAttention():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b f^ e^, a b c^ e^, a b c^ d, 1 1 c^ -> a b f^ d'
     op = F.ScaledDotProductAttention(IRTensor([16, 8, 128, 64]), IRTensor([16, 8, 256, 64]), IRTensor([16, 8, 256, 32]), IRTensor([1, 8, 128, 1]), 0.05)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b f^ e^, a b c^ e^, a b c^ d, 1 b f^ 1 -> a b f^ d'
+    # a dynamic mask dim traced as 1 may not broadcast at runtime, so the query cannot be partitioned on it
+    mask = IRFullTensor([1, 8, 128, 256])
+    mask.dim_tracks[0].is_constant = False
+    op = F.ScaledDotProductAttention(IRTensor([16, 8, 128, 64]), IRTensor([16, 8, 256, 64]), IRTensor([16, 8, 256, 32]), mask.tosub(), 0.05)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b f^ e^, a^ b c^ e^, a^ b c^ d, 1 b f^ c^ -> a^ b f^ d'
+    # dynamic query / key dims traced as 1 don't share identifiers with static 1's of the mask
+    query = IRFullTensor([1, 8, 128, 64])
+    query.dim_tracks[0].is_constant = False
+    key = IRFullTensor([1, 8, 1, 64])
+    key.dim_tracks[2].is_constant = False
+    op = F.ScaledDotProductAttention(query.tosub(), key.tosub(), key.tosub(), IRTensor([1, 8, 128, 1]), 0.05)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b f^ e^, a b c^ e^, a b c^ d, 1 b f^ 1 -> a b f^ d'
+    # a dynamic mask dim with another track may not broadcast at runtime
+    op = F.ScaledDotProductAttention(query.tosub(), IRTensor([1, 8, 256, 64]), IRTensor([1, 8, 256, 32]), mask.tosub(), 0.05)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b f^ e^, a^ b c^ e^, a^ b c^ d, 1 b f^ c^ -> a^ b f^ d'
+
+
+def test_MaskedFill():
+    # the mask broadcasts from the trailing dims, e.g. a causal (s, s) mask on (b, h, s, s) scores
+    op = F.MaskedFill(IRTensor([2, 4, 6, 6]), IRTensor([6, 6], dtype=torch.bool), 0.0)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c d, c d -> a b c d'
+    op = F.MaskedFill(IRTensor([4, 6]), IRTensor([1, 6], dtype=torch.bool), 0.0)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b, 1 b -> a b'
+    # a dynamic mask dim traced as 1 may not broadcast at runtime
+    mask = IRFullTensor([1, 6], dtype=torch.bool)
+    mask.dim_tracks[0].is_constant = False
+    op = F.MaskedFill(IRTensor([4, 6]), mask.tosub(), 0.0)
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b, 1 b -> a^ b'
+
+
+def test_reduce_dim_kwargs():
+    # an int dim is normalized to a tuple, which the partitioned sub-ops keep
+    t = IRFullTensor((2, 6, 4)).tosub()
+    assert F.Sum(t, dim=1).kwargs['dim'] == (1,)
+    assert F.Mean(t, dim=-1, keepdim=True).kwargs == {'dim': (2,), 'keepdim': True}
+    # a dim given by an IRObject is kept as is
+    d = IRObject(value=1, is_constant=False)
+    assert F.Sum(t, dim=d).kwargs['dim'].tid == d.tid
+    assert F.Mean(t, dim=d).kwargs['dim'].tid == d.tid
 
 
 
@@ -456,8 +588,11 @@ def test_NewTensor():
 
 def test_Setitem():
     set_val = IRObject(value=4, is_constant=False)
+    # the result holds the dynamic value set
     op = F.SetItem(IRObject(value=[1, 2, 3]), 0, set_val)
     assert op.outputs()[0].value == [set_val, 2, 3]
+    assert not op.outputs()[0].is_constant
+    op = F.SetItem(IRObject(value=[1, 2, 3]), 0, 4)
     assert op.outputs()[0].is_constant
 
     op = F.SetItem(IRObject(value=[1, 2, 3], is_constant=False), 0, set_val)
@@ -1003,10 +1138,41 @@ def test_Pad():
 def test_Split():
     op = F.Split(IRTensor([3, 3, 4, 2]), split_size_or_sections=1)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '3 b c d -> 1 b c d, 1 b c d, 1 b c d'
+    # a dynamic split size or sections give dynamic output lengths
     op = F.Split(IRTensor([5, 3, 4, 2]), split_size_or_sections=IRObject(value=2, is_constant=False))
-    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '5 b c d -> 2 b c d, 2 b c d, 1 b c d'
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '5 b c d -> ? b c d, ? b c d, ? b c d'
     op = F.Split(IRTensor([7, 3, 4, 2]), split_size_or_sections=IRObject(value=[2, 2, 3], is_constant=False))
+    assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '7 b c d -> ? b c d, ? b c d, ? b c d'
+    op = F.Split(IRTensor([7, 3, 4, 2]), split_size_or_sections=IRObject(value=[2, 2, 3], is_constant=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '7 b c d -> 2 b c d, 2 b c d, 3 b c d'
+
+    # On a dynamic dim, a constant split size makes the number of outputs change at runtime:
+    # an error for a dim marked dynamic by the user,
+    # and only a warning for an inferred one, which can be conservative.
+    dyn = IRFullTensor([6, 4])
+    dyn.dim_tracks[0].is_constant = False
+    op = F.Split(dyn, split_size_or_sections=2)
+    assert len(op.outputs()) == 3
+    dyn.dim_tracks[0].is_dynamic_input = True
+    with pytest.raises(RuntimeError, match='Cannot split dynamic dimension'):
+        F.Split(dyn, split_size_or_sections=2)
+    # A dynamic split size is allowed.
+    op = F.Split(dyn, split_size_or_sections=IRObject(value=3, is_constant=False))
+    assert len(op.outputs()) == 2
+
+
+def test_view_partition_whole_dynamic_size():
+    full_x = IRFullTensor((2, 6))
+    full_x.dim_tracks[0].is_constant = False
+    full_x.dim_tracks[1].is_constant = False
+    size = IRObject(value=[2, 6], is_constant=False)
+    op = F.View(full_x.tosub(), size)
+    op.set_output(0, IRFullTensor((2, 6)).tosub())
+    # The entries of a single dynamic size object cannot be rewritten,
+    # so the dims are frozen instead of baking the trace-time sizes into the sub-ops.
+    # Its int entries are not related to the input dims.
+    assert str(op.anno) == '?^ ?^ -> ?^ ?^'
+    assert not op.algorithm('dim').satisfy(idx=0, dim=1, num=2)
 
 
 def test_ViewAsComplex():
@@ -1228,3 +1394,79 @@ def test_chunk():
         assert output_dim_track[0] is output_dim_tracks[0][0]
         assert output_dim_track[1] is output_dim_tracks[0][1]
     assert True
+
+
+def test_select_scatter_dynamic_dim():
+    # value tracking works on full tensors, the same as in the parser
+    x = IRFullTensor((2, 6, 4))
+    x.dim_tracks[1].is_constant = False
+    x.dim_tracks[1].with_no_dep()
+    src = IRFullTensor((2, 4))
+    op = F.SelectScatter(x, src, 1, 0)
+    # the scattered dim is frozen, but keeps an identifier shared with the output
+    assert str(op.anno) == 'a b^ c, a c -> a b^ c'
+    op.set_output(0, IRFullTensor((2, 6, 4)))
+    tracker = ValueTracker()
+    tracker.track_values([x, src])
+    tracker.track_nodes([op])
+    # the output dim is the (dynamic) input dim
+    assert op.output(0).dim_tracks[1] is x.dim_tracks[1]
+    assert not op.output(0).dim_tracks[1].is_constant
+
+
+def test_ExpandAs():
+    def T(shape, dynamic_dims=()):
+        t = IRFullTensor(shape)
+        for d in dynamic_dims:
+            t.dim_tracks[d].is_constant = False
+        return t.tosub()
+
+    # static 1's broadcast, the other dims share identifiers with `other`
+    op = F.ExpandAs(T((1, 6, 1)), T((2, 6, 4)))
+    assert str(op.anno) == '1^ b 1^, a b c -> a b c'
+    # leading dims only come from `other`
+    op = F.ExpandAs(T((4,)), T((2, 6, 4)))
+    assert str(op.anno) == 'c, a b c -> a b c'
+    # a dynamic dim traced as 1 may not broadcast at runtime, so the dim of `other` is frozen
+    op = F.ExpandAs(T((1, 4), dynamic_dims=[0]), T((6, 4), dynamic_dims=[0]))
+    assert str(op.anno) == '1^ b, a^ b -> a^ b'
+    with pytest.raises(ValueError):
+        F.ExpandAs(T((3, 4)), T((6, 4)))
+
+
+def test_broadcast_dynamic_dim_traced_as_one():
+    x = IRFullTensor((1, 8))
+    x.dim_tracks[0].is_constant = False
+    y = IRFullTensor((4, 8))
+    # x's dim 0 may not broadcast at runtime, so y cannot be partitioned on it
+    assert str(F.Add(x.tosub(), y.tosub()).anno) == '1^ b, a^ b -> a^ b'
+    # a static 1 broadcasts as usual
+    assert str(F.Add(IRFullTensor((1, 8)).tosub(), y.tosub()).anno) == '1^ b, a b -> a b'
+
+    # all traced as 1: a static 1 broadcasts to a dynamic one, which gives the output dim
+    static_one = IRFullTensor((1, 8))
+    assert str(F.Add(x.tosub(), static_one.tosub()).anno) == 'a b, 1^ b -> a b'
+    assert str(F.Add(static_one.tosub(), IRFullTensor((1, 8)).tosub()).anno) == 'a b, a b -> a b'
+    # with several dynamic ones, any of them may broadcast, so the output length is unknown
+    x2 = IRFullTensor((1, 8))
+    x2.dim_tracks[0].is_constant = False
+    assert str(F.Add(x.tosub(), x2.tosub()).anno) == '1^ b, 1^ b -> ?^ b'
+    # but inputs with the same track have the same length
+    x3 = IRFullTensor((1, 8))
+    x3.dim_tracks = x.dim_tracks
+    assert str(F.Add(x.tosub(), x3.tosub()).anno) == 'a b, a b -> a b'
+
+
+def test_fullslice_dynamic_slice_object():
+    # a dynamic slice object is not a full slice, even if its traced value is
+    s = IRObject(value=slice(None, None, None), is_constant=False)
+    op = F.FullSlice(IRFullTensor((4, 8)).tosub(), s)
+    assert str(op.anno) == 'a^ b, ?^ -> ?^ b'
+
+
+def test_squeeze_dim_with_irobject():
+    d = IRObject(value=1, is_constant=False)
+    op = F.Squeeze(IRFullTensor((2, 1, 4)).tosub(), dim=(d,))
+    # the dim containing an IRObject is kept as given
+    kept = op.kwargs['dim'][0]
+    assert isinstance(kept, IRObject) and kept.tid == d.tid and not kept.is_constant

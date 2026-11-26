@@ -21,7 +21,15 @@ An `identifier` must be one of:
 
 Special identifier:
   1) '*': this special identifier indicates the dimension is dynamic, which will automatically get expanded given the shape
-  2) '?': this special identifier indicates the value is can only be replicated, no matter it is a tensor or a non-tensor.
+  2) '?': this special identifier indicates the length is unknown.
+          At tensor level, the value can only be replicated (ignored for shape inference),
+          and every dimension of it is unknown.
+          At dimension level (e.g. 'a ? c'), the dimension is frozen (cannot be partitioned)
+          and each '?' dimension is independent.
+          An unknown dimension is taken as derived from the inputs,
+          so it is dynamic only when an input is.
+          An op whose output length depends on input data (e.g. nonzero)
+          is created with `data_dependent_shape=True` to make its unknown dimensions always dynamic.
   3) '/': this special identifier indicates the value can only be replicated, and its gradient should be replicated instead of reduced, no matter it is a tensor or a non-tensor.
           It is a shortcut of '?:/'
 
@@ -797,6 +805,7 @@ class IRDimops(IRFwOperation):
                  transform_rules: Optional[Tuple[TransformRule]] = None,
                  *,
                  constant_foldable=False,
+                 data_dependent_shape=False,
                  **kwargs):
         """!
         Create a IRDimops
@@ -806,8 +815,12 @@ class IRDimops(IRFwOperation):
         @param inputs List[IRTensor]: input tensor list
         @param name str: the name of the operator
         @param transform_rules: the special rules to partition the operator. Default None.
+        @param data_dependent_shape bool: the lengths of '?' output dims depend on input data
+            (e.g. nonzero), not only on input shapes, so they are dynamic even with constant inputs.
+            Default False.
         @param kwargs: the kwarg non-tensor parameters
         """
+        self.data_dependent_shape: bool = data_dependent_shape
         assert all(isinstance(anno, str) for anno in annos), "Expect annos to be List[str]"
         self._annos_candidates: List[str] = tuple(annos)
         self._anno: OpAnno = None
@@ -887,6 +900,9 @@ class IRDimops(IRFwOperation):
                 continue
             shape = []
             for odim in range(shape_anno.ndims):
+                if '?' in shape_anno[odim].identifiers:
+                    shape.append(None)
+                    continue
                 accum = 1
                 for identifier in shape_anno[odim].identifiers:
                     accum *= self.anno.getlen(identifier)
@@ -1003,6 +1019,8 @@ class IRDimops(IRFwOperation):
                 return False
             for adim, dimlen in zip(ashape.dims, itensor.shape):
                 if len(adim.identifiers) == 1:
+                    if adim.identifiers[0] == '?':
+                        continue
                     if adim.identifiers[0] in identifier_values and identifier_values[adim.identifiers[0]] != dimlen:
                         error_msg = (
                             f"at {signature} with {op_anno} the exist identifier {adim.identifiers[0]} value "
@@ -1025,6 +1043,8 @@ class IRDimops(IRFwOperation):
             for adim, dimlen in zip(ashape.dims, itensor.shape):
                 ret = True
                 identifiers = adim.identifiers
+                if '?' in identifiers:
+                    continue
                 if len(identifiers) == 1:
                     ret = op_anno.setlen(identifiers[0], dimlen)
                 else:
@@ -1058,6 +1078,8 @@ class IRDimops(IRFwOperation):
                 continue
             for odim in oshape.dims:
                 for identifier in odim.identifiers:
+                    if identifier == '?':
+                        continue
                     if op_anno.getlen(identifier) is None and identifier in kwargs:
                         length = self._resolve_identifier_from_kwargs(signature, identifier, kwargs)
                         op_anno.setlen(identifier, length)

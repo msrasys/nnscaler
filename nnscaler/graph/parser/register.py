@@ -226,6 +226,7 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
                 transform_rules: Tuple[TransformRule] = None,
                 input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = None,
                 fake_fn: Optional[Callable] = None,
+                data_dependent_shape: bool = False,
     ) -> Callable:
     """
     Register a function with IRDimops annotations.
@@ -302,6 +303,11 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             which may cause errors if runtime_fn contains operations
             that cannot run during tracing (e.g., distributed communication ops).
             Default: None.
+        data_dependent_shape (bool): whether the lengths of the output dims annotated with '?'
+            depend on the input data (e.g. the number of selected elements), not only on input shapes.
+            If True, these dims are always treated as dynamic.
+            Otherwise, they are taken as derived from the inputs, and are dynamic only when an input is.
+            Default: False.
 
     Returns:
         fn (Callable): the runtime function
@@ -315,6 +321,13 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
 
         if fake_fn is not None and not callable(fake_fn):
             raise TypeError("Expected a fake function")
+
+        if data_dependent_shape and isinstance(annotation, str) and '?' not in annotation.split('->')[-1]:
+            # The flag only applies to output dims annotated with '?'.
+            _logger.warning(
+                f'data_dependent_shape=True has no effect on {fn.__name__}: '
+                f'no output dim is annotated with \'?\' in {annotation}'
+            )
 
         # TODO: add support for autograd function in the future
         if fake_fn is not None and is_autograd_op(fn):
@@ -415,7 +428,8 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             kwarg_vals = args[ninputs:]
             for name, val in zip(kwarg_names, kwarg_vals):
                 kwargs[name] = val
-            return IRDimops(udfop, op_name, signature, [repr(anno)], tensors, **kwargs, transform_rules=transform_rules)
+            return IRDimops(udfop, op_name, signature, [repr(anno)], tensors, **kwargs, transform_rules=transform_rules,
+                            data_dependent_shape=data_dependent_shape)
 
         # step 4. register in CustomizedOps
         _logger.info(f'registering op {fsig}...')

@@ -369,6 +369,12 @@ class IRFullTensor(IRTensor):
         """
         return self
 
+    @IRTensor.dim_tracks.setter
+    def dim_tracks(self, val: Tuple[Optional[ValueTrack], ...]):
+        IRTensor.dim_tracks.fset(self, val)
+        if self._grad is not None:
+            self._grad.dim_tracks = self._dim_tracks
+
     def like(self):
         """!
         Create a IRFullTensor with same name/shape/dtype/requires_grad/is_loss but a different id.
