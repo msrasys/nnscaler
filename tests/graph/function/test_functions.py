@@ -16,6 +16,7 @@ import numpy as np
 import math
 
 from nnscaler.ir.tensor import IRFullTensor
+from ...utils import catch_log
 
 
 def o(value):
@@ -370,7 +371,7 @@ def test_irobject_args_constant_folding_false():
         (F.Unsqueeze(T(2, 4), dim=O(-1)), F.Unsqueeze(T(2, 4), dim=-1)),
         (F.Cat([T(2, 4), T(2, 4)], dim=O(1)), F.Cat([T(2, 4), T(2, 4)], dim=1)),
         (F.Stack([T(2, 4), T(2, 4)], dim=O(1)), F.Stack([T(2, 4), T(2, 4)], dim=1)),
-        (F.Chunk(T(2, 4), O(2), dim=O(1)), F.Chunk(T(2, 4), 2, dim=1)),
+        (F.Chunk(T(2, 4), C(2), dim=O(1)), F.Chunk(T(2, 4), 2, dim=1)),
         (F.Split(T(2, 4), C(2), dim=O(1)), F.Split(T(2, 4), 2, dim=1)),
         # dynamic size arguments change output lengths (see test_value_tracker.py), so size arguments are constant here
         (F.Topk(T(2, 4), C(2), dim=O(1)), F.Topk(T(2, 4), 2, dim=1)),
@@ -397,6 +398,8 @@ def test_irobject_args_constant_folding_false():
     ]
     for op_ir, op_ref in pairs:
         assert str(op_ir.anno) == str(op_ref.anno)
+    # a dynamic number of chunks gives chunks of an unknown length
+    assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
 
     # Non-IRDimops ops with IRObject arguments.
     sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')
@@ -1146,16 +1149,15 @@ def test_Split():
     op = F.Split(IRTensor([7, 3, 4, 2]), split_size_or_sections=IRObject(value=[2, 2, 3], is_constant=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '7 b c d -> 2 b c d, 2 b c d, 3 b c d'
 
-    # On a dynamic dim, a constant split size makes the number of outputs change at runtime:
-    # an error for a dim marked dynamic by the user,
-    # and only a warning for an inferred one, which can be conservative.
+    # On a dynamic dim, a constant split size can change the number of outputs at runtime,
+    # which is warned (also for a dim marked dynamic), with the traced number of outputs.
     dyn = IRFullTensor([6, 4])
     dyn.dim_tracks[0].is_constant = False
-    op = F.Split(dyn, split_size_or_sections=2)
-    assert len(op.outputs()) == 3
     dyn.dim_tracks[0].is_dynamic_input = True
-    with pytest.raises(RuntimeError, match='Cannot split dynamic dimension'):
-        F.Split(dyn, split_size_or_sections=2)
+    with catch_log(F._logger) as log_stream:
+        op = F.Split(dyn, split_size_or_sections=2)
+    assert len(op.outputs()) == 3
+    assert 'has the traced number of outputs' in log_stream.getvalue()
     # A dynamic split size is allowed.
     op = F.Split(dyn, split_size_or_sections=IRObject(value=3, is_constant=False))
     assert len(op.outputs()) == 2
@@ -1470,3 +1472,40 @@ def test_squeeze_dim_with_irobject():
     # the dim containing an IRObject is kept as given
     kept = op.kwargs['dim'][0]
     assert isinstance(kept, IRObject) and kept.tid == d.tid and not kept.is_constant
+
+
+def test_new_registered_ops():
+    x = IRFullTensor((4, 8, 6, 6)).tosub()
+    y = IRFullTensor((4, 8, 10)).tosub()
+    c = IRFullTensor((8,)).tosub()
+    # statistics over the groups and spatial dims, the batch, or the spatial dims
+    assert str(F.CubeGroupNorm(x, c, c, num_groups=2).anno) == 'a b^ c^ d^, b^, b^ -> a b^ c^ d^'
+    assert str(F.BatchNorm(y, c, c, c, c).anno) == 'a^ b c^, b, b, b, b -> a^ b c^'
+    assert str(F.InstanceNorm(x).anno) == 'a b c^ d^ -> a b c^ d^'
+    # reductions that cannot be summed
+    assert str(F.AMax(x, 1, keepdim=True).anno) == 'a b^ c d -> a 1^ c d'
+    assert str(F.LogSumExp(x, (2, 3)).anno) == 'a b c^ d^ -> a b'
+    assert str(F.MaxPool2d(x, 2).anno) == 'a b 6^ 6^ -> a b 3^ 3^'
+    assert str(F.Interpolate(x, scale_factor=2).anno) == 'a b 6^ 6^ -> a b 12^ 12^'
+    # the dims are given to torch.flip as a tuple, whatever the call is
+    assert F.Flip(x, 0, 1).kwargs['dims'] == (0, 1)
+    assert F.Flip(x, 1).kwargs['dims'] == (1,)
+    assert F.Flip(x, [0, -1]).kwargs['dims'] == (0, -1)
+    # a single output is kept as an unregistered op
+    assert not isinstance(F.Unbind(IRFullTensor((1, 4)).tosub(), 0), IRDimops)
+
+
+def test_sym_op_folding():
+    s = ('track', 1)
+    assert F._sym_op('add', F._sym_op('sub', s, 1), 1) == s
+    assert F._sym_op('floordiv', F._sym_op('floordiv', s, 2), 3) == ('floordiv', s, 6)
+    # (s // -2) // -3 is not s // 6
+    assert F._sym_op('floordiv', F._sym_op('floordiv', s, -2), -3) == ('floordiv', ('floordiv', s, -2), -3)
+
+
+def test_new_tensor_of_dynamic_scalar():
+    n = IRObject(value=3, is_constant=False)
+    # a scalar always gives the same shape
+    assert str(F.NewTensor(n).anno) == ' -> 1^'
+    lens = IRObject(value=[3, 5], is_constant=False)
+    assert str(F.NewTensor(lens).anno) == ' -> ?^'

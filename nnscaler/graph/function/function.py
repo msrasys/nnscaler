@@ -672,6 +672,14 @@ def NewTensor(data, *, dtype=None, device=None,
 
     kwargs = {'data': val, 'requires_grad': requires_grad,
               'dtype': dtype, 'pin_memory': pin_memory}
+    if isinstance(data, IRObject) and not isinstance(data, IRTensor) and isinstance(data.value, (list, tuple)) \
+            and _is_self_dynamic(data):
+        # The shape of dynamic list data (e.g. a list of lengths given as a graph input) can change at runtime.
+        # Otherwise e.g. a mask built from `torch.tensor(lens)` takes the traced batch size as constant.
+        # A scalar always gives the same shape, whatever its value.
+        anno = OpAnno.create_op_str([], [['?'] * len(size)])
+        op = IRDimops(NewTensor, 'tensor', signature, [anno], [], **kwargs)
+        return _set_output_dim_tracks(op, list(size), {i: ValueTrack.new([data]) for i in range(len(size))})
     anno, rules = _get_creator_anno_rules(size, False)
     return IRDimops(NewTensor, 'tensor', signature, [anno], [], rules, **kwargs)
 
@@ -1067,13 +1075,70 @@ def _unwrap_value(obj: Union[IRObject, Any]):
         return obj
 
 
-def _derived_object(name: str, value: Any, operands: Tuple[Any, ...], sym: Optional['_SymLen'] = None) -> IRObject:
+_SYM_OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+
+
+def _expr_of_track(track: ValueTrack, length: int) -> Any:
+    """The expression of a value with `track` for `ValueTrack.sym_expr`.
+
+    A constant is its value, and the expression of a track with one is inlined,
+    so that expressions only refer to tracks without expressions.
+    """
+    if track.is_constant:
+        return length
+    if track.sym_expr is not None:
+        return track.sym_expr
+    return ('track', track.value_id)
+
+
+def _expr_of_value(v: Any) -> Any:
+    """The expression of an int or an IRObject of int, None for other values."""
+    if isinstance(v, IRObject) and not isinstance(v, IRTensor):
+        if isinstance(v.value, int) and not isinstance(v.value, bool):
+            return _expr_of_track(v.value_track, v.value)
+        return None
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _sym_op(op: str, lhs: Any, rhs: Any) -> Any:
+    """The expression `(op, lhs, rhs)`, or None if an operand is unknown.
+
+    Constants are folded, so that equal values tend to have equal expressions,
+    e.g. `(s - 1) + 1` is `s` (a conv with kernel size 3 and padding 1), and `s - 1` is `s + -1`.
+    """
+    if lhs is None or rhs is None:
+        return None
+    if isinstance(lhs, int) and isinstance(rhs, int):
+        return _SYM_OPS[op](lhs, rhs)
+    if op == 'sub' and isinstance(rhs, int):
+        op, rhs = 'add', -rhs
+    if op in ('add', 'mul') and isinstance(lhs, int):
+        lhs, rhs = rhs, lhs  # the constant goes to the right
+    if isinstance(rhs, int) and isinstance(lhs, tuple) and lhs[0] == op and isinstance(lhs[2], int) \
+            and (op != 'floordiv' or rhs > 0):
+        # (x + a) + b = x + (a + b), (x * a) * b = x * (a * b),
+        # and (x // a) // b = x // (a * b) for a positive b
+        folded = lhs[2] * rhs if op in ('mul', 'floordiv') else lhs[2] + rhs
+        return _sym_op(op, lhs[1], folded)
+    if (op == 'add' and rhs == 0) or (op in ('mul', 'floordiv') and rhs == 1):
+        return lhs
+    return (op, lhs, rhs)
+
+
+def _set_sym_expr(track: ValueTrack, expr: Any) -> ValueTrack:
+    """Record `expr` on a dynamic track (a constant needs no expression)."""
+    if isinstance(expr, tuple) and not track.is_constant:
+        track.sym_expr = expr
+    return track
+
+
+def _derived_object(name: str, value: Any, operands: Tuple[Any, ...], expr: Any = None) -> IRObject:
     """The IRObject of a value computed from `operands` by a python operator.
 
     A value computed from a dynamic one is dynamic, and records the operands as its dependencies,
     so that it can be told apart from a value that is only not foldable (e.g. `self.training`),
     e.g. `n > 2` with a dynamic int `n` is a dynamic bool (see `_shape_source_tracks`).
-    `sym` is its provable length when it is a product (e.g. `b * s`), see `ValueTrack.factors`.
+    `expr` is how it is computed (see `ValueTrack.sym_expr`), e.g. `b * s`.
     """
     is_dynamic = any(ir_object_contains_dynamic(v) for v in operands)
     out = IRObject(name=name, value=value, is_constant=not is_dynamic)
@@ -1082,8 +1147,7 @@ def _derived_object(name: str, value: Any, operands: Tuple[Any, ...], sym: Optio
             if isinstance(v, IRObject) and not isinstance(v, IRTensor):
                 out.value_track.add_dep(v)
         out.value_track.is_constant = False
-        if sym is not None:
-            out.value_track.factors = sym.to_factors()
+        _set_sym_expr(out.value_track, expr)
     return out
 
 
@@ -1094,14 +1158,9 @@ def _compute_unary_op(input, fn, name):
 
 def _compute_binary_op(input, other, fn, name):
     out_val = fn(_unwrap_value(input), _unwrap_value(other))
-    sym = None
-    lhs, rhs = _SymLen.of_value(input), _SymLen.of_value(other)
-    if lhs is not None and rhs is not None:
-        if fn is operator.mul:
-            sym = lhs * rhs
-        elif fn is operator.floordiv and rhs.is_constant:
-            sym = lhs / rhs  # None if not exact
-    return _derived_object(name, out_val, (input, other), sym)
+    op = next((name for name, op_fn in _SYM_OPS.items() if op_fn is fn), None)
+    expr = _sym_op(op, _expr_of_value(input), _expr_of_value(other)) if op is not None else None
+    return _derived_object(name, out_val, (input, other), expr)
 
 
 def Add(input, other, alpha=1, *, out=None, signature = None):
@@ -1356,6 +1415,424 @@ def TanhShrink(input, signature = None):
     return IRDimops(TanhShrink, 'tanhshrink', signature, ['* -> *'], [input])
 
 
+# Ops that are commonly applied to dynamic tensors.
+# Without them, the outputs of these unregistered functions are conservatively dynamic in all dims,
+# with tracks not related to the input dims,
+# so e.g. a following `reshape(b, s, h)` cannot be partitioned at all
+# (e.g. `q, k, v = qkv.unbind(0)` in an attention).
+
+def Square(input, *, out=None, signature = None):
+    return IRDimops(Square, 'square', signature, ['* -> *'], [input])
+
+
+def Log1p(input, *, out=None, signature = None):
+    return IRDimops(Log1p, 'log1p', signature, ['* -> *'], [input])
+
+
+def Softplus(input, beta=1.0, threshold=20.0, signature = None):
+    signature = 'torch.nn.functional.softplus'
+    return IRDimops(Softplus, 'softplus', signature, ['* -> *'], [input], beta=beta, threshold=threshold)
+
+
+def HardShrink(input, lambd=0.5, signature = None):
+    signature = 'torch.nn.functional.hardshrink'
+    return IRDimops(HardShrink, 'hardshrink', signature, ['* -> *'], [input], lambd=lambd)
+
+
+def _elementwise_binary(create_fn: Callable, name: str, input, other, signature, **kwargs):
+    """An elementwise op on two tensors (broadcast) or a tensor and a scalar."""
+    if isinstance(input, IRTensor) and isinstance(other, IRTensor):
+        lshape, rshape, oshape = _handle_broadcast(input, other)
+        annos = [OpAnno.create_op_str([lshape, rshape], [oshape])]
+    else:
+        annos = ['*, ? -> *', '?, * -> *']
+    return IRDimops(create_fn, name, signature, annos, [input, other], **kwargs)
+
+
+def Maximum(input, other, *, out=None, signature = None):
+    return _elementwise_binary(Maximum, 'maximum', input, other, signature)
+
+
+def Minimum(input, other, *, out=None, signature = None):
+    return _elementwise_binary(Minimum, 'minimum', input, other, signature)
+
+
+def LogAddExp(input, other, *, out=None, signature = None):
+    return _elementwise_binary(LogAddExp, 'logaddexp', input, other, signature)
+
+
+def _elementwise_ternary(create_fn: Callable, name: str, inputs: List[Any], signature, **kwargs):
+    """An elementwise op on tensors (broadcast to each other) and scalars ('?')."""
+    tensors = [t for t in inputs if isinstance(t, IRTensor)]
+    if len(tensors) >= 2:
+        tensor_annos, out_anno = _handle_broadcast_multi(tensors)
+    else:
+        out_anno = ShapeAnno.create_shape_str(tensors[0].shape)
+        tensor_annos = [copy.copy(out_anno)]
+    tensor_annos = iter(tensor_annos)
+    in_annos = [next(tensor_annos) if isinstance(t, IRTensor) else ['?'] for t in inputs]
+    anno = OpAnno.create_op_str(in_annos, [out_anno])
+    return IRDimops(create_fn, name, signature, [anno], inputs, **kwargs)
+
+
+def Lerp(input, end, weight, *, out=None, signature = None):
+    return _elementwise_ternary(Lerp, 'lerp', [input, end, weight], signature)
+
+
+def AddCMul(input, tensor1, tensor2, *, value=1, out=None, signature = None):
+    return _elementwise_ternary(AddCMul, 'addcmul', [input, tensor1, tensor2], signature, value=value)
+
+
+def Flip(input, dims, *arg_dims, signature = None):
+    """
+    torch.flip(input, dims) / torch.Tensor.flip(*dims)
+
+    The flipped dims cannot be partitioned (the shards would be swapped).
+    """
+    signature = 'torch.flip'
+    dims_val = _unwrap_value(dims)
+    # `x.flip(0, 1)` and `x.flip(1)` give the dims one by one, while torch.flip takes a tuple
+    dims = tuple(dims) if isinstance(dims_val, (list, tuple)) else (dims,) + arg_dims
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    for d in dims:
+        edim_in[_unwrap_value(d) % len(input.shape)] += '^'
+    anno = OpAnno.create_op_str([edim_in], [edim_in])
+    return IRDimops(Flip, 'flip', signature, [anno], [input], dims=dims)
+
+
+def CumProd(input, dim, *, dtype=None, out=None, signature = None):
+    dim_val = _unwrap_value(dim) % len(input.shape)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in[dim_val] += '^'
+    anno = OpAnno.create_op_str([edim_in], [edim_in])
+    return IRDimops(CumProd, 'cumprod', signature, [anno], [input], dim=dim, dtype=dtype)
+
+
+def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature = None):
+    """torch.sort: the sorted dim cannot be partitioned, the other dims are kept."""
+    dim_val = _unwrap_value(dim) % len(input.shape)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in[dim_val] += '^'
+    anno = OpAnno.create_op_str([edim_in], [edim_in, edim_in])
+    return IRDimops(Sort, 'sort', signature, [anno], [input], dim=dim, descending=descending, stable=stable)
+
+
+def CumMax(input, dim, *, out=None, signature = None):
+    """torch.cummax: values and indices, with the scanned dim not partitionable."""
+    dim_val = _unwrap_value(dim) % len(input.shape)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in[dim_val] += '^'
+    anno = OpAnno.create_op_str([edim_in], [edim_in, edim_in])
+    return IRDimops(CumMax, 'cummax', signature, [anno], [input], dim=dim)
+
+
+def Glu(input, dim=-1, signature = None):
+    """torch.nn.functional.glu: the gated dim is halved, and cannot be partitioned (the halves are paired)."""
+    signature = 'torch.nn.functional.glu'
+    dim_val = _unwrap_value(dim) % len(input.shape)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in[dim_val] += '^'
+    edim_ou = copy.copy(edim_in)
+    dim_track = input.dim_tracks[dim_val]
+    half = input.shape[dim_val] // 2
+    edim_ou[dim_val] = str(half) if dim_track.is_constant else '?'
+    anno = OpAnno.create_op_str([edim_in], [edim_ou])
+    op = IRDimops(Glu, 'glu', signature, [anno], [input], dim=dim)
+    if not dim_track.is_constant:
+        out_shape = list(input.shape)
+        out_shape[dim_val] = half
+        vt = _set_sym_expr(ValueTrack.new([dim_track]), _sym_op('floordiv', _expr_of_track(dim_track, input.shape[dim_val]), 2))
+        _set_output_dim_tracks(op, out_shape, {dim_val: vt})
+    return op
+
+
+def OneHot(tensor, num_classes=-1, signature = None):
+    """
+    torch.nn.functional.one_hot(tensor, num_classes=-1)
+
+    The new class dim has `num_classes` entries,
+    which is the max value in the tensor plus 1 for `num_classes=-1` (a length that depends on the data).
+    """
+    signature = 'torch.nn.functional.one_hot'
+    classes = _unwrap_value(num_classes)
+    # With `num_classes=-1`, the classes come from the max of the whole tensor,
+    # which a shard does not know, so the tensor cannot be partitioned.
+    edim_in = ShapeAnno.create_shape_str(tensor.shape, reduction='^' if classes == -1 else '')
+    is_dynamic = classes == -1 or (isinstance(num_classes, IRObject) and not num_classes.is_constant)
+    edim_ou = edim_in + ['?' if is_dynamic else str(classes)]
+    anno = OpAnno.create_op_str([edim_in], [edim_ou])
+    op = IRDimops(OneHot, 'one_hot', signature, [anno], [tensor], num_classes=num_classes,
+                  data_dependent_shape=classes == -1)
+    if classes != -1 and isinstance(num_classes, IRObject) and not num_classes.is_constant:
+        out_shape = list(tensor.shape) + [classes]
+        _set_output_dim_tracks(op, out_shape, {len(tensor.shape): num_classes.value_track})
+    return op
+
+
+def Unbind(input, dim=0, signature = None):
+    """torch.unbind: one output for each slice of `dim`, which keeps the other dims."""
+    dim_val = _unwrap_value(dim) % len(input.shape)
+    dim_track = input.dim_tracks[dim_val]
+    if not dim_track.is_constant:
+        # The number of outputs is fixed at trace time, while it is the length of a dynamic dim.
+        # It is only a warning, as for `Split`.
+        _logger.warning(
+            f"unbind of dynamic dimension {dim_val} has the traced number of outputs, "
+            f"which fails at runtime if the dimension length changes."
+        )
+    if input.shape[dim_val] == 1:
+        # A single output would be taken as a tensor instead of a tuple of one tensor,
+        # so it is kept as an unregistered op (tracked conservatively).
+        return IRFwOperation('unbind', signature, [input], 1, dim=dim)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in[dim_val] += '^'
+    edim_ou = edim_in[:dim_val] + edim_in[dim_val + 1:]
+    anno = OpAnno.create_op_str([edim_in], [edim_ou] * input.shape[dim_val])
+    return IRDimops(Unbind, 'unbind', signature, [anno], [input], dim=dim)
+
+
+# Arguments that decide the structure of an annotation (which dims are reduced, moved or frozen).
+_STRUCTURE_KWARGS = ('dim', 'dims', 'dim0', 'dim1', 'start_dim', 'end_dim', 'keepdim', 'axis', 'source', 'destination')
+
+
+def keep_unregistered_if_dynamic_structure(op: Any) -> Any:
+    """Keep a built-in op as an unregistered op if an argument deciding its annotation is dynamic.
+
+    The annotation is created from the traced values of such arguments,
+    e.g. `torch.amax(x, dim=n)` with a dynamic int n reduces dim n at runtime,
+    so the annotation (and the partitions allowed by it) would only hold for the traced n.
+    An unregistered op is tracked conservatively from its (dynamic) inputs, and is not partitioned.
+    """
+    if not isinstance(op, IRDimops) or op._create_fn[0].__module__ != __name__:
+        return op
+    if not any(name in op.kwargs and ir_object_contains_dynamic(op.kwargs[name]) for name in _STRUCTURE_KWARGS):
+        return op
+    _logger.warning(f'{op.signature} is not partitioned, as its argument deciding the dims is dynamic: {op.kwargs}')
+    return IRFwOperation(op.name, op.signature, op.inputs(), len(op.outputs()), **op.kwargs)
+
+
+def _keep_unregistered(name: str, signature: str, inputs: List[Any], **kwargs) -> IRFwOperation:
+    """Keep a call as an unregistered op (tracked conservatively) for arguments the annotation does not cover."""
+    return IRFwOperation(name, signature, inputs, 1, **kwargs)
+
+
+def _reduce_frozen(create_fn: Callable, name: str, input, dim, keepdim, signature, **kwargs):
+    """A reduction whose partial results cannot be summed (e.g. max): the reduced dims are frozen."""
+    dim_val = _unwrap_value(dim)
+    ndims = len(input.shape)
+    if dim_val is None or (isinstance(dim_val, (list, tuple)) and len(dim_val) == 0):
+        dims = set(range(ndims))
+    elif isinstance(dim_val, int):
+        dims = {dim_val % ndims}
+    else:
+        dims = {_unwrap_value(d) % ndims for d in dim_val}
+    keepdim_val = _unwrap_value(keepdim)
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_ou = []
+    for d in range(ndims):
+        if d in dims:
+            edim_in[d] += '^'
+            if keepdim_val:
+                edim_ou.append('1')
+        else:
+            edim_ou.append(edim_in[d])
+    if not edim_ou:
+        edim_ou = ['1']
+    anno = OpAnno.create_op_str([edim_in], [edim_ou])
+    return IRDimops(create_fn, name, signature, [anno], [input], dim=dim, keepdim=keepdim, **kwargs)
+
+
+def AMax(input, dim=(), keepdim=False, *, out=None, signature = None):
+    return _reduce_frozen(AMax, 'amax', input, dim, keepdim, signature)
+
+
+def AMin(input, dim=(), keepdim=False, *, out=None, signature = None):
+    return _reduce_frozen(AMin, 'amin', input, dim, keepdim, signature)
+
+
+def LogSumExp(input, dim, keepdim=False, *, out=None, signature = None):
+    return _reduce_frozen(LogSumExp, 'logsumexp', input, dim, keepdim, signature)
+
+
+def _norm_inputs(input, params: List[Any], frozen: List[bool]):
+    """Annotations of a normalization: `n c *` with frozen dims, and per-channel params of `c`."""
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    for d, is_frozen in enumerate(frozen):
+        if is_frozen:
+            edim_in[d] += '^'
+    return [edim_in] + [[edim_in[1]] for _ in params]
+
+
+def GroupNorm(input, num_groups, weight=None, bias=None, eps=1e-05, signature = None):
+    """
+    torch.nn.functional.group_norm(input, num_groups, weight=None, bias=None, eps=1e-05)
+
+    Statistics are over the channels of a group and the spatial dims,
+    so only the batch dim is partitionable.
+    It is called by `nnscaler.runtime.function.group_norm` with tensors first.
+    """
+    if (weight is None) != (bias is None):
+        return _keep_unregistered('group_norm', signature, [input, num_groups, weight, bias], eps=eps)
+    return CubeGroupNorm(input, weight, bias, num_groups=num_groups, eps=eps)
+
+
+def CubeGroupNorm(input, weight=None, bias=None, num_groups=1, eps=1e-05, signature = None):
+    """
+    nnscaler.runtime.function.group_norm(input, weight, bias, num_groups, eps)
+
+    The tensors are first, as the inputs of the op are given by position.
+    """
+    signature = 'nnscaler.runtime.function.group_norm'
+    params = [t for t in (weight, bias) if t is not None]
+    annos = _norm_inputs(input, params, [False] + [True] * (len(input.shape) - 1))
+    anno = OpAnno.create_op_str(annos, [annos[0]])
+    kwargs = {} if params else {'weight': None, 'bias': None}
+    return IRDimops(CubeGroupNorm, 'group_norm', signature, [anno], [input] + params,
+                    num_groups=num_groups, eps=eps, **kwargs)
+
+
+def BatchNorm(input, running_mean, running_var, weight=None, bias=None, training=False,
+              momentum=0.1, eps=1e-05, signature = None):
+    """
+    torch.nn.functional.batch_norm(input, running_mean, running_var, weight=None, bias=None, training=False, momentum=0.1, eps=1e-05)
+
+    Statistics are over the batch and spatial dims, so only the channel dim is partitionable.
+    The tensors are given by position, so a call with a None before a tensor is kept unregistered.
+    """
+    tensors = [running_mean, running_var, weight, bias]
+    num = len([t for t in tensors if t is not None])
+    if any(t is None for t in tensors[:num]):
+        return _keep_unregistered('batch_norm', signature, [input] + tensors,
+                                  training=training, momentum=momentum, eps=eps)
+    params = tensors[:num]
+    annos = _norm_inputs(input, params, [True, False] + [True] * (len(input.shape) - 2))
+    anno = OpAnno.create_op_str(annos, [annos[0]])
+    kwargs = {name: None for name in ('running_mean', 'running_var', 'weight', 'bias')[num:]}
+    return IRDimops(BatchNorm, 'batch_norm', signature, [anno], [input] + params,
+                    training=training, momentum=momentum, eps=eps, **kwargs)
+
+
+def InstanceNorm(input, running_mean=None, running_var=None, weight=None, bias=None, use_input_stats=True,
+                 momentum=0.1, eps=1e-05, signature = None):
+    """
+    torch.nn.functional.instance_norm(input, running_mean=None, running_var=None, weight=None, bias=None, use_input_stats=True, momentum=0.1, eps=1e-05)
+
+    Statistics are over the spatial dims of each sample and channel,
+    so the batch and channel dims are partitionable.
+    """
+    tensors = [running_mean, running_var, weight, bias]
+    num = len([t for t in tensors if t is not None])
+    if any(t is None for t in tensors[:num]) or running_mean is not None:
+        # running stats are shared by the samples of a batch
+        return _keep_unregistered('instance_norm', signature, [input] + tensors,
+                                  use_input_stats=use_input_stats, momentum=momentum, eps=eps)
+    annos = _norm_inputs(input, [], [False, False] + [True] * (len(input.shape) - 2))
+    anno = OpAnno.create_op_str(annos, [annos[0]])
+    return IRDimops(InstanceNorm, 'instance_norm', signature, [anno], [input],
+                    running_mean=None, running_var=None, weight=None, bias=None,
+                    use_input_stats=use_input_stats, momentum=momentum, eps=eps)
+
+
+def _pool(create_fn: Callable, name: str, input, nspatial: int, kernel_size, stride, padding, dilation,
+          ceil_mode, signature, **kwargs):
+    """A pooling op on the last `nspatial` dims, with partitionable leading dims."""
+    if name.startswith('max_pool'):
+        kwargs['dilation'] = dilation  # avg pools have no dilation
+    def _tuple(v, default=None):
+        v = _unwrap_value(v)
+        if v is None or (isinstance(v, (list, tuple)) and len(v) == 0):
+            v = default
+        return tuple(_unwrap_value(x) for x in v) if isinstance(v, (list, tuple)) else (v,) * nspatial
+    ks = _tuple(kernel_size)
+    st = _tuple(stride, ks)
+    pad = _tuple(padding)
+    dil = _tuple(dilation)
+    in_sizes = list(input.shape[-nspatial:])
+    if _unwrap_value(ceil_mode):
+        # the output length rounds up, and is computed by PyTorch
+        return _keep_unregistered(name, signature, [input], kernel_size=kernel_size, stride=stride, padding=padding,
+                                  ceil_mode=ceil_mode, **kwargs)
+    out_sizes = [(size + 2 * p - d * (k - 1) - 1) // s + 1 for size, k, s, p, d in zip(in_sizes, ks, st, pad, dil)]
+    in_annos, out_annos, out_tracks = _dynamic_spatial_dims(
+        input, in_sizes, out_sizes, [kernel_size, stride, padding, dilation],
+        affine=[(1, 2 * p - d * (k - 1) - 1, s, 1) for k, s, p, d in zip(ks, st, pad, dil)])
+    prefix = ShapeAnno.create_shape_str(input.shape[:-nspatial])
+    anno = OpAnno.create_op_str([prefix + in_annos], [prefix + out_annos])
+    op = IRDimops(create_fn, name, signature, [anno], [input], kernel_size=kernel_size, stride=stride,
+                  padding=padding, ceil_mode=ceil_mode, **kwargs)
+    out_shape = list(input.shape[:-nspatial]) + out_sizes
+    return _set_output_dim_tracks(op, out_shape, {
+        len(prefix) + k: vt for k, vt in enumerate(out_tracks) if vt is not None
+    })
+
+
+def AvgPool1d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True, signature = None):
+    return _pool(AvgPool1d, 'avg_pool1d', input, 1, kernel_size, stride, padding, 1, ceil_mode, signature,
+                 count_include_pad=count_include_pad)
+
+
+def AvgPool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count_include_pad=True,
+              divisor_override=None, signature = None):
+    return _pool(AvgPool2d, 'avg_pool2d', input, 2, kernel_size, stride, padding, 1, ceil_mode, signature,
+                 count_include_pad=count_include_pad, divisor_override=divisor_override)
+
+
+def MaxPool1d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False,
+              signature = None):
+    if _unwrap_value(return_indices):
+        return _keep_unregistered('max_pool1d', signature, [input], kernel_size=kernel_size, stride=stride,
+                                  padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
+    return _pool(MaxPool1d, 'max_pool1d', input, 1, kernel_size, stride, padding, dilation, ceil_mode, signature)
+
+
+def MaxPool2d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False,
+              signature = None):
+    if _unwrap_value(return_indices):
+        return _keep_unregistered('max_pool2d', signature, [input], kernel_size=kernel_size, stride=stride,
+                                  padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
+    return _pool(MaxPool2d, 'max_pool2d', input, 2, kernel_size, stride, padding, dilation, ceil_mode, signature)
+
+
+def Interpolate(input, size=None, scale_factor=None, mode='nearest', align_corners=None,
+                recompute_scale_factor=None, antialias=False, signature = None):
+    """
+    torch.nn.functional.interpolate
+
+    The batch and channel dims are partitionable.
+    An output spatial dim has the given size, or the input length times an integer scale factor.
+    """
+    signature = 'torch.nn.functional.interpolate'
+    nspatial = len(input.shape) - 2
+    in_sizes = list(input.shape[2:])
+    kwargs = dict(size=size, scale_factor=scale_factor, mode=mode, align_corners=align_corners,
+                  recompute_scale_factor=recompute_scale_factor, antialias=antialias)
+    prefix = ShapeAnno.create_shape_str(input.shape[:2])
+    in_tracks = input.dim_tracks[2:]
+    in_annos = ['?' if not dt.is_constant else str(s) for dt, s in zip(in_tracks, in_sizes)]
+    if size is not None:
+        sizes = size if isinstance(size, (list, tuple)) else (size,) * nspatial
+        if isinstance(size, IRObject) and not isinstance(_unwrap_value(size), int):
+            return _keep_unregistered('interpolate', signature, [input], **kwargs)
+        out_sizes = [_unwrap_value(s) for s in sizes]
+        tracks = {
+            2 + k: s.value_track for k, s in enumerate(sizes) if isinstance(s, IRObject) and not s.is_constant
+        }
+        out_annos = ['?' if 2 + k in tracks else str(s) for k, s in enumerate(out_sizes)]
+    else:
+        scales = _unwrap_value(scale_factor)
+        scales = tuple(_unwrap_value(s) for s in scales) if isinstance(scales, (list, tuple)) else (scales,) * nspatial
+        if _dynamic_arg_objects(scale_factor) or any(not float(s).is_integer() for s in scales):
+            # a fractional scale gives `floor(length * scale)`, which is kept unregistered
+            return _keep_unregistered('interpolate', signature, [input], **kwargs)
+        out_sizes = [size * int(s) for size, s in zip(in_sizes, scales)]
+        in_annos, out_annos, out_tracks = _dynamic_spatial_dims(
+            input, in_sizes, out_sizes, [], affine=[(int(s), 0, 1, 0) for s in scales])
+        tracks = {2 + k: vt for k, vt in enumerate(out_tracks) if vt is not None}
+    anno = OpAnno.create_op_str([prefix + in_annos], [prefix + out_annos])
+    op = IRDimops(Interpolate, 'interpolate', signature, [anno], [input], **kwargs)
+    return _set_output_dim_tracks(op, list(input.shape[:2]) + out_sizes, tracks)
+
+
 def Abs(input, *, out=None, signature = None):
     assert out is None
     annos = ['* -> *']
@@ -1533,6 +2010,7 @@ def _dynamic_arg_objects(*args) -> List[IRObject]:
 
 def _dynamic_spatial_dims(
     input: IRTensor, in_sizes: List[int], out_sizes: List[int], args: List[Any], same_size: bool = False,
+    affine: Optional[List[Tuple[int, int, int, int]]] = None,
 ) -> Tuple[List[str], List[str], List[Optional[ValueTrack]]]:
     """Annotations and output tracks of the trailing spatial dims of a conv-like op.
 
@@ -1543,6 +2021,8 @@ def _dynamic_spatial_dims(
     Args:
         same_size: the output spatial dims equal the input ones (e.g. `padding='same'`),
             so a dynamic output dim reuses the input track.
+        affine: `(m, a, d, b)` of each dim, whose output length is `(length * m + a) // d + b`
+            with constant size arguments, recorded as the `ValueTrack.sym_expr` of a dynamic output dim.
 
     Returns:
         input annotations, output annotations,
@@ -1552,13 +2032,22 @@ def _dynamic_spatial_dims(
     arg_deps = _dynamic_arg_objects(*args)
     in_annos = ['?' if not dt.is_constant else str(size) for dt, size in zip(in_tracks, in_sizes)]
     out_annos, out_tracks = [], []
-    for dt, size in zip(in_tracks, out_sizes):
+    for k, (dt, in_size, size) in enumerate(zip(in_tracks, in_sizes, out_sizes)):
         if dt.is_constant and not arg_deps:
             out_annos.append(str(size))
             out_tracks.append(None)
+        elif same_size and not arg_deps:
+            out_annos.append('?')
+            out_tracks.append(dt)
         else:
             out_annos.append('?')
-            out_tracks.append(dt if same_size and not arg_deps else ValueTrack.new([dt] + arg_deps))
+            vt = ValueTrack.new([dt] + arg_deps)
+            if affine is not None and not arg_deps:
+                m, a, d, b = affine[k]
+                expr = _sym_op('mul', _expr_of_track(dt, in_size), m)
+                expr = _sym_op('add', _sym_op('floordiv', _sym_op('add', expr, a), d), b)
+                _set_sym_expr(vt, expr)
+            out_tracks.append(vt)
     return in_annos, out_annos, out_tracks
 
 
@@ -1840,20 +2329,23 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
         if tensor.shape[dim_val] % unwrap_split_size != 0:
             sections.append(tensor.shape[dim_val] % unwrap_split_size)
         size_deps = _dynamic_arg_objects(split_size_or_sections)
+        if not is_dyn_dim or (size_deps and not _is_computed_from(split_size_or_sections, dim_track)):
+            # The number of outputs changes with a dynamic split size,
+            # unless it scales with the (dynamic) dim, e.g. `x.size(1) // 2`.
+            _check_fixed_num_outputs('split', [split_size_or_sections], dim_val)
         if is_dyn_dim and not size_deps:
-            # The number of outputs is fixed at trace time.
-            # With a constant split size, it changes with a dynamic dim length,
-            # so the traced graph would be wrong at runtime.
-            # A dynamic split size (e.g. `x.size(1) // 2`) usually scales with the dim and is allowed.
-            msg = (
-                f"Cannot split dynamic dimension {dim_val} by a constant split size {unwrap_split_size}: "
-                f"the number of outputs would change with the dimension length. "
-                f"Use torch.chunk with a fixed number of chunks instead."
+            # The number of outputs is fixed at trace time,
+            # while it changes with a dynamic dim length for a constant split size.
+            # It is only a warning: the dim may not change that much at runtime
+            # (a dim marked dynamic is not always so, and an inferred one can be conservative),
+            # and a changed number of outputs fails loudly when they are unpacked.
+            # A dynamic split size (e.g. `x.size(1) // 2`) usually scales with the dim and gives no warning.
+            _logger.warning(
+                f"split of dynamic dimension {dim_val} by a constant split size {unwrap_split_size} "
+                f"has the traced number of outputs, which fails at runtime if the dimension length changes it. "
+                f"A split size computed from the dimension keeps the number, "
+                f"e.g. `x.split((x.size({dim_val}) + 1) // 2, {dim_val})` for 2 chunks."
             )
-            if dim_track.is_dynamic_input:
-                raise RuntimeError(msg)
-            # inferred dynamic dims can be conservative (e.g. after unregistered ops)
-            _logger.warning(msg)
         if size_deps:
             # full chunks have the split size, the remainder depends on the dim as well
             size_track = split_size_or_sections.value_track if isinstance(split_size_or_sections, IRObject) \
@@ -1918,27 +2410,49 @@ class _SymLen:
     def of_track(track: ValueTrack, length: int) -> '_SymLen':
         if track.is_constant:
             return _SymLen(length)
-        if track.factors is not None:
-            # a known product, e.g. a dim merged from (b, s) by a view (see `ValueTrack.factors`)
-            coef, ids = track.factors
-            syms: Dict[Any, int] = {}
-            for i in ids:
-                syms[i] = syms.get(i, 0) + 1
-            return _SymLen(coef, syms)
+        if track.sym_expr is not None:
+            # e.g. a dim merged from (b, s) by a view is b * s (see `ValueTrack.sym_expr`)
+            return _SymLen.of_expr(track.sym_expr)
         return _SymLen(1, {track.value_id: 1})
 
     @staticmethod
-    def of_value(v: Any) -> Optional['_SymLen']:
-        """The provable length of an int or an IRObject of int, None for other values."""
-        if isinstance(v, IRObject) and not isinstance(v, IRTensor):
-            return _SymLen.of_track(v.value_track, v.value) if isinstance(v.value, int) else None
-        return _SymLen(v) if isinstance(v, int) and not isinstance(v, bool) else None
+    def of_expr(expr: Any) -> '_SymLen':
+        """The product form of a `ValueTrack.sym_expr`.
 
-    def to_factors(self) -> Optional[Tuple[int, Tuple[int, ...]]]:
-        """`ValueTrack.factors` of this length, None if it is constant or has a symbol not related to a track."""
-        if self.is_constant or not all(isinstance(k, int) for k in self.syms):
+        Products and exact divisions by constants are expanded,
+        and other sub-expressions (e.g. `s - 1`) are symbols themselves, keyed by the expressions.
+        So `(s - 1) * 8` is still 8 times a symbol, which a following `view(b, s - 1, 8)` can match,
+        and two `x[:, 1:]` of the same x have the same symbol.
+        """
+        if isinstance(expr, int):
+            return _SymLen(expr)
+        if expr[0] == 'track':
+            return _SymLen(1, {expr[1]: 1})
+        lhs, rhs = _SymLen.of_expr(expr[1]), _SymLen.of_expr(expr[2])
+        if expr[0] == 'mul':
+            return lhs * rhs
+        if expr[0] == 'floordiv' and rhs.is_constant:
+            quotient = lhs / rhs
+            if quotient is not None:
+                return quotient
+        return _SymLen(1, {expr: 1})
+
+    def to_expr(self) -> Any:
+        """The `ValueTrack.sym_expr` of this length, None if it has a symbol not related to a track."""
+        def _expr_of_sym(k):
+            if isinstance(k, int):
+                return ('track', k)
+            # a sub-expression from `of_expr`, otherwise a symbol of `_reshape_anno` not related to a track
+            return k if k[0] in _SYM_OPS else None
+
+        exprs = [_expr_of_sym(k) for k in self.syms]
+        if any(e is None for e in exprs):
             return None
-        return self.coef, tuple(sorted(k for k, n in self.syms.items() for _ in range(n)))
+        expr = None
+        for k, e in sorted(zip(self.syms, exprs), key=lambda ke: repr(ke[0])):
+            for _ in range(self.syms[k]):
+                expr = e if expr is None else _sym_op('mul', expr, e)
+        return self.coef if expr is None else _sym_op('mul', expr, self.coef)
 
     @property
     def is_constant(self) -> bool:
@@ -1970,6 +2484,48 @@ class _SymLen:
         for length in lens:
             result = result * length
         return result
+
+
+def _exact_floordiv_syms(in_syms: List['_SymLen'], ou_syms: List['_SymLen']) -> Tuple[List['_SymLen'], List['_SymLen']]:
+    """Take the divisions of a view / reshape size without -1 as exact, if it is implied.
+
+    E.g. `x.view(b, h // 4, 4, w // 4, 4, c)` (window partition) on (b, h, w, c):
+    the numbers of elements are equal at runtime (otherwise the view fails),
+    and `(h // 4) * 4 <= h` (similarly for w),
+    so if they are equal when the divisions are exact, all the divisions must be exact.
+    Then h is `4 * (h // 4)`, and the groups can be proved.
+    This needs the divisions only in the size entries (multiplied, as in a product),
+    and no -1, which would take the remainder (e.g. `x.view(b, h // 4, 4, -1)`).
+    """
+    divisions: Dict[int, Tuple[int, Any]] = {}  # value id of the divided track -> (divisor, the division)
+    conflicts = set()
+    for sym in ou_syms:
+        for k in sym.syms:
+            if isinstance(k, tuple) and k[0] == 'floordiv' and isinstance(k[2], int) and k[2] > 0 \
+                    and isinstance(k[1], tuple) and k[1][0] == 'track':
+                vid = k[1][1]
+                if vid in divisions and divisions[vid] != (k[2], k):
+                    conflicts.add(vid)
+                divisions[vid] = (k[2], k)
+    for vid in conflicts:
+        divisions.pop(vid)
+    if not divisions or any(k in sym.syms for sym in in_syms for _, k in divisions.values()):
+        return in_syms, ou_syms
+
+    def _subst(sym: '_SymLen') -> '_SymLen':
+        coef, syms = sym.coef, {}
+        for k, n in sym.syms.items():
+            if k in divisions:
+                divisor, division = divisions[k]
+                coef *= divisor ** n
+                k = division
+            syms[k] = syms.get(k, 0) + n
+        return _SymLen(coef, syms)
+
+    new_in, new_ou = [_subst(s) for s in in_syms], [_subst(s) for s in ou_syms]
+    if _SymLen.prod(new_in) == _SymLen.prod(new_ou):
+        return new_in, new_ou
+    return in_syms, ou_syms
 
 
 def _reshape_size_entries(size: Any) -> Tuple[List[Any], Optional[IRObject]]:
@@ -2045,6 +2601,8 @@ def _reshape_anno(input: IRTensor, size: Any, kwarg_name: str) -> Tuple[str, Lis
         others = _SymLen.prod(s for k, s in enumerate(ou_syms) if k != neg1_idx)
         # None if not divisible: the -1 is dynamic and not related to any track
         ou_syms[neg1_idx] = _SymLen.prod(in_syms) / others
+    if neg1_idx is None:
+        in_syms, ou_syms = _exact_floordiv_syms(in_syms, ou_syms)
     neg1_unknown = neg1_idx is not None and ou_syms[neg1_idx] is None
     if neg1_unknown:
         ou_syms[neg1_idx] = _SymLen(1, {('neg1',): 1})
@@ -2217,7 +2775,7 @@ def _reshape_anno(input: IRTensor, size: Any, kwarg_name: str) -> Tuple[str, Lis
     # The tracks of dynamic output dims.
     # The annotation only relates output dims to input dims,
     # but an output dim given by a dynamic entry (e.g. b in `x.view(2, b, 4)`) has exactly its length,
-    # and a dim with a provable length (e.g. b * s merged from (b, s)) keeps it as `ValueTrack.factors`,
+    # and a dim with a provable length (e.g. b * s merged from (b, s)) keeps it as `ValueTrack.sym_expr`,
     # so a following view can still relate it to b and s.
     in_tracks_by_id = {dt.value_id: dt for dt in in_tracks}
     ou_tracks: Dict[int, ValueTrack] = {}
@@ -2229,8 +2787,8 @@ def _reshape_anno(input: IRTensor, size: Any, kwarg_name: str) -> Tuple[str, Lis
             if sym.coef == 1 and len(sym.syms) == 1 and next(iter(sym.syms.values())) == 1 \
                     and next(iter(sym.syms)) in in_tracks_by_id:
                 ou_tracks[j] = in_tracks_by_id[next(iter(sym.syms))]
-            elif sym.to_factors() is not None:
-                ou_tracks[j] = ValueTrack(is_constant=False, factors=sym.to_factors())
+            elif isinstance(sym.to_expr(), tuple):
+                ou_tracks[j] = ValueTrack(is_constant=False, sym_expr=sym.to_expr())
     anno = OpAnno.create_op_str([in_anno], [ou_anno])
     return anno, rules, ou_tracks, ou_shape
 
@@ -2319,15 +2877,13 @@ def Squeeze(input, dim=None, signature = None):
                 # A dynamic dim traced as 1 is removed here,
                 # but it is kept at runtime when its length is larger,
                 # which the traced graph cannot represent.
-                msg = (
+                # It is only a warning: the dim may always be 1 at runtime
+                # (a dim marked dynamic is not always so, and an inferred one can be conservative).
+                _logger.warning(
                     f"squeeze removes dynamic dimension {idx} of {input}, which is 1 when tracing. "
                     f"The output rank is wrong at runtime if its length is larger. "
                     f"Trace with a length larger than 1, or do not squeeze this dimension."
                 )
-                if input.dim_tracks[idx].is_dynamic_input:
-                    raise RuntimeError(msg)
-                # inferred dynamic dims can be conservative (e.g. from unregistered ops)
-                _logger.warning(msg)
         else:
             edim_ou.append(edim_in[idx])
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
@@ -2479,7 +3035,10 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
                 # padded by constant zeros: same length as the input dim
                 output.set_dim_track(pad_start + i, dt)
             else:
-                output.set_dim_track(pad_start + i, ValueTrack.new([dt] + pad_deps[i]))
+                vt = ValueTrack.new([dt] + pad_deps[i])
+                if not pad_deps[i]:
+                    _set_sym_expr(vt, _sym_op('add', _expr_of_track(dt, input.shape[pad_start + i]), pad_l + pad_r))
+                output.set_dim_track(pad_start + i, vt)
         op.set_output(0, output)
     return op
 
@@ -2556,7 +3115,10 @@ def CubeCat(*tensors, dim=0, signature = None):
         out_shape = list(tensors[0].shape)
         out_shape[dim_val] = sum(dimlens)
         output = IRFullTensor(tuple(out_shape))
-        output.set_dim_track(dim_val, ValueTrack.new(cat_tracks))
+        expr = 0
+        for dt, dimlen in zip(cat_tracks, dimlens):
+            expr = _sym_op('add', expr, _expr_of_track(dt, dimlen))
+        output.set_dim_track(dim_val, _set_sym_expr(ValueTrack.new(cat_tracks), expr))
         op.set_output(0, output)
     return op
 
@@ -2606,16 +3168,56 @@ def Stack(tensors, dim=0, out=None, signature = None):
     return CubeStack(*tensors, dim=dim, signature=signature)
 
 
+def _is_computed_from(obj: Any, track: ValueTrack) -> bool:
+    """Whether an IRObject is computed from the value of `track`, e.g. `x.size(1) // 2` from the dim 1 of x."""
+    if not isinstance(obj, IRObject) or isinstance(obj, IRTensor):
+        return False
+    vt = obj.value_track
+    if vt.value_id == track.value_id or track.value_id in (vt.deps or []):
+        return True
+    def _refers(e):
+        if isinstance(e, tuple):
+            return e[1] == track.value_id if e[0] == 'track' else _refers(e[1]) or _refers(e[2])
+        return False
+    return _refers(vt.sym_expr)
+
+
+def _check_fixed_num_outputs(op_name: str, count_args: List[Any], dim_val: int):
+    """Warn that the number of outputs is fixed at trace time, while it depends on a dynamic argument.
+
+    E.g. `x.chunk(n, 2)` with a dynamic n gives the traced number of outputs.
+    It is only a warning:
+    a dynamic argument is often constant in practice (e.g. a config int given as a graph input),
+    and a changed number of outputs fails loudly at runtime when they are unpacked,
+    instead of giving wrong results.
+    """
+    deps = _dynamic_arg_objects(*count_args)
+    if not deps:
+        return
+    _logger.warning(
+        f"{op_name} of dimension {dim_val} by a dynamic argument ({deps}) has the traced number of outputs, "
+        f"which fails at runtime if the argument changes the number of outputs."
+    )
+
+
 def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     """
     torch.chunk(input, chunks, dim=0)
     """
     chunks_val = _unwrap_value(chunks)
     dim_val = _unwrap_value(dim) % len(input.shape)
+    _check_fixed_num_outputs('chunk', [chunks], dim_val)
+    if not input.dim_tracks[dim_val].is_constant and chunks_val > 2:
+        # e.g. a length of 6 has 3 chunks of 2 for `chunk(4)`, while 8 has 4 chunks
+        _logger.warning(
+            f"The number of chunks of the dynamic dimension {dim_val} by chunk({chunks_val}) can change "
+            f"with its length, while the traced graph has {chunks_val} outputs."
+        )
     assert input.shape[dim_val] % chunks_val == 0
     iannos = [ShapeAnno.create_shape_str(input.shape)]
     oannos = [copy.copy(iannos[0]) for _ in range(chunks_val)]
-    is_dyn_chunk = not input.dim_tracks[dim_val].is_constant
+    # the chunk length also depends on a dynamic number of chunks
+    is_dyn_chunk = not input.dim_tracks[dim_val].is_constant or bool(_dynamic_arg_objects(chunks))
     iannos[0][dim_val] = '?' if is_dyn_chunk else str(input.shape[dim_val])
     for oanno in oannos:
         oanno[dim_val] = '?' if is_dyn_chunk else str(input.shape[dim_val] // chunks_val)
@@ -2737,8 +3339,8 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
     out_shape_known: List[int] = []
     # number of tensor / list indices, and the masked dims of a bool tensor index in the output
     num_adv_indices, bool_mask_pos, bool_mask_len = 0, None, 0
-    # (out_dim_idx, dep_list) for sliced dynamic dims whose output anno is a literal int
-    dynamic_sliced_dims: List[Tuple[int, List[Any]]] = []
+    # (out_dim_idx, dep_list, sym_expr or None) for sliced dynamic dims, whose output anno is '?'
+    dynamic_sliced_dims: List[Tuple[int, List[Any], Any]] = []
     for slicer in slicers:
         slicer_val = slicer.value if (isinstance(slicer, IRObject) and not isinstance(slicer, IRTensor)) else slicer
         if slicer_val is None:
@@ -2790,7 +3392,24 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 )
                 edim_ou.append('?' if is_dyn_slice else str(dimlen))
                 if is_dyn_slice:
-                    dynamic_sliced_dims.append((out_dim, [tensor.dim_tracks[in_idx]] + slice_deps))
+                    # `x[:, a:]` and `x[:, a:-k]` (constant a >= 0, k > 0) give the dim minus constants,
+                    # assuming the dim stays long enough at runtime, as when tracing.
+                    expr = None
+                    dim_expr = _expr_of_track(tensor.dim_tracks[in_idx], tensor.shape[in_idx])
+                    if not slice_deps and traced_slice.step in (None, 1):
+                        a = traced_slice.start or 0
+                        b = traced_slice.stop
+                        if a >= 0 and (b is None or b < 0):
+                            expr = _sym_op('sub', dim_expr, a - (b or 0))
+                    elif traced_slice.start in (None, 0) and traced_slice.step in (None, 1) \
+                            and isinstance(slicer_val.stop, IRObject) and all(d is slicer_val.stop for d in slice_deps):
+                        # `x[:, :n * k]` with `n = L // k` for the dim length L (e.g. cropping to whole frames):
+                        # the stop is not larger than L, so it is the length.
+                        stop_expr = _expr_of_value(slicer_val.stop)
+                        if isinstance(stop_expr, tuple) and stop_expr[0] == 'mul' and isinstance(stop_expr[2], int) \
+                                and stop_expr[1] == ('floordiv', dim_expr, stop_expr[2]) and stop_expr[2] > 0:
+                            expr = stop_expr
+                    dynamic_sliced_dims.append((out_dim, [tensor.dim_tracks[in_idx]] + slice_deps, expr))
             out_shape_known.append(dimlen)
             in_idx += 1
         elif isinstance(slicer_val, IRTensor):
@@ -2835,7 +3454,14 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 output_shape_unkonwn = True
             else:
                 lshape = list_shape(slicer_val)
-                edim_ou.extend([str(a) for a in lshape])
+                if isinstance(slicer, IRObject) and _is_self_dynamic(slicer):
+                    # The length of a dynamic list (e.g. a graph input) can change at runtime.
+                    # Otherwise `x[:, ids]` takes the traced length of ids as constant.
+                    for _ in lshape:
+                        dynamic_sliced_dims.append((len(edim_ou), [slicer], None))
+                        edim_ou.append('?')
+                else:
+                    edim_ou.extend([str(a) for a in lshape])
                 out_shape_known.extend(lshape)
         else:
             raise RuntimeError(f"Unsupported slicer {slicer}. you may need to wrap related logic in a Customized Op.")
@@ -2888,8 +3514,8 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                   data_dependent_shape=data_dependent_shape)
     if not output_shape_unkonwn and dynamic_sliced_dims:
         output = IRFullTensor(tuple(out_shape_known))
-        for out_dim, deps in dynamic_sliced_dims:
-            output.set_dim_track(out_dim, ValueTrack.new(deps))
+        for out_dim, deps, expr in dynamic_sliced_dims:
+            output.set_dim_track(out_dim, _set_sym_expr(ValueTrack.new(deps), expr))
         op.set_output(0, output)
     return op
 
@@ -3282,7 +3908,13 @@ def Size(tensor, dim=None, signature = None) -> Union[List[int], IRPyFunc]:
     # or read the local shard and scale it by the partition number.
     assert isinstance(tensor, IRTensor)
     dim_val = _unwrap_value(dim)
-    if isinstance(dim_val, int):
+    if isinstance(dim, IRObject) and not dim.is_constant:
+        # The dim read is decided at runtime, so the size can be any dim of the tensor.
+        # Otherwise `x.size(d)` with a dynamic d takes the traced dim, which can be constant.
+        vt = ValueTrack.new(list(tensor.dim_tracks) + [dim])
+        vt.is_constant = False
+        val = IRObject(name='size', value=tensor.shape[dim_val], value_track=vt)
+    elif isinstance(dim_val, int):
         val = IRObject(name='size', value=tensor.shape[dim_val], value_track=tensor.dim_tracks[dim_val])
     else:
         val = tuple(IRObject('size', value=s, value_track=t) for s, t in zip(tensor.shape, tensor.dim_tracks))
@@ -3472,6 +4104,10 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         # if index is not constant, than the out is not constant
         is_constant = not ir_object_contains_dynamic(index)
         val = obj[_unwrap_value(index)]
+        if isinstance(val, IRObject) and not isinstance(val, IRTensor):
+            # e.g. `x.shape[d]`: the item is an IRObject, which is not wrapped in another one
+            is_constant = is_constant and val.is_constant
+            val = val.value
         out = IRObject(name='getitem', value=val, is_constant=is_constant)
         return IRPyFunc(signature, [obj, index], [out])
     return obj[index]
@@ -3994,7 +4630,8 @@ def Conv1D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     oC, iCg, kW = weight.shape
     oW = (iW + 2 * padding_val[0] - effective_kernel_size - 1) // stride_val[0] + 1
     (iW_anno,), (oW_anno,), (oW_track,) = _dynamic_spatial_dims(
-        input, [iW], [oW], [stride, padding, dilation], same_size=is_same_padding)
+        input, [iW], [oW], [stride, padding, dilation], same_size=is_same_padding,
+        affine=[(1, 2 * padding_val[0] - effective_kernel_size - 1, stride_val[0], 1)])
     if iC // groups_val != iCg:
         raise ValueError(f'Input shape and weight shape are not compatible for the number of groups. input shape: {input.shape}, weight shape: {weight.shape}, groups: {groups_val}')
     if oC % groups_val != 0:
@@ -4079,7 +4716,8 @@ def ConvTranspose1D(input, weight, bias=None, stride=1, padding=0, output_paddin
     kW = weight.shape[2]
     oW = (iW - 1) * stride_val[0] - 2 * padding_val[0] + dilation_val[0] * (kW - 1) + output_padding_val[0] + 1
     (iW_anno,), (oW_anno,), (oW_track,) = _dynamic_spatial_dims(
-        input, [iW], [oW], [stride, padding, output_padding, dilation])
+        input, [iW], [oW], [stride, padding, output_padding, dilation],
+        affine=[(stride_val[0], -stride_val[0] - 2 * padding_val[0] + dilation_val[0] * (kW - 1) + output_padding_val[0] + 1, 1, 0)])
     # iC+ represents the merging of input channels
     # Example: If the input is (batch_size, 3, 32), with three input channels
     # Partition: The 3 input channels can be logically divided into 3 subsets (each subset contains 1 channel).
@@ -4154,7 +4792,8 @@ def Conv2D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     oH = (iH + 2 * padding_val[0] - dilation_val[0] * (kH - 1) - 1) // stride_val[0] + 1
     oW = (iW + 2 * padding_val[1] - dilation_val[1] * (kW - 1) - 1) // stride_val[1] + 1
     (iH_anno, iW_anno), (oH_anno, oW_anno), (oH_track, oW_track) = _dynamic_spatial_dims(
-        input, [iH, iW], [oH, oW], [stride, padding, dilation], same_size=is_same_padding)
+        input, [iH, iW], [oH, oW], [stride, padding, dilation], same_size=is_same_padding,
+        affine=[(1, 2 * padding_val[i] - dilation_val[i] * (kk - 1) - 1, stride_val[i], 1) for i, kk in enumerate((kH, kW))])
 
     if iC // groups_val != iCg:
         raise ValueError(f'Input shape and weight shape are not compatible for the number of groups. input shape: {input.shape}, weight shape: {weight.shape}, groups: {groups_val}')
@@ -4239,7 +4878,9 @@ def ConvTranspose2D(input, weight, bias=None, stride=1, padding=0, output_paddin
     oH = (iH - 1) * stride_val[0] - 2 * padding_val[0] + dilation_val[0] * (kH - 1) + output_padding_val[0] + 1
     oW = (iW - 1) * stride_val[1] - 2 * padding_val[1] + dilation_val[1] * (kW - 1) + output_padding_val[1] + 1
     (iH_anno, iW_anno), (oH_anno, oW_anno), (oH_track, oW_track) = _dynamic_spatial_dims(
-        input, [iH, iW], [oH, oW], [stride, padding, output_padding, dilation])
+        input, [iH, iW], [oH, oW], [stride, padding, output_padding, dilation],
+        affine=[(stride_val[i], -stride_val[i] - 2 * padding_val[i] + dilation_val[i] * (kk - 1) + output_padding_val[i] + 1, 1, 0)
+                for i, kk in enumerate((kH, kW))])
     if input.shape[-3] != weight.shape[0]:
         raise ValueError(f'Input channels and weight input channels must be the same. input channels: {input.shape[-3]}, weight input channels: {weight.shape[0]}')
     if input.shape[-3] % groups_val != 0:
@@ -4343,6 +4984,9 @@ def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, s
     """
     torch.gather(input, dim, index, *, sparse_grad=False, out=None) -> Tensor
     """
+    if isinstance(dim, IRObject) and not dim.is_constant:
+        # the annotation would only hold for the traced dim (see `keep_unregistered_if_dynamic_structure`)
+        return _keep_unregistered('gather', signature, [input, dim, index], sparse_grad=sparse_grad)
     dim_value = _unwrap_value(dim)
     if not (-len(input.shape) <= dim_value < len(input.shape)):
         raise ValueError(f"Dimension {dim_value} is out of bounds for input with {len(input.shape)} dimensions.")

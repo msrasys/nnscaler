@@ -10,7 +10,9 @@ from nnscaler.graph.parser.converter import convert_model
 from nnscaler import register_op, mark_dynamic
 
 from nnscaler.graph.parser.value_tracker import _logger as value_tracker_logger
+from nnscaler.graph.function.function import _logger as _function_logger
 from nnscaler.ir.cten import IR, IRObject
+from nnscaler.graph.function.dimops import IRDimops
 
 from ...utils import replace_all_device_with, catch_log
 
@@ -630,11 +632,11 @@ def test_squeeze_dynamic_dim_traced_as_one():
         def forward(self, x: torch.Tensor):
             return x.squeeze(0)
 
-    # squeezing a dynamic dim traced as 1 changes the output rank at runtime
+    # squeezing a dynamic dim traced as 1 changes the output rank at runtime if it is larger, which is warned
     dummy_input = {'x': mark_dynamic(torch.randn(1, 6), [0])}
-    with tempfile.TemporaryDirectory() as tempdir:
-        with pytest.raises(RuntimeError, match='squeeze removes dynamic dimension 0'):
-            convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    assert 'squeeze removes dynamic dimension 0' in log_stream.getvalue()
 
 
 @replace_all_device_with('cpu')
@@ -1044,7 +1046,7 @@ def test_static_through_non_shape_objects():
 
         def forward(self, x: torch.Tensor):
             # the tuple from an unregistered op cannot be folded, but it does not change shapes
-            y = self.lin(x.unbind(1)[0])
+            y = self.lin(torch.aminmax(x, dim=1)[0])
             # neither does `self.training`
             z = torch.nn.functional.dropout(y, training=self.training)
             return y.view(2, 2, 8), z, my_select_positive_undeclared(z)
@@ -1129,7 +1131,7 @@ def test_reshape_product_dims():
                                  attr_savedir=tempdir, constant_folding=False)
     views = [n for n in ir_graph.nodes() if n.signature in ('torch.Tensor.view', 'torch.Tensor.reshape')]
     # the merged dim is known as b * s
-    assert views[0].output(0).dim_tracks[0].factors is not None
+    assert views[0].output(0).dim_tracks[0].sym_expr is not None
     # so the following views can partition it
     assert str(views[1].anno) == '(a 6^) b -> a ?^ b'
     assert str(views[2].anno) == 'a b -> a b'
@@ -1204,3 +1206,301 @@ def test_whole_dim_slices_and_scalar_creation():
         assert n.output(0).dim_tracks[1] is x_in.dim_tracks[1]
         assert n.algorithm('dim').satisfy(idx=0, dim=1, num=2)
     assert any(n.signature == 'torch.Tensor.new_zeros' for n in ir_graph.nodes())
+
+
+@replace_all_device_with('cpu')
+def test_sym_expr_of_derived_dims():
+    class MyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(8, 8, kernel_size=3, stride=2, padding=1)
+
+        def forward(self, x: torch.Tensor):
+            b, s = x.size(0), x.size(1)
+            n = b * s
+            return (
+                torch.cat([x, x], dim=1), torch.nn.functional.pad(x, (0, 0, 1, 2)),
+                x[:, 1:], x[:, :-1], self.conv(x.transpose(1, 2)), torch.zeros(n),
+            )
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 8), [0, 1])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    x_in = ir_graph.inputs()[0]
+    b, s = (('track', dt.value_id) for dt in x_in.dim_tracks[:2])
+    cat, pad, shift_l, shift_r, conv, zeros = ir_graph.outputs()
+    assert cat.dim_tracks[1].sym_expr == ('add', s, s)
+    assert pad.dim_tracks[1].sym_expr == ('add', s, 3)
+    # constants are folded, with `s - 1` as `s + -1`
+    assert shift_l.dim_tracks[1].sym_expr == ('add', s, -1)
+    assert shift_r.dim_tracks[1].sym_expr == ('add', s, -1)
+    # (s + 2 * 1 - 2 - 1) // 2 + 1
+    assert conv.dim_tracks[2].sym_expr == ('add', ('floordiv', ('add', s, -1), 2), 1)
+    assert zeros.dim_tracks[0].sym_expr == ('mul', b, s)
+
+
+@register_op('a -> a n')
+def my_tile(x: torch.Tensor, n: int) -> torch.Tensor:
+    return x[:, None].expand(-1, n)
+
+
+@replace_all_device_with('cpu')
+def test_kwarg_identifier_keeps_track():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor):
+            return my_tile(x, y.size(0))
+
+    dummy_input = {'x': torch.randn(4), 'y': mark_dynamic(torch.randn(3), [0])}
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    y_in = ir_graph.inputs()[1]
+    node = [n for n in ir_graph.nodes() if n.signature.endswith('my_tile')][0]
+    # the argument is kept, so the generated code takes the runtime value
+    assert isinstance(node.kwargs['n'], IRObject) and not node.kwargs['n'].is_constant
+    # and the dim of its identifier has its length
+    assert node.output(0).dim_tracks[1] is y_in.dim_tracks[0]
+
+
+@register_op('(h a) b -> h (a b)')
+def my_split_rows(x: torch.Tensor, h: int) -> torch.Tensor:
+    return x.reshape(h, -1)
+
+
+@register_op('a h -> a h')
+def my_scale_cols(x: torch.Tensor, h: int) -> torch.Tensor:
+    # h is the number of heads, not the length of the dim h
+    return x * h
+
+
+@replace_all_device_with('cpu')
+def test_kwarg_identifier_in_input_dims():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, z: torch.Tensor, h: int):
+            return my_split_rows(x, h), my_scale_cols(z, h)
+
+    dummy_input = {'x': torch.randn(40, 10), 'z': torch.randn(3, 4), 'h': 4}
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    split_node = [n for n in ir_graph.nodes() if n.signature.endswith('my_split_rows')][0]
+    h_track = split_node.kwargs['h'].value_track
+    rows, cols = ir_graph.outputs()
+    assert rows.dim_tracks[0] is h_track
+    # a in `(h a)` is 40 // h, which changes with the dynamic h
+    assert not rows.dim_tracks[1].is_constant
+    # The length of a non-hidden input dim comes from the input,
+    # so an argument with the same name is not related to it.
+    assert cols.dim_tracks[1] is not h_track and cols.dim_tracks[1].is_constant
+
+
+@replace_all_device_with('cpu')
+def test_reshape_after_derived_dims():
+    class MyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv1d(8, 8, kernel_size=3, padding=1)
+
+        def forward(self, x: torch.Tensor):
+            b, s = x.size(0), x.size(1)
+            # a padded dim is s + 2, kept as a symbol in products
+            y = torch.nn.functional.pad(x, (0, 0, 1, 1))
+            n = y.size(1)
+            a = y.reshape(b, n * 8).view(b, n, 8)
+            # a conv keeping the length and a residual make the conv output dim equal to s
+            z = self.conv(x.transpose(1, 2)).transpose(1, 2) + x
+            c = z.reshape(b, s * 8).view(b, s, 8)
+            return a, c
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 8), [0, 1])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    x_in = ir_graph.inputs()[0]
+    views = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.view']
+    for view in views:
+        assert str(view.anno) == 'a (b 8^) -> a b 8^'
+        assert view.algorithm('dim').satisfy(idx=0, dim=1, num=2)
+    # the input dim does not get an expression referring to itself
+    assert x_in.dim_tracks[1].sym_expr is None
+
+
+@replace_all_device_with('cpu')
+def test_dynamic_list_inputs():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, ids: list, lens: list):
+            return x[:, ids], torch.tensor(lens)
+
+    dummy_input = {'x': torch.randn(2, 6, 8), 'ids': [0, 2, 4], 'lens': [3, 5]}
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    picked, lens = ir_graph.outputs()
+    # the lengths of the input lists can change at runtime
+    assert [dt.is_constant for dt in picked.dim_tracks] == [True, False, True]
+    assert not lens.dim_tracks[0].is_constant
+
+
+@replace_all_device_with('cpu')
+def test_unbind_keeps_tracks():
+    class MyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = torch.nn.Linear(16, 48)
+
+        def forward(self, x: torch.Tensor):
+            b, s, c = x.shape
+            qkv = self.qkv(x).reshape(b, s, 3, 4, 4).permute(2, 0, 3, 1, 4)
+            q, k, v = qkv.unbind(0)
+            return (q * k + v).transpose(1, 2).reshape(b, s, c)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 16), [0, 1])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    reshape = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.reshape'][-1]
+    assert str(reshape.anno) == 'a b c 4^ -> a b (c 4^)'
+
+
+@replace_all_device_with('cpu')
+def test_iteration_keeps_tracks():
+    class MyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor, past: tuple):
+            # a loop over the items of a tuple, unrolled by tracing
+            outs = [self.lin(t) for t in x.unbind(2)]
+            for k, v in past:
+                outs.append(k + v)
+            return outs
+
+    dummy_input = {
+        'x': mark_dynamic(torch.randn(2, 6, 3, 8), [0, 1]),
+        'past': ((mark_dynamic(torch.randn(2, 6, 8), [0, 1]), mark_dynamic(torch.randn(2, 6, 8), [0, 1])),),
+    }
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    for out in ir_graph.outputs()[0]:
+        assert [dt.is_constant for dt in out.dim_tracks] == [False, False, True]
+
+
+@replace_all_device_with('cpu')
+def test_data_dependent_tuple_and_one_hot():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, idx: torch.Tensor):
+            # a 1-d nonzero with as_tuple gives a tuple of a single tensor
+            pos = torch.nonzero(x > 0, as_tuple=True)[0]
+            return pos * 2, torch.nn.functional.one_hot(idx), torch.nn.functional.one_hot(idx, 4).view(-1, 4)
+
+    dummy_input = {'x': torch.randn(6), 'idx': torch.tensor([0, 2, 1])}
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    pos, auto_classes, given_classes = ir_graph.outputs()
+    assert not pos.dim_tracks[0].is_constant
+    # the number of classes is the max index plus 1 for `num_classes=-1`
+    assert auto_classes.dim_tracks[0].is_constant and not auto_classes.dim_tracks[1].is_constant
+    assert all(dt.is_constant for dt in given_classes.dim_tracks)
+
+
+@replace_all_device_with('cpu')
+def test_view_with_exact_divisions():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            b, h, w, c = x.shape
+            # window partition: the view fails unless h and w are divisible by 4
+            return x.view(b, h // 4, 4, w // 4, 4, c)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 8, 12, 16), [0, 1, 2])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    view = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.view'][0]
+    assert str(view.anno) == 'a (b 4^) (c 4^) d -> a b 4^ c 4^ d'
+    assert all(view.algorithm('dim').satisfy(idx=0, dim=d, num=2) for d in (0, 3))
+
+
+@replace_all_device_with('cpu')
+def test_dynamic_structure_arguments():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, n: int, idx: torch.Tensor):
+            # which dim is reduced is decided at runtime
+            a = torch.amax(x, dim=n)
+            # the classes come from the max of the whole tensor
+            b = torch.nn.functional.one_hot(idx)
+            return a, b
+
+    dummy_input = {'x': torch.randn(4, 6, 8), 'n': 1, 'idx': torch.tensor([0, 2, 1, 3])}
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    amax = [n for n in ir_graph.nodes() if n.signature == 'torch.amax'][0]
+    # kept as an unregistered op, with dynamic outputs
+    assert not isinstance(amax, IRDimops)
+    assert not any(dt.is_constant for dt in amax.output(0).dim_tracks)
+    one_hot = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
+    assert not one_hot.algorithm('dim').satisfy(idx=0, dim=0, num=2)
+
+
+@replace_all_device_with('cpu')
+def test_crop_to_whole_frames():
+    class MyModule(torch.nn.Module):
+        def forward(self, w: torch.Tensor):
+            b, t = w.shape
+            n = t // 16
+            # crop to whole frames of 16, then split into frames
+            return w[:, :n * 16].reshape(b, n, 16)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'w': mark_dynamic(torch.randn(2, 67), [0, 1])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    reshape = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.reshape'][0]
+    assert str(reshape.anno) == 'a (b 16^) -> a b 16^'
+    assert reshape.algorithm('dim').satisfy(idx=0, dim=1, num=2)
+
+
+@replace_all_device_with('cpu')
+def test_dynamic_dim_arguments_of_size_and_gather():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, d: int, idx: torch.Tensor):
+            # the dim read or gathered is decided at runtime
+            return torch.zeros(x.size(d)), torch.gather(x, d, idx)
+
+    dummy_input = {'x': torch.randn(4, 6), 'd': 1, 'idx': torch.zeros(4, 6, dtype=torch.long)}
+    for constant_folding in (False, True):
+        with tempfile.TemporaryDirectory() as tempdir:
+            ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=constant_folding)
+        zeros, _ = ir_graph.outputs()
+        assert not zeros.dim_tracks[0].is_constant
+        gather = [n for n in ir_graph.nodes() if n.signature == 'torch.gather'][0]
+        assert not isinstance(gather, IRDimops)
+
+
+@replace_all_device_with('cpu')
+def test_dynamic_number_of_outputs():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, n: int):
+            return x.chunk(n, 1)
+
+    # the traced number of outputs is kept with a warning
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        ir_graph = convert_model(MyModule(), {'x': torch.randn(2, 8), 'n': 2}, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' in log_stream.getvalue()
+    # the chunk length depends on the dynamic n
+    assert all(not out.dim_tracks[1].is_constant for out in ir_graph.outputs())
+
+
+@replace_all_device_with('cpu')
+def test_split_dynamic_dim_by_dynamic_size():
+    class BySize(torch.nn.Module):
+        def forward(self, x: torch.Tensor, n: int):
+            return x.split(n, 1)
+
+    class ByDim(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            # the split size scales with the dim, so there are always 2 outputs
+            return x.split(x.size(1) // 2, 1)
+
+    dummy_input = {'x': mark_dynamic(torch.randn(2, 8, 4), [1])}
+    # the number of outputs depends on n, which is warned
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        convert_model(BySize(), {**dummy_input, 'n': 4}, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' in log_stream.getvalue()
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        ir_graph = convert_model(ByDim(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' not in log_stream.getvalue()
+    assert len(ir_graph.outputs()) == 2

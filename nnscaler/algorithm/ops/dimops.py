@@ -8,7 +8,7 @@ from nnscaler.algorithm.generics import GenericDistAlgo
 
 from nnscaler.graph.function.dimops import IRDimops, DimAnno, DimopSplit, TransformRule
 from nnscaler.ir.tensor import IRSubTensor
-from nnscaler.ir.cten import IRTensor
+from nnscaler.ir.cten import IRTensor, IRObject
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.graph import IRGraph
 from collections import deque
@@ -109,6 +109,14 @@ class DimSplitEinops(GenericDistAlgo):
             adim, reduce = self.get_identifier_reduce(idx, dim, num)
             if adim is None: return False
             dimlen = node.anno.getlen(adim)
+            arg = node.kwargs.get(adim)
+            if isinstance(arg, IRObject) and not isinstance(arg, IRTensor) and not arg.is_constant:
+                # The rules (default or special) rewrite the argument of the identifier,
+                # but a dynamic argument is a runtime value that cannot be rewritten,
+                # and replacing it with its traced value would bake that value.
+                # TODO: support it by an argument computed at runtime (e.g. `h // num`),
+                # which needs the generated code to emit such expressions.
+                return False
             # first check node special rules first
             for rule in node.transform_rules:
                 splits = rule.inputs() + rule.outputs()
@@ -169,7 +177,14 @@ class DimSplitEinops(GenericDistAlgo):
         for nid in range(num):
             inputs = [t[nid] for t in ins]
             outputs = [t[nid] for t in ous]
-            kwargs = rule.modifier()(node.kwargs, idx, dim, num, nid)
+            # Modifiers (including those of registered ops) compute the new arguments from values,
+            # so a constant IRObject argument is given as its value.
+            # A dynamic one of the partitioned identifier is refused by `satisfy`.
+            node_kwargs = {
+                k: v.value if isinstance(v, IRObject) and not isinstance(v, IRTensor) and v.is_constant else v
+                for k, v in node.kwargs.items()
+            }
+            kwargs = rule.modifier()(node_kwargs, idx, dim, num, nid)
             sub_node: IRDimops = node.new(inputs, outputs, no_grad_reduce_inputs=rule.no_grad_reduce_inputs, **kwargs)
             sub_node.verify_shape()
             sub_nodes.append(sub_node)
@@ -244,9 +259,11 @@ class DimSplitEinops(GenericDistAlgo):
         def modify(kwargs: Dict, idx: int, dim: int, num: int, pos: int):
             updated_kwargs = dict(**kwargs)
             if adim in updated_kwargs:
-                assert updated_kwargs[adim] % num == 0, \
-                    f"cannot set kwargs: {adim}: {updated_kwargs[adim]} % num ({num}) != 0"
-                updated_kwargs[adim] = updated_kwargs[adim] // num
+                arg = updated_kwargs[adim]
+                # a constant IRObject has a fixed value (a dynamic one is refused by `satisfy`)
+                arg = arg.value if isinstance(arg, IRObject) else arg
+                assert arg % num == 0, f"cannot set kwargs: {adim}: {arg} % num ({num}) != 0"
+                updated_kwargs[adim] = arg // num
             return updated_kwargs
 
         # collect inputs whose grad should not be reduced when splitting on adim

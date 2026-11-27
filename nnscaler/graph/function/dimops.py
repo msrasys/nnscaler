@@ -949,13 +949,12 @@ class IRDimops(IRFwOperation):
                 f"cannot resolve the length of this identifier for shape inference. "
             )
 
-        if isinstance(kwargs[identifier], IRObject):
-            _logger.warning(
-                f"Function {signature}: Found identifier {identifier} in kwargs to be IRObject, "
-                f"this will turn it into a static value. Pay attention to the usage "
-                f"in dynamic-shape scenarios")
-            kwargs[identifier] = kwargs[identifier].value
-        length = kwargs[identifier]
+        # The traced value only gives the length for shape inference.
+        # An IRObject argument is kept in kwargs, so the generated code takes its runtime value,
+        # and the value tracker relates the dims of this identifier to its track.
+        # Replacing it with the traced value would bake that value into the generated code.
+        arg = kwargs[identifier]
+        length = arg.value if isinstance(arg, IRObject) else arg
         if not isinstance(length, int):
             raise ValueError(
                 f"Function {signature}: identifier {identifier} in kwargs "

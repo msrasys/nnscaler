@@ -656,12 +656,14 @@ class ValueTrack:
     # Such a value always stays dynamic,
     # even when it is found equivalent to a constant (see ValueTracker).
     is_dynamic_input: bool = False
-    # (coef, value_ids): the value is exactly `coef` times the product of the values of these tracks
-    # (an id appears once per factor), e.g. a dim merged from (b, s, 4) by a view is (4, (b, s)).
-    # None if it is not known as such a product.
+    # How the value is computed from other values, if known:
+    # an int, `('track', value_id)` for the value of another track,
+    # or `(op, lhs, rhs)` with op in 'add', 'sub', 'mul' and 'floordiv' on such expressions,
+    # e.g. a dim merged from (b, s, 4) by a view is `('mul', ('mul', ('track', b), ('track', s)), 4)`.
+    # The tracks referred to have no expression themselves (they are inlined).
     # Only dependencies tell that a value is derived from others, but not how,
     # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
-    factors: Optional[tuple[int, tuple[int, ...]]] = None
+    sym_expr: Optional[Any] = field(default=None, repr=False)
 
     def with_no_dep(self) -> 'ValueTrack':
         """
@@ -707,8 +709,8 @@ class ValueTrack:
 
         self.is_constant = self.is_constant and other.is_constant
         self.is_dynamic_input = self.is_dynamic_input or other.is_dynamic_input
-        if self.factors is None:
-            self.factors = other.factors
+        if self.sym_expr is None:
+            self.sym_expr = other.sym_expr
         return self
 
     @classmethod

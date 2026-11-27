@@ -18,7 +18,7 @@ from nnscaler.graph.parser.value_tracker import ValueTracker
 from nnscaler.graph.parser.mapping import SignFx2Op
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.graph.function.dimops import IRDimops
-from nnscaler.graph.function.function import any_ir_object_satisfy
+from nnscaler.graph.function.function import any_ir_object_satisfy, keep_unregistered_if_dynamic_structure
 from nnscaler.graph.tracer import TensorMetadata, DICT_KEYS_TYPE, DICT_VALUES_TYPE, DICT_ITEMS_TYPE
 
 import torch.fx
@@ -305,7 +305,7 @@ class FxModuleParser:
             constant_folding = op_context[fields(OpContext).constant_folding]
 
         if SignFx2Op.exist(fsig):
-            ir_node = SignFx2Op.map(fsig)(*input_vals, **kwargs)
+            ir_node = keep_unregistered_if_dynamic_structure(SignFx2Op.map(fsig)(*input_vals, **kwargs))
         else:
             # FIXME: handle cases for IRObject in kwargs
             # case1: unknown torch operator
