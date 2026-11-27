@@ -3,7 +3,7 @@
 
 from collections import defaultdict
 import logging
-from typing import Any
+from typing import Any, Optional
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack
@@ -20,17 +20,14 @@ _logger = logging.getLogger(__name__)
 _DATA_DEPENDENT_SHAPE_FUNCS = {
     f'{prefix}.{name}'
     for prefix in ('torch', 'torch.Tensor')
-    for name in ('masked_select', 'unique', 'unique_consecutive', 'argwhere', 'nonzero', 'bincount', 'repeat_interleave')
+    for name in ('masked_select', 'unique', 'unique_consecutive', 'argwhere', 'bincount', 'repeat_interleave')
 } | {'torch.functional.unique', 'torch.functional.unique_consecutive'}
 
 
-def _expr_refers_to(expr: Any, value_ids: set[int]) -> bool:
-    """Whether a `ValueTrack.sym_expr` refers to any of the tracks."""
-    if isinstance(expr, tuple):
-        if expr[0] == 'track':
-            return expr[1] in value_ids
-        return _expr_refers_to(expr[1], value_ids) or _expr_refers_to(expr[2], value_ids)
-    return False
+class _TensorItem:
+    """An item of a tensor in an iteration (see `ValueTracker._track_iteration`)."""
+    def __init__(self, tensor: IRTensor):
+        self.tensor = tensor
 
 
 def _shape_source_tracks(obj: Any, own_track: ValueTrack = None) -> list[ValueTrack]:
@@ -207,8 +204,8 @@ class ValueTracker:
             for obj in node.oobjs():
                 node_value_ids.update(self._track_value(obj))
 
-        # collect extra value tracks from dimops, and conservatively mark outputs of
-        # unregistered ops as dynamic when any input carries a dynamic track.
+        # Collect extra value tracks from dimops,
+        # and conservatively mark outputs of unregistered ops as dynamic when any input carries a dynamic track.
         for node in nodes:
             # IRDimops: use annotation
             # IRPyFunc: will maintain the tracks of its non-tensor outputs in function.py,
@@ -264,16 +261,13 @@ class ValueTracker:
             #    turns e.g. the hidden dim of the whole residual stream and the weights dynamic,
             #    which blocks partitioning on them.
             # 3. Otherwise, the class is dynamic if any value is dynamic.
-            # TODO: equivalence from broadcasting elementwise ops is not exact.
-            # For `x + table` with an inferred dynamic `x` dim (e.g. from `[:, :-1]`)
+            # Equivalence from broadcasting elementwise ops relies on the assumption
+            # that a dim traced longer than 1 is not 1 at runtime (see `_broadcast_dim` in function.py).
+            # E.g. for `x + table` with an inferred dynamic `x` dim (e.g. from `[:, :-1]`)
             # traced with the same length as a constant `table` dim,
-            # both dims share one identifier and become equivalent,
-            # so the `x` dim is made constant by rule 2,
-            # although it can still be 1 at runtime and broadcast.
-            # (A dim marked by `mark_dynamic` is protected by rule 1.)
-            # The fix belongs to `_handle_broadcast` / `_handle_broadcast_multi` in function.py,
-            # where broadcasting is known:
-            # give such a dynamic dim its own frozen identifier instead of sharing one.
+            # both dims share one identifier, and the `x` dim is made constant by rule 2,
+            # as it must equal the `table` dim unless it broadcasts as 1.
+            # (A dim marked by `mark_dynamic` stays dynamic by rule 1.)
             has_dynamic_input = any(self._vtm[vid].is_dynamic_input for vid in equiv_ids)
             has_provable_constant = any(
                 self._vtm[vid].is_constant and self._vtm[vid].deps == [] for vid in equiv_ids
@@ -299,7 +293,7 @@ class ValueTracker:
                         .difference(self._removed_value_ids)
                     )
                 rep_one.is_constant = rep_one.is_constant and self._vtm[vid].is_constant
-                if rep_one.sym_expr is None and not _expr_refers_to(self._vtm[vid].sym_expr, equiv_ids):
+                if rep_one.sym_expr is None and not ValueTrack.expr_refers_to(self._vtm[vid].sym_expr, equiv_ids):
                     # An expression of a member referring to the class itself is not a definition of it,
                     # e.g. `conv(x) + x` makes x's dim s equal to the conv output dim with `(s - 1) + 1`.
                     rep_one.sym_expr = self._vtm[vid].sym_expr
@@ -410,22 +404,24 @@ class ValueTracker:
                 self._update_constness(obj)
 
     def _track_iteration(self, node: IRFwOperation) -> bool:
-        """Relate the items taken by `next` from an `iter` of a tuple / list to the items of it.
+        """Relate the items taken by `next` from an iterator to the items it iterates.
 
-        A loop like `for t in x.unbind(2)` (or over a tuple input like `past_key_values`)
+        A loop like `for t in x.unbind(2)` (or over a tuple input like `past_key_values`,
+        a tensor like `for row in x`, or `reversed(...)` of them)
         gives `next` outputs that are new values from tracing, related to nothing,
         and would be taken as constant.
         The items are taken in order, as the loop is unrolled by tracing.
+        An item of a tensor is a slice of its first dim, which has the other dims.
 
         Returns:
             bool: whether the node is tracked here.
         """
         sig = getattr(node, 'signature', None)
-        if sig == 'builtins.iter' and len(node.inputs()) == 1 and len(node.outputs()) == 1:
-            container = node.input(0)
-            items = container.value if isinstance(container, IRObject) and not isinstance(container, IRTensor) else container
-            if isinstance(items, (list, tuple)) and isinstance(node.output(0), IRObject):
-                self._iter_items[node.output(0).tid] = list(items)
+        if sig in ('builtins.iter', 'builtins.reversed') and len(node.inputs()) == 1 and len(node.outputs()) == 1:
+            items = self._iterated_items(node.input(0))
+            if items is not None and isinstance(node.output(0), IRObject):
+                # an iterator of an iterator (e.g. `iter(reversed(x))`) takes the same items
+                self._iter_items[node.output(0).tid] = items[::-1] if sig == 'builtins.reversed' else items
             return False
         if sig != 'builtins.next' or not node.inputs() or len(node.outputs()) != 1:
             return False
@@ -433,12 +429,34 @@ class ValueTracker:
         items = self._iter_items.get(it.tid) if isinstance(it, IRObject) else None
         if not items:
             return False
-        self._link_equal(items.pop(0), node.output(0))
+        item = items.pop(0)
+        if isinstance(item, _TensorItem):
+            # the item has the dims of the tensor except the first one
+            out = node.output(0)
+            if isinstance(out, IRTensor) and len(out.shape) == len(item.tensor.shape) - 1:
+                for sdt, ddt in zip(item.tensor.dim_tracks[1:], out.dim_tracks):
+                    self._add_track_value(sdt)
+                    self._add_track_value(ddt)
+                    self._add_equiv_value(sdt.value_id, ddt.value_id)
+        else:
+            self._link_equal(item, node.output(0))
         return True
+
+    def _iterated_items(self, obj: Any) -> Optional[list[Any]]:
+        """The items iterated by `iter(obj)` (or `reversed(obj)`), None if unknown.
+
+        The list is shared with the iterator `obj` itself, which yields the same items.
+        """
+        if isinstance(obj, IRTensor):
+            return [_TensorItem(obj)] * obj.shape[0] if obj.shape else None
+        if isinstance(obj, IRObject) and obj.tid in self._iter_items:
+            return self._iter_items[obj.tid]
+        items = obj.value if isinstance(obj, IRObject) else obj
+        return list(items) if isinstance(items, (list, tuple)) else None
 
     def _link_equal(self, src: Any, dst: Any):
         """Make the tracks of `dst` equivalent to the tracks of `src`, a value with the same structure."""
-        if isinstance(src, IRObject) and not isinstance(src, IRTensor) and not isinstance(dst, IRObject):
+        if IR.is_object(src) and not isinstance(dst, IRObject):
             src = src.value
         if isinstance(src, IRTensor) and isinstance(dst, IRTensor):
             if src.shape != dst.shape:
@@ -447,8 +465,8 @@ class ValueTracker:
                 self._add_track_value(sdt)
                 self._add_track_value(ddt)
                 self._add_equiv_value(sdt.value_id, ddt.value_id)
-        elif isinstance(dst, IRObject) and not isinstance(dst, IRTensor):
-            if isinstance(src, IRObject) and not isinstance(src, IRTensor):
+        elif IR.is_object(dst):
+            if IR.is_object(src):
                 self._add_track_value(src.value_track)
                 self._add_track_value(dst.value_track)
                 self._add_equiv_value(src.value_track.value_id, dst.value_track.value_id)
@@ -554,7 +572,7 @@ class ValueTracker:
         kwarg_ivt: dict[str, ValueTrack] = {
             name: v.value_track for name, v in node.kwargs.items()
             if name not in non_hidden_ivt
-            and isinstance(v, IRObject) and not isinstance(v, IRTensor)
+            and IR.is_object(v)
             and isinstance(v.value, int) and not isinstance(v.value, bool)
         }
         for vt in kwarg_ivt.values():

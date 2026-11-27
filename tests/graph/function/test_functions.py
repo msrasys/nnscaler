@@ -346,69 +346,6 @@ def test_GetItem():
     # a single bool mask keeps the dims after it partitionable
     op = F.GetItem(IRTensor([3, 4, 2]), IRTensor([3, 4], dtype=torch.bool))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c, d^ e^ -> ? c'
-
-
-def test_irobject_args_constant_folding_false():
-    def T(*shape, dtype=torch.float32):
-        return IRFullTensor(shape, dtype=dtype).tosub()
-
-    def O(val):
-        return IRObject(value=val, is_constant=False)
-
-    def C(val):
-        return IRObject(value=val, is_constant=True)
-
-    # Representative ops across dim/dtype/mode/silent-branch/structured-arg categories.
-    pairs = [
-        (F.Softmax(T(2, 4), dim=O(-1)), F.Softmax(T(2, 4), dim=-1)),
-        (F.Sum(T(2, 4), dim=O((0, 1)), keepdim=O(False)), F.Sum(T(2, 4), dim=(0, 1), keepdim=False)),
-        (F.Mean(T(2, 4), dim=O(1), keepdim=O(True)), F.Mean(T(2, 4), dim=1, keepdim=True)),
-        (F.Norm(T(2, 4), dim=O(1), keepdim=O(True)), F.Norm(T(2, 4), dim=1, keepdim=True)),
-        (F.TorchAny(T(2, 4), dim=O(1), keepdim=O(False)), F.TorchAny(T(2, 4), dim=1, keepdim=False)),
-        (F.Transpose(T(2, 4), O(0), O(1)), F.Transpose(T(2, 4), 0, 1)),
-        (F.Permute(T(2, 3, 4), O((2, 0, 1))), F.Permute(T(2, 3, 4), (2, 0, 1))),
-        (F.Squeeze(T(2, 1, 4), dim=O(1)), F.Squeeze(T(2, 1, 4), dim=1)),
-        (F.Unsqueeze(T(2, 4), dim=O(-1)), F.Unsqueeze(T(2, 4), dim=-1)),
-        (F.Cat([T(2, 4), T(2, 4)], dim=O(1)), F.Cat([T(2, 4), T(2, 4)], dim=1)),
-        (F.Stack([T(2, 4), T(2, 4)], dim=O(1)), F.Stack([T(2, 4), T(2, 4)], dim=1)),
-        (F.Chunk(T(2, 4), C(2), dim=O(1)), F.Chunk(T(2, 4), 2, dim=1)),
-        (F.Split(T(2, 4), C(2), dim=O(1)), F.Split(T(2, 4), 2, dim=1)),
-        # dynamic size arguments change output lengths (see test_value_tracker.py), so size arguments are constant here
-        (F.Topk(T(2, 4), C(2), dim=O(1)), F.Topk(T(2, 4), 2, dim=1)),
-        (F.Flatten(T(2, 3, 4), O(1), O(-1)), F.Flatten(T(2, 3, 4), 1, -1)),
-        (F.LayerNorm(T(2, 4), O((4,)), T(4), T(4)), F.LayerNorm(T(2, 4), (4,), T(4), T(4))),
-        (F.Pad(T(2, 4), C((1, 1)), mode=O('constant'), value=O(0.0)),
-         F.Pad(T(2, 4), (1, 1), mode='constant', value=0.0)),
-        (F.FullSlice(T(2, 4), O(0)), F.FullSlice(T(2, 4), 0)),
-        (F.FullSlice(T(2, 4), C(slice(0, 2))), F.FullSlice(T(2, 4), slice(0, 2))),
-        (F.Zeros(O((2, 4)), dtype=O(torch.float32)), F.Zeros((2, 4), dtype=torch.float32)),
-        (F.FullLike(T(2, 4), O(1.0), dtype=O(torch.float32)), F.FullLike(T(2, 4), 1.0, dtype=torch.float32)),
-        (F.Arange(O(0), O(8), O(2), dtype=O(torch.int64)), F.Arange(0, 8, 2, dtype=torch.int64)),
-        (F.Div(T(2, 4), O(2.0), rounding_mode=O('floor')), F.Div(T(2, 4), 2.0, rounding_mode='floor')),
-        (F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=O(0), max_norm=O(None), norm_type=O(2.0), scale_grad_by_freq=O(False), sparse=O(False)),
-         F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=0)),
-        (F.Unfold(T(1, 3, 8, 8), C(3), C(1), C(0), C(1)), F.Unfold(T(1, 3, 8, 8), 3, 1, 0, 1)),
-        (F.IndexSelect(T(2, 4), O(1), T(2, dtype=torch.long)), F.IndexSelect(T(2, 4), 1, T(2, dtype=torch.long))),
-        # Silent branch bugs previously caused mismatched annotations.
-        (F.Nonzero(T(2, 4), as_tuple=O(False)), F.Nonzero(T(2, 4), as_tuple=False)),
-        (F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none')),
-         F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction='none')),
-        (F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)),
-         F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=False)),
-    ]
-    for op_ir, op_ref in pairs:
-        assert str(op_ir.anno) == str(op_ref.anno)
-    # a dynamic number of chunks gives chunks of an unknown length
-    assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
-
-    # Non-IRDimops ops with IRObject arguments.
-    sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')
-    assert isinstance(sz.output(0), IRObject) and sz.output(0).value == 4
-    ga = F.GetAttr(IRFullTensor((2, 4)), O('shape'), signature='builtins.getattr')
-    assert isinstance(ga.output(0), tuple) and len(ga.output(0)) == 2
-    assert F.FInfo(O(torch.float32)) == torch.finfo(torch.float32)
-
-
     # obj is IRObject: the items of a dynamic object (or picked by a dynamic index) are dynamic
     op = F.GetItem(IRObject(value=[3, 4, 5], is_constant=False), IRObject(value=0, is_constant=False), signature='operator.getitem')
     assert op.outputs()[0].value == 3 and op.outputs()[0].is_constant == False
@@ -434,6 +371,72 @@ def test_irobject_args_constant_folding_false():
     assert op == 4
     op = F.GetItem([3, 4, 2], slice(0, 2, 1))
     assert op == [3, 4]
+
+
+
+def test_irobject_args_constant_folding_false():
+    def T(*shape, dtype=torch.float32):
+        return IRFullTensor(shape, dtype=dtype).tosub()
+
+    def O(val):
+        return IRObject(value=val, is_constant=False)
+
+    def C(val):
+        return IRObject(value=val, is_constant=True)
+
+    # Representative ops across dim/dtype/mode/structured-arg categories,
+    # with constant IRObject arguments (as given without constant folding), which keep the annotations.
+    pairs = [
+        (F.Softmax(T(2, 4), dim=C(-1)), F.Softmax(T(2, 4), dim=-1)),
+        (F.Sum(T(2, 4), dim=C((0, 1)), keepdim=C(False)), F.Sum(T(2, 4), dim=(0, 1), keepdim=False)),
+        (F.Mean(T(2, 4), dim=C(1), keepdim=C(True)), F.Mean(T(2, 4), dim=1, keepdim=True)),
+        (F.Norm(T(2, 4), dim=C(1), keepdim=C(True)), F.Norm(T(2, 4), dim=1, keepdim=True)),
+        (F.TorchAny(T(2, 4), dim=C(1), keepdim=C(False)), F.TorchAny(T(2, 4), dim=1, keepdim=False)),
+        (F.Transpose(T(2, 4), C(0), C(1)), F.Transpose(T(2, 4), 0, 1)),
+        (F.Permute(T(2, 3, 4), C((2, 0, 1))), F.Permute(T(2, 3, 4), (2, 0, 1))),
+        (F.Squeeze(T(2, 1, 4), dim=C(1)), F.Squeeze(T(2, 1, 4), dim=1)),
+        (F.Unsqueeze(T(2, 4), dim=C(-1)), F.Unsqueeze(T(2, 4), dim=-1)),
+        (F.Cat([T(2, 4), T(2, 4)], dim=C(1)), F.Cat([T(2, 4), T(2, 4)], dim=1)),
+        (F.Stack([T(2, 4), T(2, 4)], dim=C(1)), F.Stack([T(2, 4), T(2, 4)], dim=1)),
+        (F.Chunk(T(2, 4), C(2), dim=C(1)), F.Chunk(T(2, 4), 2, dim=1)),
+        (F.Split(T(2, 4), C(2), dim=C(1)), F.Split(T(2, 4), 2, dim=1)),
+        # dynamic size arguments change output lengths (see test_value_tracker.py), so size arguments are constant here
+        (F.Topk(T(2, 4), C(2), dim=C(1)), F.Topk(T(2, 4), 2, dim=1)),
+        (F.Flatten(T(2, 3, 4), C(1), C(-1)), F.Flatten(T(2, 3, 4), 1, -1)),
+        (F.LayerNorm(T(2, 4), C((4,)), T(4), T(4)), F.LayerNorm(T(2, 4), (4,), T(4), T(4))),
+        (F.Pad(T(2, 4), C((1, 1)), mode=C('constant'), value=C(0.0)),
+         F.Pad(T(2, 4), (1, 1), mode='constant', value=0.0)),
+        (F.FullSlice(T(2, 4), C(0)), F.FullSlice(T(2, 4), 0)),
+        (F.FullSlice(T(2, 4), C(slice(0, 2))), F.FullSlice(T(2, 4), slice(0, 2))),
+        (F.Zeros(C((2, 4)), dtype=C(torch.float32)), F.Zeros((2, 4), dtype=torch.float32)),
+        (F.FullLike(T(2, 4), C(1.0), dtype=C(torch.float32)), F.FullLike(T(2, 4), 1.0, dtype=torch.float32)),
+        (F.Arange(C(0), C(8), C(2), dtype=C(torch.int64)), F.Arange(0, 8, 2, dtype=torch.int64)),
+        (F.Div(T(2, 4), C(2.0), rounding_mode=C('floor')), F.Div(T(2, 4), 2.0, rounding_mode='floor')),
+        (F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=C(0), max_norm=C(None), norm_type=C(2.0), scale_grad_by_freq=C(False), sparse=C(False)),
+         F.Embedding(T(2, 4, dtype=torch.long), T(10, 8), padding_idx=0)),
+        (F.Unfold(T(1, 3, 8, 8), C(3), C(1), C(0), C(1)), F.Unfold(T(1, 3, 8, 8), 3, 1, 0, 1)),
+        (F.IndexSelect(T(2, 4), C(1), T(2, dtype=torch.long)), F.IndexSelect(T(2, 4), 1, T(2, dtype=torch.long))),
+        # ops whose annotations depend on the values of the arguments
+        (F.Nonzero(T(2, 4), as_tuple=C(False)), F.Nonzero(T(2, 4), as_tuple=False)),
+        (F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=C('none')),
+         F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction='none')),
+        (F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=C(False)),
+         F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=False)),
+    ]
+    for op_ir, op_ref in pairs:
+        assert str(op_ir.anno) == str(op_ref.anno)
+    # dynamic arguments: a dynamic number of chunks gives chunks of an unknown length,
+    # and a dynamic is_causal can be True at runtime, which freezes the query length
+    assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
+    assert str(F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)).anno) \
+        == 'a b f^ e^, a b c^ e^, a b c^ d -> a b f^ d'
+
+    # Non-IRDimops ops with IRObject arguments.
+    sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')
+    assert isinstance(sz.output(0), IRObject) and sz.output(0).value == 4
+    ga = F.GetAttr(IRFullTensor((2, 4)), O('shape'), signature='builtins.getattr')
+    assert isinstance(ga.output(0), tuple) and len(ga.output(0)) == 2
+    assert F.FInfo(O(torch.float32)) == torch.finfo(torch.float32)
 
 
 def test_Max():
@@ -550,8 +553,8 @@ def test_reduce_dim_kwargs():
     t = IRFullTensor((2, 6, 4)).tosub()
     assert F.Sum(t, dim=1).kwargs['dim'] == (1,)
     assert F.Mean(t, dim=-1, keepdim=True).kwargs == {'dim': (2,), 'keepdim': True}
-    # a dim given by an IRObject is kept as is
-    d = IRObject(value=1, is_constant=False)
+    # a dim given by a (constant) IRObject is kept as is
+    d = IRObject(value=1, is_constant=True)
     assert F.Sum(t, dim=d).kwargs['dim'].tid == d.tid
     assert F.Mean(t, dim=d).kwargs['dim'].tid == d.tid
 
@@ -1467,11 +1470,11 @@ def test_fullslice_dynamic_slice_object():
 
 
 def test_squeeze_dim_with_irobject():
-    d = IRObject(value=1, is_constant=False)
+    d = IRObject(value=1, is_constant=True)
     op = F.Squeeze(IRFullTensor((2, 1, 4)).tosub(), dim=(d,))
-    # the dim containing an IRObject is kept as given
+    # the dim containing a (constant) IRObject is kept as given
     kept = op.kwargs['dim'][0]
-    assert isinstance(kept, IRObject) and kept.tid == d.tid and not kept.is_constant
+    assert isinstance(kept, IRObject) and kept.tid == d.tid
 
 
 def test_new_registered_ops():

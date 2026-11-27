@@ -665,6 +665,15 @@ class ValueTrack:
     # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
     sym_expr: Optional[Any] = field(default=None, repr=False)
 
+    @staticmethod
+    def expr_refers_to(expr: Any, value_ids: set[int]) -> bool:
+        """Whether a `sym_expr` refers to any of the tracks."""
+        if isinstance(expr, tuple):
+            if expr[0] == 'track':
+                return expr[1] in value_ids
+            return ValueTrack.expr_refers_to(expr[1], value_ids) or ValueTrack.expr_refers_to(expr[2], value_ids)
+        return False
+
     def with_no_dep(self) -> 'ValueTrack':
         """
         Initialize this ValueTrack with no dependencies.

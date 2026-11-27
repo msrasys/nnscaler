@@ -251,8 +251,9 @@ def test_view_partition_with_irobject_minus_one():
     from nnscaler.ir.cten import IRObject
     from nnscaler.ir.tensor import IRFullTensor
 
-    # Static -1 dim alongside a partitioned dynamic dim: resolve the static -1 to its constant
-    # size (32 // 8 == 4) and use -1 to infer the sharded dynamic dim at runtime.
+    # Static -1 dim alongside a partitioned dynamic dim:
+    # resolve the static -1 to its constant size (32 // 8 == 4),
+    # and use -1 to infer the sharded dynamic dim at runtime.
     full_x = IRFullTensor((2, 6, 32))
     full_x.dim_tracks[0].is_constant = False
     full_x.dim_tracks[1].is_constant = False
@@ -480,8 +481,7 @@ def test_reshape_merged_dim_depends_on_all_merged_dims():
             b, s, d = x.shape
             return x.view(b * s, d)
 
-    # Only seq is dynamic. The annotation of the merged dim only has the identifier of `b`,
-    # so its dependency on `s` must be added explicitly.
+    # Only seq is dynamic, and the merged dim depends on it.
     dummy_input = {'x': mark_dynamic(torch.randn(2, 6, 8), [1])}
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
@@ -963,12 +963,13 @@ def test_new_creation_ops():
         ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 16), [0, 1])},
                                  attr_savedir=tempdir, constant_folding=False)
     x_in = ir_graph.inputs()[0]
-    zeros = [n for n in ir_graph.nodes() if n.signature == 'nnscaler.runtime.function.zeros'][0]
-    # the created tensor has the dims of x, and the dtype of x by default
+    zeros = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.new_zeros'][0]
+    # the created tensor has the dims of x, and takes the dtype of x at runtime (e.g. under autocast)
+    assert zeros.input(0).parent.tid == x_in.parent.tid
+    assert 'dtype' not in zeros.kwargs
     assert zeros.output(0).dim_tracks[0] is x_in.dim_tracks[0]
     assert zeros.output(0).dim_tracks[1] is x_in.dim_tracks[1]
     assert zeros.output(0).dim_tracks[2].is_constant
-    assert zeros.output(0).dtype == torch.float32
     out = ir_graph.outputs()[0]
     assert [dt.is_constant for dt in out.dim_tracks] == [False, False, True, True]
     # so the view knows the dims are b and s, and keeps them partitionable

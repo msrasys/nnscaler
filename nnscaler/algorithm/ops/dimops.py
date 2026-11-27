@@ -8,7 +8,7 @@ from nnscaler.algorithm.generics import GenericDistAlgo
 
 from nnscaler.graph.function.dimops import IRDimops, DimAnno, DimopSplit, TransformRule
 from nnscaler.ir.tensor import IRSubTensor
-from nnscaler.ir.cten import IRTensor, IRObject
+from nnscaler.ir.cten import IR, IRTensor, IRObject
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.graph import IRGraph
 from collections import deque
@@ -110,7 +110,7 @@ class DimSplitEinops(GenericDistAlgo):
             if adim is None: return False
             dimlen = node.anno.getlen(adim)
             arg = node.kwargs.get(adim)
-            if isinstance(arg, IRObject) and not isinstance(arg, IRTensor) and not arg.is_constant:
+            if IR.is_object(arg) and not arg.is_constant:
                 # The rules (default or special) rewrite the argument of the identifier,
                 # but a dynamic argument is a runtime value that cannot be rewritten,
                 # and replacing it with its traced value would bake that value.
@@ -181,7 +181,7 @@ class DimSplitEinops(GenericDistAlgo):
             # so a constant IRObject argument is given as its value.
             # A dynamic one of the partitioned identifier is refused by `satisfy`.
             node_kwargs = {
-                k: v.value if isinstance(v, IRObject) and not isinstance(v, IRTensor) and v.is_constant else v
+                k: v.value if IR.is_object(v) and v.is_constant else v
                 for k, v in node.kwargs.items()
             }
             kwargs = rule.modifier()(node_kwargs, idx, dim, num, nid)

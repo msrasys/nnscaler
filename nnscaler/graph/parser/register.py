@@ -303,8 +303,8 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             which may cause errors if runtime_fn contains operations
             that cannot run during tracing (e.g., distributed communication ops).
             Default: None.
-        data_dependent_shape (bool): whether the lengths of the output dims annotated with '?'
-            depend on the input data (e.g. the number of selected elements), not only on input shapes.
+        data_dependent_shape (bool): whether the lengths of the output dims annotated with '?' depend on the input data
+            (e.g. the number of selected elements), not only on input shapes.
             If True, these dims are always treated as dynamic.
             Otherwise, they are taken as derived from the inputs, and are dynamic only when an input is.
             Default: False.

@@ -397,8 +397,8 @@ class FxModuleParser:
                     for dim in range(len(vals[i].shape)):
                         ir_dt = ir_node.output(i).dim_tracks[dim]
                         if self.value_tracker.is_tracked(ir_dt.value_id):
-                            # Preserve identity when an op (e.g. CubeArange, Expand) explicitly reuses
-                            # an already-tracked ValueTrack from its inputs.
+                            # Preserve identity when an op (e.g. CubeArange, Expand)
+                            # explicitly reuses an already-tracked ValueTrack from its inputs.
                             new_dim_tracks[dim] = ir_dt
                         else:
                             new_dim_tracks[dim].merge(ir_dt)

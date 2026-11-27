@@ -815,8 +815,8 @@ class IRDimops(IRFwOperation):
         @param inputs List[IRTensor]: input tensor list
         @param name str: the name of the operator
         @param transform_rules: the special rules to partition the operator. Default None.
-        @param data_dependent_shape bool: the lengths of '?' output dims depend on input data
-            (e.g. nonzero), not only on input shapes, so they are dynamic even with constant inputs.
+        @param data_dependent_shape bool: the lengths of '?' output dims depend on input data (e.g. nonzero),
+            not only on input shapes, so they are dynamic even with constant inputs.
             Default False.
         @param kwargs: the kwarg non-tensor parameters
         """

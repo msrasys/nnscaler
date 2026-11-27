@@ -182,7 +182,7 @@ def test_register_partition_const_kwarg_identifier():
 
 @pytest.mark.xfail(strict=True, reason='partitioning an identifier given by a dynamic argument is not supported')
 @replace_all_device_with('cpu')
-def test_autograd_register2():
+def test_register_partition_dynamic_kwarg_identifier():
     model = MockModelObj()
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(model, {'x': torch.rand(40, 10), 'h': 4}, tempdir, False)
