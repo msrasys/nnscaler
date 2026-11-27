@@ -22,6 +22,15 @@ Rules:
    If you don't use its output in source code, this function will be removed in tracer
    But if you use its output in source code, KeyError will be trigger in parser.
    So it is a bad idea to annotate a function with no-output.
+9. A function is also called to create the sub-ops of a partition (see `IRDimops.new`),
+   with shards as inputs and the arguments rewritten for them.
+   The dims of a shard share the tracks of the full tensor,
+   so a track (including its `sym_expr`) describes the full dim, not a partitioned dim of the shard.
+   Use `_expr_of_dim` and `_SymLen.of_dim` for the expression of an input dim,
+   which take a partitioned dim as unknown.
+   The outputs of a sub-op are replaced by the shards of the outputs,
+   so the tracks set on its outputs are dropped,
+   and only its annotation is kept, which must match the shapes of the shards.
 """
 
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
@@ -1120,6 +1129,22 @@ def _expr_of_track(track: ValueTrack, length: int) -> Any:
     return ('track', track.value_id)
 
 
+def _is_partitioned_dim(tensor: IRTensor, dim: int) -> bool:
+    """Whether a dim of an input is only a part of the full dim, given when creating a sub-op (see rule 9)."""
+    return isinstance(tensor, IRSubTensor) and tensor.shape[dim] != tensor.parent.shape[dim]
+
+
+def _expr_of_dim(tensor: IRTensor, dim: int) -> Any:
+    """The expression of a dim of an input tensor for `ValueTrack.sym_expr`.
+
+    A partitioned dim is unknown (None):
+    its track describes the full dim (see rule 9), e.g. `2 * b` for a shard of length b.
+    """
+    if _is_partitioned_dim(tensor, dim):
+        return None
+    return _expr_of_track(tensor.dim_tracks[dim], tensor.shape[dim])
+
+
 def _expr_of_value(v: Any) -> Any:
     """The expression of an int or an IRObject of int, None for other values."""
     if IR.is_object(v):
@@ -1579,7 +1604,7 @@ def Glu(input, dim=-1, signature = None):
     if not dim_track.is_constant:
         out_shape = list(input.shape)
         out_shape[dim_val] = half
-        vt = _set_sym_expr(ValueTrack.new([dim_track]), _sym_op('floordiv', _expr_of_track(dim_track, input.shape[dim_val]), 2))
+        vt = _set_sym_expr(ValueTrack.new([dim_track]), _sym_op('floordiv', _expr_of_dim(input, dim_val), 2))
         _set_output_dim_tracks(op, out_shape, {dim_val: vt})
     return op
 
@@ -2085,7 +2110,7 @@ def _dynamic_spatial_dims(
             vt = ValueTrack.new([dt] + arg_deps)
             if affine is not None and not arg_deps:
                 m, a, d, b = affine[k]
-                expr = _sym_op('mul', _expr_of_track(dt, in_size), m)
+                expr = _sym_op('mul', _expr_of_dim(input, len(input.shape) - len(in_sizes) + k), m)
                 expr = _sym_op('add', _sym_op('floordiv', _sym_op('add', expr, a), d), b)
                 _set_sym_expr(vt, expr)
             out_tracks.append(vt)
@@ -2463,6 +2488,19 @@ class _SymLen:
         return _SymLen(1, {track.value_id: 1})
 
     @staticmethod
+    def of_dim(tensor: IRTensor, dim: int) -> '_SymLen':
+        """The length of a dim of an input tensor.
+
+        A partitioned dim is a new symbol, not related to any other length:
+        its track describes the full dim (see rule 9),
+        e.g. a shard of length b of a `2 * b` dim would be inferred to have length 2 * b,
+        and the annotation would not match the shard.
+        """
+        if _is_partitioned_dim(tensor, dim):
+            return _SymLen(1, {('shard', dim): 1})
+        return _SymLen.of_track(tensor.dim_tracks[dim], tensor.shape[dim])
+
+    @staticmethod
     def of_expr(expr: Any) -> '_SymLen':
         """The product form of a `ValueTrack.sym_expr`.
 
@@ -2639,16 +2677,7 @@ def _reshape_anno(
     if nele != reduce(mul, ou_shape):
         raise ValueError(f"shape mismatch: {in_shape}, {ou_shape}")
 
-    # A sub-op created for a partition (see `IRDimops.new`) gets a shard,
-    # whose dims share the tracks of the full tensor.
-    # A partitioned dim is only a part of its track (e.g. `b` of a `2 * b` dim),
-    # so it is a new symbol instead,
-    # otherwise the inferred output shape would not match the shard.
-    full_shape = input.parent.shape if isinstance(input, IRSubTensor) else input.shape
-    in_syms = [
-        _SymLen.of_track(dt, d) if d == full_d else _SymLen(1, {('shard', k): 1})
-        for k, (dt, d, full_d) in enumerate(zip(in_tracks, in_shape, full_shape))
-    ]
+    in_syms = [_SymLen.of_dim(input, k) for k in range(len(in_shape))]
     ou_syms: List[Optional[_SymLen]] = []
     for k, d in enumerate(entries):
         if k == neg1_idx:
@@ -3100,7 +3129,7 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
             else:
                 vt = ValueTrack.new([dt] + pad_deps[i])
                 if not pad_deps[i]:
-                    _set_sym_expr(vt, _sym_op('add', _expr_of_track(dt, input.shape[pad_start + i]), pad_l + pad_r))
+                    _set_sym_expr(vt, _sym_op('add', _expr_of_dim(input, pad_start + i), pad_l + pad_r))
                 output.set_dim_track(pad_start + i, vt)
         op.set_output(0, output)
     return op
@@ -3179,8 +3208,8 @@ def CubeCat(*tensors, dim=0, signature = None):
         out_shape[dim_val] = sum(dimlens)
         output = IRFullTensor(tuple(out_shape))
         expr = 0
-        for dt, dimlen in zip(cat_tracks, dimlens):
-            expr = _sym_op('add', expr, _expr_of_track(dt, dimlen))
+        for t in tensors:
+            expr = _sym_op('add', expr, _expr_of_dim(t, dim_val))
         output.set_dim_track(dim_val, _set_sym_expr(ValueTrack.new(cat_tracks), expr))
         op.set_output(0, output)
     return op
@@ -3454,7 +3483,7 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                     # `x[:, a:]` and `x[:, a:-k]` (constant a >= 0, k > 0) give the dim minus constants,
                     # assuming the dim stays long enough at runtime, as when tracing.
                     expr = None
-                    dim_expr = _expr_of_track(tensor.dim_tracks[in_idx], tensor.shape[in_idx])
+                    dim_expr = _expr_of_dim(tensor, in_idx)
                     if not slice_deps and traced_slice.step in (None, 1):
                         a = traced_slice.start or 0
                         b = traced_slice.stop
