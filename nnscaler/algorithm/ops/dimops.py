@@ -69,6 +69,9 @@ class DimSplitEinops(GenericDistAlgo):
         """
         node: IRDimops = self.node
         eshapes = node.anno.inputs() + node.anno.outputs()
+        if dim >= len(eshapes[idx].dims):
+            # a whole tensor annotated as '?' (e.g. the input of `x.new_zeros`, read for its dtype)
+            return None, None
         hidx = None
         for hidx, adim in enumerate(eshapes[idx].dims[dim].identifiers):
             if num == 1: break

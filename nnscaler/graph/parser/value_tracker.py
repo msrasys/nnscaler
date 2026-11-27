@@ -335,13 +335,23 @@ class ValueTracker:
             node (IRFwOperation): the node to be untracked
         """
         input_value_ids = set()
-        for obj in node.iobjs():
+
+        def _collect(obj):
             if isinstance(obj, IRTensor):
                 for dt in obj.dim_tracks:
                     input_value_ids.add(dt.value_id)
             else:
                 assert isinstance(obj, IRObject)
                 input_value_ids.add(obj.value_track.value_id)
+                # The objects held by an input (e.g. the dims in `s = list(x.shape); s[-1] = 4`)
+                # are inputs as well:
+                # an output can share their tracks (e.g. `s[0]` shares the track of `x.size(0)`),
+                # which must not be removed with the folded output.
+                for held in IR.get_objects(obj.value):
+                    _collect(held)
+
+        for obj in node.iobjs():
+            _collect(obj)
 
         for obj in node.oobjs():
             # we can only remove value tracks that are not used by inputs

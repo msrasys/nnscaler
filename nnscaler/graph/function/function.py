@@ -594,20 +594,27 @@ def _is_scalar_size(size, arg_size) -> bool:
     return not arg_size and isinstance(size_val, (tuple, list)) and len(size_val) == 0
 
 
-def _keep_new_creation(name: str, input, args: tuple, dtype) -> IRFwOperation:
-    # the device is handled by nnscaler, and other options are left as default
-    kwargs = {} if dtype is None else {'dtype': dtype}
+def _keep_new_creation(name: str, input, args: tuple, dtype, **kwargs) -> IRFwOperation:
+    # the device is handled by nnscaler
+    if dtype is not None:
+        kwargs['dtype'] = dtype
     return _keep_unregistered(name, f'torch.Tensor.{name}', [input, *args], **kwargs)
 
 
-def _new_creation(create_fn: Callable, name: str, input: IRTensor, size, arg_size: tuple, **kwargs) -> IRDimops:
+def _new_creation(create_fn: Callable, name: str, input: IRTensor, size, arg_size: tuple,
+                  dtype, layout, device, **kwargs) -> IRDimops:
     """`torch.Tensor.new_*` without a dtype, which takes the dtype of `input` at runtime.
 
     The dtype at runtime can differ from the traced one (e.g. under autocast),
     so it is not taken from the traced input like with a creation op,
     which would make e.g. an fp32 buffer for fp16 values.
+    A dynamic dtype (e.g. a graph input) is passed as given,
+    as it can be None (the dtype of `input`) or not at runtime.
     `input` is only read for its dtype (annotated as '?'), and the output dims are not partitioned.
     """
+    creation_function_args_check(f'torch.Tensor.{name}', dtype=dtype, layout=layout, device=device)
+    if dtype is not None:
+        kwargs['dtype'] = dtype
     size = creation_function_size_check(f'torch.Tensor.{name}', size, *arg_size)
     anno, _ = _get_creator_anno_rules(_unwrap_value(size), False)
     anno = OpAnno.create_op_str([['?']], [anno.split('->')[1].split()])
@@ -621,9 +628,10 @@ def NewZeros(input, size, *arg_size, dtype=None, layout=None, device=None, requi
     torch.Tensor.new_zeros(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_zeros', input, (size,), dtype)
-    if _unwrap_value(dtype) is None:
-        return _new_creation(NewZeros, 'new_zeros', input, size, arg_size, requires_grad=requires_grad)
+        return _keep_new_creation('new_zeros', input, (size,), dtype, requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
+        return _new_creation(NewZeros, 'new_zeros', input, size, arg_size, dtype, layout, device,
+                             requires_grad=requires_grad)
     return Zeros(size, *arg_size, dtype=_new_creation_dtype(input, dtype), layout=layout, device=device,
                  requires_grad=requires_grad, signature=signature)
 
@@ -634,9 +642,10 @@ def NewOnes(input, size, *arg_size, dtype=None, layout=None, device=None, requir
     torch.Tensor.new_ones(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_ones', input, (size,), dtype)
-    if _unwrap_value(dtype) is None:
-        return _new_creation(NewOnes, 'new_ones', input, size, arg_size, requires_grad=requires_grad)
+        return _keep_new_creation('new_ones', input, (size,), dtype, requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
+        return _new_creation(NewOnes, 'new_ones', input, size, arg_size, dtype, layout, device,
+                             requires_grad=requires_grad)
     return Ones(size, *arg_size, dtype=_new_creation_dtype(input, dtype), layout=layout, device=device,
                 requires_grad=requires_grad, signature=signature)
 
@@ -647,9 +656,10 @@ def NewEmpty(input, size, *arg_size, dtype=None, layout=None, device=None, requi
     torch.Tensor.new_empty(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_empty', input, (size,), dtype)
-    if _unwrap_value(dtype) is None:
-        return _new_creation(NewEmpty, 'new_empty', input, size, arg_size, requires_grad=requires_grad)
+        return _keep_new_creation('new_empty', input, (size,), dtype, requires_grad=requires_grad, pin_memory=pin_memory)
+    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
+        return _new_creation(NewEmpty, 'new_empty', input, size, arg_size, dtype, layout, device,
+                             requires_grad=requires_grad, pin_memory=pin_memory)
     return Empty(size, *arg_size, dtype=_new_creation_dtype(input, dtype), layout=layout, device=device,
                  requires_grad=requires_grad, pin_memory=pin_memory, signature=signature)
 
@@ -660,9 +670,10 @@ def NewFull(input, size, fill_value, *, dtype=None, layout=None, device=None, re
     torch.Tensor.new_full(size, fill_value, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, ()):
-        return _keep_new_creation('new_full', input, (size, fill_value), dtype)
-    if _unwrap_value(dtype) is None:
-        return _new_creation(NewFull, 'new_full', input, size, (), fill_value=fill_value, requires_grad=requires_grad)
+        return _keep_new_creation('new_full', input, (size, fill_value), dtype, requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
+        return _new_creation(NewFull, 'new_full', input, size, (), dtype, layout, device,
+                             fill_value=fill_value, requires_grad=requires_grad)
     return Full(size, fill_value, dtype=_new_creation_dtype(input, dtype), layout=layout, device=device,
                 requires_grad=requires_grad, signature=signature)
 
@@ -1509,10 +1520,19 @@ def Flip(input, dims, *arg_dims, signature = None):
     """
     signature = 'torch.flip'
     dims_val = _unwrap_value(dims)
-    # `x.flip(0, 1)` and `x.flip(1)` give the dims one by one, while torch.flip takes a tuple
-    dims = tuple(dims) if isinstance(dims_val, (list, tuple)) else (dims,) + arg_dims
+    # `x.flip(0, 1)` and `x.flip(1)` give the dims one by one, while torch.flip takes a tuple.
+    # A whole IRObject (e.g. a graph input) is kept as given, so the generated code refers to it,
+    # and a dynamic one keeps the op unregistered (see `keep_unregistered_if_dynamic_structure`).
+    if isinstance(dims, IRObject):
+        dim_vals = dims_val
+    elif isinstance(dims_val, (list, tuple)):
+        dims = tuple(dims)
+        dim_vals = dims_val
+    else:
+        dims = (dims,) + arg_dims
+        dim_vals = [_unwrap_value(d) for d in dims]
     edim_in = ShapeAnno.create_shape_str(input.shape)
-    for d in dims:
+    for d in dim_vals:
         edim_in[_unwrap_value(d) % len(input.shape)] += '^'
     anno = OpAnno.create_op_str([edim_in], [edim_in])
     return IRDimops(Flip, 'flip', signature, [anno], [input], dims=dims)
@@ -1598,9 +1618,10 @@ def Unbind(input, dim=0, signature = None):
             f"unbind of dynamic dimension {dim_val} has the traced number of outputs, "
             f"which fails at runtime if the dimension length changes."
         )
-    if input.shape[dim_val] == 1:
+    if input.shape[dim_val] == 1 or len(input.shape) == 1:
         # A single output would be taken as a tensor instead of a tuple of one tensor,
-        # so it is kept as an unregistered op (tracked conservatively).
+        # and the outputs of a 1-D tensor are 0-d tensors, which the annotation cannot express,
+        # so both are kept as unregistered ops (tracked conservatively).
         return IRFwOperation('unbind', signature, [input], 1, dim=dim)
     edim_in = ShapeAnno.create_shape_str(input.shape)
     edim_in[dim_val] += '^'
@@ -1797,7 +1818,8 @@ def AvgPool2d(input, kernel_size, stride=None, padding=0, ceil_mode=False, count
 
 def MaxPool1d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False,
               signature = None):
-    if _unwrap_value(return_indices):
+    if _unwrap_value(return_indices) or _dynamic_arg_objects(return_indices):
+        # the indices are an extra output, and a dynamic flag can give them at runtime
         return _keep_unregistered('max_pool1d', signature, [input], kernel_size=kernel_size, stride=stride,
                                   padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
     return _pool(MaxPool1d, 'max_pool1d', input, 1, kernel_size, stride, padding, dilation, ceil_mode, signature)
@@ -1805,7 +1827,8 @@ def MaxPool1d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=
 
 def MaxPool2d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=False, return_indices=False,
               signature = None):
-    if _unwrap_value(return_indices):
+    if _unwrap_value(return_indices) or _dynamic_arg_objects(return_indices):
+        # the indices are an extra output, and a dynamic flag can give them at runtime
         return _keep_unregistered('max_pool2d', signature, [input], kernel_size=kernel_size, stride=stride,
                                   padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
     return _pool(MaxPool2d, 'max_pool2d', input, 2, kernel_size, stride, padding, dilation, ceil_mode, signature)
@@ -2375,7 +2398,7 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
         sections = [_unwrap_value(s) for s in unwrap_split_size]
         is_whole_ir = isinstance(split_size_or_sections, IRObject)
         raw_sections = list(split_size_or_sections.value) if is_whole_ir else list(split_size_or_sections)
-        whole_deps = [split_size_or_sections] if is_whole_ir and not split_size_or_sections.is_constant else []
+        whole_deps = [split_size_or_sections] if is_whole_ir and _is_self_dynamic(split_size_or_sections) else []
         for raw in raw_sections:
             if isinstance(raw, IRObject) and not raw.is_constant:
                 out_tracks.append(raw.value_track)  # the output has the length of this section
@@ -2388,8 +2411,14 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
     edim_in = ShapeAnno.create_shape_str(tensor.shape)
     edim_ous = [copy.copy(edim_in) for _ in sections]
     edim_in[dim_val] = '?' if is_dyn_dim else str(tensor.shape[dim_val])
+    # For a dynamic dim, a constant section keeps its length
+    # if a dynamic section takes the change of the dim (e.g. `x.split([x.size(1) - 4, 4], 1)`).
+    # Otherwise all outputs are dynamic:
+    # the chunks of a split size have a dynamic remainder,
+    # and constant sections of a dynamic dim may be computed at trace time.
+    const_sections = not isinstance(unwrap_split_size, int) and any(vt is not None for vt in out_tracks)
     for edim_ou, dimlen, vt in zip(edim_ous, sections, out_tracks):
-        edim_ou[dim_val] = '?' if is_dyn_dim or vt is not None else str(dimlen)
+        edim_ou[dim_val] = '?' if vt is not None or (is_dyn_dim and not const_sections) else str(dimlen)
     anno = OpAnno.create_op_str([edim_in], edim_ous)
     op = IRDimops(Split, 'split', signature, [anno], [tensor], split_size_or_sections=split_size_or_sections, dim=dim)
     for idx, (dimlen, vt) in enumerate(zip(sections, out_tracks)):
@@ -2610,7 +2639,16 @@ def _reshape_anno(
     if nele != reduce(mul, ou_shape):
         raise ValueError(f"shape mismatch: {in_shape}, {ou_shape}")
 
-    in_syms = [_SymLen.of_track(dt, d) for dt, d in zip(in_tracks, in_shape)]
+    # A sub-op created for a partition (see `IRDimops.new`) gets a shard,
+    # whose dims share the tracks of the full tensor.
+    # A partitioned dim is only a part of its track (e.g. `b` of a `2 * b` dim),
+    # so it is a new symbol instead,
+    # otherwise the inferred output shape would not match the shard.
+    full_shape = input.parent.shape if isinstance(input, IRSubTensor) else input.shape
+    in_syms = [
+        _SymLen.of_track(dt, d) if d == full_d else _SymLen(1, {('shard', k): 1})
+        for k, (dt, d, full_d) in enumerate(zip(in_tracks, in_shape, full_shape))
+    ]
     ou_syms: List[Optional[_SymLen]] = []
     for k, d in enumerate(entries):
         if k == neg1_idx:
@@ -3619,7 +3657,12 @@ def Repeat(tensor, repeats: _VariadicInt, *arg_repeats, signature = None):
         complete_repeats = (repeats,) + arg_repeats
     repeats, _ = extract_variadic(complete_repeats)
     if isinstance(complete_repeats, IRObject):
-        repeats_is_dynamic = [not complete_repeats.is_constant] * len(repeats)
+        # The plain items of a dynamic object are constant
+        # if it is dynamic only for holding IRObjects (see `_is_self_dynamic`).
+        self_dynamic = _is_self_dynamic(complete_repeats)
+        repeats_is_dynamic = [
+            not r.is_constant if isinstance(r, IRObject) else self_dynamic for r in complete_repeats.value
+        ]
     else:
         repeats_is_dynamic = [isinstance(r, IRObject) and not r.is_constant for r in complete_repeats]
 

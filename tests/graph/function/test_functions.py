@@ -422,6 +422,7 @@ def test_irobject_args_constant_folding_false():
          F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction='none')),
         (F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=C(False)),
          F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=False)),
+        (F.Flip(T(2, 4, 8), C((1, 2))), F.Flip(T(2, 4, 8), (1, 2))),
     ]
     for op_ir, op_ref in pairs:
         assert str(op_ir.anno) == str(op_ref.anno)
@@ -430,6 +431,16 @@ def test_irobject_args_constant_folding_false():
     assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
     assert str(F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)).anno) \
         == 'a b f^ e^, a b c^ e^, a b c^ d -> a b f^ d'
+    # a dynamic return_indices can give the indices at runtime
+    assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
+    # new_* keep their options, and a dynamic dtype (None at runtime takes the dtype of the input) is kept
+    assert F.NewZeros(T(2, 4), (), requires_grad=True).kwargs == {'requires_grad': True}
+    assert F.NewEmpty(T(2, 4), (2, 3), pin_memory=True).kwargs['pin_memory'] is True
+    dtype = O(None)
+    new_zeros = F.NewZeros(T(2, 4), (2, 3), dtype=dtype)
+    assert new_zeros.signature == 'torch.Tensor.new_zeros' and new_zeros.kwargs['dtype'].tid == dtype.tid
+    # the input is a whole tensor annotated as '?', whose dims are not partitionable
+    assert not new_zeros.algorithm('dim').satisfy(idx=0, dim=1, num=2)
 
     # Non-IRDimops ops with IRObject arguments.
     sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')

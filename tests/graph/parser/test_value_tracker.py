@@ -1357,6 +1357,17 @@ def test_unbind_keeps_tracks():
     reshape = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.reshape'][-1]
     assert str(reshape.anno) == 'a b c 4^ -> a b (c 4^)'
 
+    class Unbind1D(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            a, b = x.unbind(0)
+            return a + b
+
+    # the outputs of a 1-D tensor are 0-d tensors, which are kept unregistered
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(Unbind1D(), {'x': torch.randn(2)}, attr_savedir=tempdir, constant_folding=False)
+    unbind = [n for n in ir_graph.nodes() if n.signature == 'torch.unbind'][0]
+    assert not isinstance(unbind, IRDimops)
+
 
 @replace_all_device_with('cpu')
 def test_iteration_keeps_tracks():
@@ -1505,3 +1516,52 @@ def test_split_dynamic_dim_by_dynamic_size():
         ir_graph = convert_model(ByDim(), dummy_input, attr_savedir=tempdir, constant_folding=False)
     assert 'has the traced number of outputs' not in log_stream.getvalue()
     assert len(ir_graph.outputs()) == 2
+
+    class BySections(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return x.split([x.size(1) - 4, 4], 1)
+
+    # the dynamic section takes the change of the dim, so the constant section stays constant
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(BySections(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    first, second = ir_graph.outputs()
+    assert [dt.is_constant for dt in first.dim_tracks] == [True, False, True]
+    assert [dt.is_constant for dt in second.dim_tracks] == [True, True, True]
+
+
+@replace_all_device_with('cpu')
+def test_folded_getitem_keeps_held_tracks():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            s = list(x.shape)
+            s[-1] = 4
+            # s[0] shares the track of x.size(0), held by s,
+            # which must not be removed when the getitem is folded
+            return x.new_zeros(s), torch.zeros(s[0])
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6), [1])},
+                                 attr_savedir=tempdir, constant_folding=True)
+    zeros, vec = ir_graph.outputs()
+    assert [dt.is_constant for dt in zeros.dim_tracks] == [True, True]
+    assert vec.dim_tracks[0].is_constant
+
+
+@replace_all_device_with('cpu')
+def test_view_sub_op_of_partitioned_derived_dim():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            b = x.size(1)
+            # the merged dim is 2 * b, which is split back
+            y = x.view(2 * b, 8)
+            return y.view(2, b, -1)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 4, 8), [1])},
+                                 attr_savedir=tempdir, constant_folding=False)
+    view = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.view'][-1]
+    algo = view.algorithm('dim')
+    assert algo.satisfy(idx=0, dim=0, num=2)
+    # a sub-op gets a shard of the dim, which is not 2 * b
+    subs = algo.instantiate(idx=0, dim=0, num=2)
+    assert [tuple(sub.output(0).shape) for sub in subs] == [(1, 4, 8), (1, 4, 8)]
