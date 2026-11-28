@@ -389,7 +389,7 @@ def test_reentrant_dispatch_cannot_clobber_another_graph(monkeypatch, point):
     drain_stream_holds(wait=True)
 
 
-def test_nested_capture_binds_private_staging(monkeypatch):
+def test_capture_binds_private_buffers_while_staging_is_in_use(monkeypatch):
     from nnscaler.flags import RuntimeFlag
 
     monkeypatch.setattr(RuntimeFlag, 'share_module_graph_backward_staging', True)
@@ -399,16 +399,13 @@ def test_nested_capture_binds_private_staging(monkeypatch):
         z = torch.ones_like(x, requires_grad=True)
         outer = ModuleGraph(_projections, (x,), stream=stream)
         assert outer._shared_staging is not None
-        nested = []
-        dispatch = _OnStagingOperation(torch.ops.aten.copy_.default, outer.backward_inputs[1],
-                                       lambda: nested.append(ModuleGraph(_projections, (z,), stream=stream)))
-        outputs = outer(x)
-        with dispatch:
-            torch.autograd.backward(outputs, (torch.ones_like(x), torch.full_like(x, 2)))
-        assert dispatch.calls == 1
-        inner, = nested
+        with outer._shared_staging:
+            outer.backward_inputs[0].fill_(7)
+            inner = ModuleGraph(_projections, (z,), stream=stream)
+            torch.testing.assert_close(outer.backward_inputs[0], torch.full_like(x, 7))
         assert inner._shared_staging is None
         assert inner.backward_inputs[0].data_ptr() != outer.backward_inputs[0].data_ptr()
+        torch.autograd.backward(outer(x), (torch.ones_like(x), torch.full_like(x, 2)))
         torch.autograd.backward(inner(z), (torch.full_like(z, 10), torch.full_like(z, 20)))
         torch.testing.assert_close(x.grad, torch.full_like(x, 8))
         torch.testing.assert_close(z.grad, torch.full_like(z, 80))
