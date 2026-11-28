@@ -187,8 +187,10 @@ calibration capacity and actual replay counts without GPU synchronization.
 Set `NNSCALER_SHARE_GRAPH_BACKWARD_STAGING=1` before starting training to share
 the input and output buffers of backward graphs across compatible regions on
 the same named CUDA stream. The buffers must agree in shape, stride, dtype
-and gradient presence. Each region retains its own graph memory pool and
-saved activations. This option requires eager scheduling of graph replays.
+and gradient presence. Tensors with named dimensions use private staging.
+Each region retains its own graph memory pool and saved activations. Submit
+backward replays eagerly. If a custom dispatch handler starts another backward
+using the same buffers during submission, the inner replay raises an error.
 
 Regions must have fixed, contiguous CUDA tensor boundaries and stable parameter
 storage. Checkpointed regions, hooks, internal streams and cooperative dW cannot

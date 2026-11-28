@@ -10,7 +10,7 @@ on the execution stream and copied before another replay can overwrite it.
 """
 
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
@@ -34,14 +34,29 @@ _backward_staging = WeakValueDictionary()
 class _BackwardStaging:
     inputs: tuple
     outputs: tuple
+    in_use: bool = False
+
+    def __enter__(self):
+        # A tensor dispatch handler can enter a second backward on this thread
+        # while copies for the first replay are still being submitted.
+        if self.in_use:
+            raise RuntimeError('Reentrant backward cannot overwrite shared graph staging in use')
+        self.in_use = True
+
+    def __exit__(self, *exc):
+        self.in_use = False
 
 
 def _staging_key(stream, inputs, outputs):
     def signature(values):
         return tuple(None if t is None else (tuple(t.shape), tuple(t.stride()), t.dtype) for t in values)
 
+    # Only ordinary stream handles identify one named queue. In particular,
+    # cudaStreamPerThread (2) resolves on the submitting host thread.
+    if stream.cuda_stream in (0, 1, 2):
+        return None
     if any(type(t) not in (torch.Tensor, torch.nn.Parameter) or t.device != stream.device
-           or t.layout != torch.strided or t.is_nested or t.is_quantized or t.is_conj() or t.is_neg()
+           or t.layout != torch.strided or t.is_nested or t.is_quantized or t.is_conj() or t.is_neg() or t.has_names()
            for t in (*inputs, *outputs) if t is not None):
         return None
     return stream.device, stream.cuda_stream, signature(inputs), signature(outputs)
@@ -146,6 +161,14 @@ class _GraphReplay(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *gradients):
+        pool = ctx.ticket.owner
+        if pool.capture_backward and pool._shared_staging is not None:
+            with _capture_lock, pool._shared_staging:
+                return _GraphReplay._backward(ctx, gradients)
+        return _GraphReplay._backward(ctx, gradients)
+
+    @staticmethod
+    def _backward(ctx, gradients):
         ticket, pool = ctx.ticket, ctx.ticket.owner
         if ticket.used or torch.is_grad_enabled():
             raise RuntimeError('Module graphs require one first-order backward per forward')
@@ -298,15 +321,19 @@ class ModuleGraph:
             torch.cuda.synchronize(sample_inputs[0].device)
 
     def _capture_backward(self, slot, stream, warm_gradients):
-        inputs, outputs = slot['inputs'], slot['outputs']
+        reused = False
         if self.backward_inputs is None:
-            input_templates = tuple(y if y.requires_grad else None for y in outputs)
+            input_templates = tuple(y if y.requires_grad else None for y in slot['outputs'])
             # The capture lock serializes lookup/creation. A shared buffer's last
             # GPU use is the result clone in _GraphReplay.backward on this same
             # stream. Capture on a temporary stream (default-stream replay) stays private.
             key = (_staging_key(self.stream, input_templates, warm_gradients)
                    if RuntimeFlag.share_module_graph_backward_staging and stream == self.stream else None)
             staging = _backward_staging.get(key) if key is not None else None
+            if staging is not None and staging.in_use:
+                # A nested capture can bind new static addresses. Preserve the
+                # in-flight graph's buffers and its entry for future regions.
+                key = staging = None
             if staging is None:
                 staging = _BackwardStaging(
                     tuple(None if y is None else torch.zeros_like(y) for y in input_templates),
@@ -315,11 +342,18 @@ class ModuleGraph:
                 if key is not None:
                     _backward_staging[key] = staging
             else:
-                for gradient in staging.inputs:
-                    if gradient is not None:
-                        gradient.zero_()
+                reused = True
             self._shared_staging = staging if key is not None else None
             self.backward_inputs, self.backward_outputs = staging.inputs, staging.outputs
+        with self._shared_staging or nullcontext():
+            if reused:
+                for gradient in self.backward_inputs:
+                    if gradient is not None:
+                        gradient.zero_()
+            self._record_backward(slot, stream)
+
+    def _record_backward(self, slot, stream):
+        inputs, outputs = slot['inputs'], slot['outputs']
         needed = tuple(x for x in inputs if x.requires_grad)
         differentiable = tuple(y for y in outputs if y.requires_grad)
         incoming = tuple(g for g in self.backward_inputs if g is not None)

@@ -6,6 +6,7 @@ import weakref
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from nnscaler.runtime.module_graph import ModuleGraph, run_module_graph, prepare_module_graph, prepare_module_graphs
 from nnscaler.runtime.stream import drain_stream_holds
@@ -334,3 +335,83 @@ def test_compatible_regions_share_only_transient_backward_buffers(monkeypatch, s
         drain_stream_holds(wait=True)
         gc.collect()
         assert workspace() is None
+
+
+class _OnStagingOperation(TorchDispatchMode):
+    def __init__(self, operation, buffer, callback):
+        super().__init__()
+        self.operation, self.buffer, self.callback = operation, buffer, callback
+        self.calls = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func == self.operation and args[0] is self.buffer:
+            self.calls += 1
+            self.callback()
+        return func(*args, **(kwargs or {}))
+
+
+def _projections(x):
+    return x * 2, x * 3
+
+
+@pytest.mark.parametrize('point', ['copy', 'clone'])
+def test_reentrant_dispatch_cannot_clobber_another_graph(monkeypatch, point):
+    from nnscaler.flags import RuntimeFlag
+
+    monkeypatch.setattr(RuntimeFlag, 'share_module_graph_backward_staging', True)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        x = torch.ones(8, device='cuda', requires_grad=True)
+        z = torch.ones_like(x, requires_grad=True)
+        outer = ModuleGraph(_projections, (x,), stream=stream)
+        inner = ModuleGraph(_projections, (z,), stream=stream)
+        assert outer._shared_staging is inner._shared_staging and outer._shared_staging is not None
+        outer_outputs, inner_outputs = outer(x), inner(z)
+        outer_grads = (torch.ones_like(x), torch.full_like(x, 2))
+        inner_grads = (torch.full_like(z, 10), torch.full_like(z, 20))
+
+        def nested_backward():
+            with pytest.raises(RuntimeError, match='Reentrant backward'):
+                torch.autograd.backward(inner_outputs, inner_grads, retain_graph=True)
+
+        if point == 'copy':
+            dispatch = _OnStagingOperation(torch.ops.aten.copy_.default, outer.backward_inputs[1], nested_backward)
+        else:
+            dispatch = _OnStagingOperation(torch.ops.aten.clone.default, outer.backward_outputs[0], nested_backward)
+        with dispatch:
+            torch.autograd.backward(outer_outputs, outer_grads)
+        assert dispatch.calls == 1 and z.grad is None
+        # Retry the same inner forward, then verify both independent gradients.
+        torch.autograd.backward(inner_outputs, inner_grads)
+        torch.testing.assert_close(x.grad, torch.full_like(x, 8))
+        torch.testing.assert_close(z.grad, torch.full_like(z, 80))
+    torch.cuda.synchronize()
+    drain_stream_holds(wait=True)
+
+
+def test_nested_capture_binds_private_staging(monkeypatch):
+    from nnscaler.flags import RuntimeFlag
+
+    monkeypatch.setattr(RuntimeFlag, 'share_module_graph_backward_staging', True)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        x = torch.ones(8, device='cuda', requires_grad=True)
+        z = torch.ones_like(x, requires_grad=True)
+        outer = ModuleGraph(_projections, (x,), stream=stream)
+        assert outer._shared_staging is not None
+        nested = []
+        dispatch = _OnStagingOperation(torch.ops.aten.copy_.default, outer.backward_inputs[1],
+                                       lambda: nested.append(ModuleGraph(_projections, (z,), stream=stream)))
+        outputs = outer(x)
+        with dispatch:
+            torch.autograd.backward(outputs, (torch.ones_like(x), torch.full_like(x, 2)))
+        assert dispatch.calls == 1
+        inner, = nested
+        assert inner._shared_staging is None
+        assert inner.backward_inputs[0].data_ptr() != outer.backward_inputs[0].data_ptr()
+        torch.autograd.backward(inner(z), (torch.full_like(z, 10), torch.full_like(z, 20)))
+        torch.testing.assert_close(x.grad, torch.full_like(x, 8))
+        torch.testing.assert_close(z.grad, torch.full_like(z, 80))
+        assert ModuleGraph(_projections, (x,), stream=stream)._shared_staging is outer._shared_staging
+    torch.cuda.synchronize()
+    drain_stream_holds(wait=True)
