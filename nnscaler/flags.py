@@ -108,6 +108,8 @@ class CompileFlag:
 
 class RuntimeFlag:
 
+    share_module_graph_backward_staging = _to_bool('NNSCALER_SHARE_GRAPH_BACKWARD_STAGING')
+
     # if True, skip model.zero_grad().
     # when applying gradient accumulation,
     # this flag should be set to True at the first accumulation step,

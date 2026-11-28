@@ -11,12 +11,14 @@ on the execution stream and copied before another replay can overwrite it.
 
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 from functools import wraps
 from threading import RLock
-from weakref import WeakKeyDictionary, WeakSet
+from weakref import WeakKeyDictionary, WeakSet, WeakValueDictionary
 
 import torch
 
+from nnscaler.flags import RuntimeFlag
 from .stream import input_stream_lifetime
 from .utils import get_grad_dtype, set_grad_dtype
 
@@ -25,6 +27,24 @@ _prepared = WeakSet()
 _contexts = []
 _capture_lock = RLock()
 _registry_lock = RLock()
+_backward_staging = WeakValueDictionary()
+
+
+@dataclass
+class _BackwardStaging:
+    inputs: tuple
+    outputs: tuple
+
+
+def _staging_key(stream, inputs, outputs):
+    def signature(values):
+        return tuple(None if t is None else (tuple(t.shape), tuple(t.stride()), t.dtype) for t in values)
+
+    if any(type(t) not in (torch.Tensor, torch.nn.Parameter) or t.device != stream.device
+           or t.layout != torch.strided or t.is_nested or t.is_quantized or t.is_conj() or t.is_neg()
+           for t in (*inputs, *outputs) if t is not None):
+        return None
+    return stream.device, stream.cuda_stream, signature(inputs), signature(outputs)
 
 
 def _capture_guard(function):
@@ -137,6 +157,8 @@ class _GraphReplay(torch.autograd.Function):
                 with _capture_lock, pool.lock:
                     if torch.cuda.current_stream(pool.stream.device) != pool.stream:
                         raise RuntimeError('Module graph backward requires its forward stream')
+                    if pool._shared_staging is not None and torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError('Shared backward staging cannot be replayed inside another CUDA graph')
                     for target, gradient in zip(pool.backward_inputs, gradients):
                         if target is not None:
                             target.zero_() if gradient is None else target.copy_(gradient)
@@ -278,7 +300,26 @@ class ModuleGraph:
     def _capture_backward(self, slot, stream, warm_gradients):
         inputs, outputs = slot['inputs'], slot['outputs']
         if self.backward_inputs is None:
-            self.backward_inputs = tuple(torch.zeros_like(y) if y.requires_grad else None for y in outputs)
+            input_templates = tuple(y if y.requires_grad else None for y in outputs)
+            # The capture lock serializes lookup/creation. A shared buffer's last
+            # GPU use is the result clone in _GraphReplay.backward on this same
+            # stream. Capture on a temporary stream (default-stream replay) stays private.
+            key = (_staging_key(self.stream, input_templates, warm_gradients)
+                   if RuntimeFlag.share_module_graph_backward_staging and stream == self.stream else None)
+            staging = _backward_staging.get(key) if key is not None else None
+            if staging is None:
+                staging = _BackwardStaging(
+                    tuple(None if y is None else torch.zeros_like(y) for y in input_templates),
+                    tuple(None if v is None else torch.empty_like(v) for v in warm_gradients),
+                )
+                if key is not None:
+                    _backward_staging[key] = staging
+            else:
+                for gradient in staging.inputs:
+                    if gradient is not None:
+                        gradient.zero_()
+            self._shared_staging = staging if key is not None else None
+            self.backward_inputs, self.backward_outputs = staging.inputs, staging.outputs
         needed = tuple(x for x in inputs if x.requires_grad)
         differentiable = tuple(y for y in outputs if y.requires_grad)
         incoming = tuple(g for g in self.backward_inputs if g is not None)
@@ -288,8 +329,6 @@ class ModuleGraph:
                                               allow_unused=True))
             return tuple(next(values) if x.requires_grad else None for x in inputs)
 
-        if self.backward_outputs is None:
-            self.backward_outputs = tuple(None if v is None else torch.empty_like(v) for v in warm_gradients)
         backward = torch.cuda.CUDAGraph()
         # Compiled backwards may donate saved buffers. Capture one backward per
         # forward; the slot keeps its detached saved tensors alive for replay.

@@ -260,3 +260,77 @@ def test_interleaving_reuse_keeps_other_slots_custom_backward_state(capture_back
     for x,y in pending:y.sum().backward()
     torch.cuda.synchronize()
     drain_stream_holds(wait=True)
+
+
+@pytest.mark.parametrize('share', [False, True])
+def test_compatible_regions_share_only_transient_backward_buffers(monkeypatch, share):
+    from nnscaler.flags import RuntimeFlag
+
+    monkeypatch.setattr(RuntimeFlag, 'share_module_graph_backward_staging', share)
+    stream = torch.cuda.Stream()
+    other = torch.cuda.Stream()
+
+    def fn(x, weight, unused):
+        return (x @ weight).sin(), x.detach()
+
+    # The two graphs have the same buffer layout but use different parameters.
+    # Use two forwards of each region, retaining hooks and returned gradients
+    # while the other region overwrites any shared staging.
+    with torch.cuda.stream(stream):
+        sample = torch.zeros(4, 8, device='cuda', requires_grad=True)
+        weights = [torch.nn.Parameter(torch.randn(8, 8, device='cuda')) for _ in range(2)]
+        unused = torch.nn.Parameter(torch.zeros(8, device='cuda'))
+        hooks = []
+        def hook(grad):
+            hooks.append(grad.detach().clone())
+            return grad * .5
+        weights[0].register_hook(hook)
+        a, b = [ModuleGraph(fn, (sample, w, unused), (1, 2), capacity=2, stream=stream)
+                for w in weights]
+        if share:
+            assert a._shared_staging is b._shared_staging and a._shared_staging is not None
+            assert a.backward_inputs[0] is b.backward_inputs[0]
+            assert a.backward_outputs[0] is b.backward_outputs[0]
+        else:
+            assert a._shared_staging is b._shared_staging is None
+            assert a.backward_inputs[0].data_ptr() != b.backward_inputs[0].data_ptr()
+        assert a.backward_pool != b.backward_pool
+        assert a.slots[0]['inputs'][0].data_ptr() != b.slots[0]['inputs'][0].data_ptr()
+        assert a.backward_inputs[1] is None and a.backward_outputs[2] is None
+        assert not hooks
+        xs = [torch.randn_like(sample, requires_grad=True) for _ in range(4)]
+        outputs = [p(x, weights[i % 2], unused)[0] for i,(p,x) in enumerate(zip((a,b,a,b), xs))]
+        held = []
+        for i in (3,0,2,1):
+            weight = weights[i % 2]
+            dy = torch.randn_like(outputs[i])
+            expected_x = xs[i].detach().requires_grad_()
+            expected_w = weight.detach().requires_grad_()
+            ref, _ = fn(expected_x, expected_w, unused)
+            dx, dw = torch.autograd.grad(ref, (expected_x, expected_w), dy)
+            actual_x, actual_w, absent = torch.autograd.grad(outputs[i], (xs[i], weight, unused), dy,
+                                                              allow_unused=True)
+            assert absent is None
+            torch.testing.assert_close(outputs[i], ref)
+            torch.testing.assert_close(actual_x, dx)
+            torch.testing.assert_close(actual_w, dw if i % 2 else dw * .5)
+            if i % 2 == 0:
+                torch.testing.assert_close(hooks[-1], dw)
+            held.extend(((actual_x, dx), (actual_w, dw if i % 2 else dw * .5)))
+        assert len(hooks) == 2
+        for actual, expected in held:
+            torch.testing.assert_close(actual, expected)
+        assert not any(t is not None and t.data_ptr() == actual.data_ptr()
+                       for t in a.backward_outputs for actual,_ in held)
+    other.wait_stream(stream)
+    with torch.cuda.stream(other):
+        foreign = ModuleGraph(fn, (sample, weights[1], unused), (1, 2), stream=other)
+    assert a.backward_inputs[0].data_ptr() != foreign.backward_inputs[0].data_ptr()
+    assert a.backward_outputs[0].data_ptr() != foreign.backward_outputs[0].data_ptr()
+    if share:
+        workspace = weakref.ref(a._shared_staging)
+        del outputs, a, b
+        torch.cuda.synchronize()
+        drain_stream_holds(wait=True)
+        gc.collect()
+        assert workspace() is None
