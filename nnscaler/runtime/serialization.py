@@ -52,6 +52,8 @@ def _remove_before_save(f) -> None:
     existing file in place, which raises SIGBUS in processes that still memory-map the old
     content (`torch_load`, safetensors lazy loading). Unlinking keeps the old inode alive for
     them. It is metadata-only, unlike rename, which some remote mounts implement as a copy.
+    A symlink at `f` is replaced by a regular file instead of written through,
+    so the step checkpoints behind the `last`/`best` links are never modified.
     """
     if isinstance(f, (str, os.PathLike)):
         with contextlib.suppress(FileNotFoundError):
