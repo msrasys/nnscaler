@@ -16,6 +16,28 @@ import datetime
 from nnscaler.flags import CompileFlag
 
 
+def check_fake_requires_grad(signature: str, outputs: Tuple[Any, ...], traced: Tuple[bool, ...]) -> None:
+    """Compare the requires_grad flags of a custom operator's real outputs with the flags its
+    fake_fn produced during tracing.
+
+    nnScaler plans backward communication and gradient reducers from the traced flags. If the real
+    function disagrees (e.g. a fake built with `new_empty` that drops requires_grad), a multi-device
+    plan can lose parameter gradients without any error. The check only runs with grad mode on,
+    since outputs never require grad under `torch.no_grad()`.
+    """
+    if not torch.is_grad_enabled():
+        return
+    for idx, (out, want) in enumerate(zip(outputs, traced)):
+        if isinstance(out, torch.Tensor) and out.requires_grad != want:
+            raise RuntimeError(
+                f"Output {idx} of custom operator {signature} has requires_grad={out.requires_grad} at runtime, "
+                f"but its fake_fn gave requires_grad={want} during tracing. nnScaler planned the backward "
+                f"pass and gradient communication from the traced flag, so gradients would be "
+                f"{'lost' if out.requires_grad else 'expected where none exist'}. Make the fake_fn set "
+                f"requires_grad exactly like the real function."
+            )
+
+
 def identity(tensor: torch.Tensor) -> torch.Tensor:
     """
     identity forward
@@ -79,6 +101,23 @@ def fold_constant(a: Any) -> Any:
     ```
     """
     return a
+
+
+def full_shape(tensor: torch.Tensor, scale: Tuple[int, ...]) -> torch.Size:
+    """Shape of the whole tensor, where `tensor` is a local shard and `scale[i]` is the number of
+    shards along dimension i. Used instead of gathering the whole tensor just to read its shape."""
+    return torch.Size([s * k for s, k in zip(tensor.shape, scale)])
+
+
+def full_size(tensor: torch.Tensor, dim: Optional[int] = None, *, scale: Tuple[int, ...]) -> Union[torch.Size, int]:
+    """`Tensor.size(dim)` of the whole tensor from a local shard (see `full_shape`)."""
+    shape = full_shape(tensor, scale)
+    return shape if dim is None else shape[dim]
+
+
+def full_len(tensor: torch.Tensor, *, scale: Tuple[int, ...]) -> int:
+    """`len()` of the whole tensor from a local shard (see `full_shape`)."""
+    return tensor.shape[0] * scale[0]
 
 
 def multiref(tensor: torch.Tensor, times: int, *, clone_level: int = 0) -> Union[torch.Tensor, Tuple[torch.Tensor]]:

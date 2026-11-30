@@ -182,3 +182,23 @@ def test_interleaved_1f1b(n_micro_batches):
             merge_state_dicts([results_1f1b0[i], results_1f1b1[i]]),
             merge_state_dicts([results_1f1b_interleaved0[i], results_1f1b_interleaved1[i]])
         )
+
+
+def test_schedule_warns_on_unused_ungrouped_operation(caplog):
+    sample = IRObject('sample', value={'scale': 7}, is_constant=False)
+    lookup = IRPyFunc('builtins.dict.get', [sample, 'scale', 7],
+                      [IRObject('scale', value=7, is_constant=False)])
+    graph = IRGraph([lookup], [sample], [], 'metadata')
+    SchedulePlan(graph, 2).apply()
+    assert 'will not run' in caplog.text and 'builtins.dict.get' in caplog.text
+
+
+def test_schedule_rejects_operations_needed_through_other_ungrouped_ones():
+    sample = IRObject('sample', value={'context': {'scale': 7}}, is_constant=False)
+    context = IRPyFunc('_operator.getitem', [sample, 'context'],
+                       [IRObject('context', value={'scale': 7}, is_constant=False)])
+    scale = IRPyFunc('builtins.dict.get', [context.output(0), 'scale', 7],
+                     [IRObject('scale', value=7, is_constant=False)])
+    graph = IRGraph([context, scale], [sample], [scale.output(0)], 'metadata')
+    with pytest.raises(ValueError, match='outside any scheduled segment.*_operator.getitem'):
+        SchedulePlan(graph, 2).apply()

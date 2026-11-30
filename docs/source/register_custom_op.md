@@ -170,12 +170,20 @@ validate the full `fake_fn` contract: test its output metadata against the runti
 function and compare training gradients. Bypassing the generated training step
 does not repair missing backward communication.
 
-Tracing warns when a fake returns a floating/complex output without gradients
-despite gradient-requiring inputs. This is a conservative diagnostic, not proof
-of an invalid fake: an intentionally detached output is legal. The warning does
-not execute the real kernel, change output flags, or restore missing gradients.
-Review the runtime dependency of each output and test frozen inputs and
-`torch.no_grad()` before relying on the fake for distributed training.
+Tracing logs an info message when a fake returns a floating/complex output
+without gradients despite gradient-requiring inputs. This is a hint, not proof of
+an invalid fake: an intentionally detached output (e.g. of a `torch.no_grad()`
+operator) is legal. The message does not execute the real kernel, change output
+flags, or restore missing gradients. Review the runtime dependency of each output
+and test frozen inputs and `torch.no_grad()` before relying on the fake for
+distributed training.
+
+The generated code also checks the flags at runtime. After each call of a custom
+operator traced with a `fake_fn` (when some of its inputs require gradients), it
+calls `nnscaler.runtime.function.check_fake_requires_grad`, which compares the
+`requires_grad` of the real outputs with the flags the fake gave during tracing
+and raises at the first mismatch, so a wrong fake fails at the first training step
+instead of silently losing gradients. The check only runs with grad mode enabled.
 
 
 ### Example: Distributed Communication Op

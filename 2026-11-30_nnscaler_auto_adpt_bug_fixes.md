@@ -7,6 +7,23 @@
 
 ---
 
+## 〇、后续修改（分支 fix/auto-adpt-known-issues-followup）
+
+在本文记录的修复之上，逐条和另一份修复对比后，取了每条更好的做法；第 6、7、19、20 条的下文描述以本节为准：
+
+| 编号 | 现在的做法 | 为什么 |
+| --- | --- | --- |
+| 5 | 注解沿用本文的做法（含 norm）；全维归约只有 `keepdim=True` 时才写出 `dim=None, keepdim=True` | `torch.any(x, dim=None, ...)` 在 PyTorch 2.0 上会报错（把 None 当成维度名），`torch.any(x)` 必须原样生成 |
+| 6 | `IRAdapterGener.check_zigzag_order`：只在 zigzag 顺序的行没恢复就到了模块输出时报错；能恢复顺序的只有逐卡切法和 shuffle 一致的 unshuffle | 原做法会拒掉正确的计划（shuffle → 复制的 linear → unshuffle）；同时保留"unshuffle 要和 shuffle 切法一致"这一点，复制的 unshuffle（运行时原样返回）也会被查出来 |
+| 7 | 生成代码在运行时调用 `check_fake_requires_grad`，替身的 requires_grad 和真函数不一致时第一次训练步就报错；编译时的提示降为 info | 告警不能阻止多卡悄悄丢梯度；对 GLM 的 `glm_dsa_index_mask`（no_grad 算子，替身正确）也会告警 |
+| 12 | `dtype` 只在给了时才写出 | 不改已有 cumsum 的生成代码 |
+| 17 | 缓存键包含非张量的位置参数和关键字参数；没有这类参数的算子保持原来的键；函数参数按名字记 | 旧的耗时库仍能用；函数的 repr 带地址，每次运行都会变 |
+| 19 | 只有结果被某一段或图输出用到（含经过别的未分组算子间接用到）时才报错，没用到的只告警 | 没用到的算子不运行也不出错，不必拒绝 |
+| 20 | 读形状不再写成常数；`local_shape_reads` 让每张卡读本卡的分片并乘以切分份数（`full_shape` / `full_size` / `full_len`） | 写成常数会改变 `constant_folding=False` 的语义（换 batch 大小会悄悄算错）、让 3 个已有测试失败，而且动态维仍要拼整个张量 |
+| 测试 | `test_zero_grad_with_unmanaged_parameters_without_grad` 结束时恢复 `RuntimeFlag` | `build_optimizer` 把 `skip_reducer` 设成 True，排在后面的两个 reducer 测试因此失败 |
+
+其余各条（1–4、8–11、13–16、18）保持本文的做法。
+
 ## 一、总体结论与问题归因
 
 1. **问题来源归因**：

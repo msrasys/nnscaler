@@ -25,7 +25,12 @@ from tests.utils import mock_reducer_env
 def test_zero_grad_with_unmanaged_parameters_without_grad(tmp_path, monkeypatch):
     from nnscaler.parallel import ComputeConfig, build_optimizer, parallelize
 
+    from nnscaler.flags import RuntimeFlag
+
     with mock_reducer_env(0, 1), monkeypatch.context() as context:
+        # build_optimizer sets these global flags; restore them so later tests see the defaults
+        context.setattr(RuntimeFlag, 'skip_reducer', RuntimeFlag.skip_reducer)
+        context.setattr(RuntimeFlag, 'skip_zero_grad', RuntimeFlag.skip_zero_grad)
         context.setattr(torch.cuda, 'current_device', lambda: 'cpu')
         context.setattr(torch.distributed, 'barrier', lambda *args, **kwargs: None)
         context.setattr(torch.distributed, 'broadcast_object_list', lambda *args, **kwargs: None)

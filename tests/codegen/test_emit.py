@@ -25,6 +25,12 @@ from nnscaler.ir.adapter.prim import ChunkPrim, MovePrim, SumPrim
     ('torch.mean', (2, 3), {'dim': None, 'keepdim': True}),
     ('torch.any', (2, 3), {'dim': None, 'keepdim': True}),
     ('torch.any', (2, 3, 4), {'dim': (-1, -2)}),
+    ('torch.any', (2, 3), {}),
+    ('torch.sum', (2, 3), {}),
+    ('torch.mean', (2, 3), {}),
+    ('torch.norm', (2, 3), {'dim': None, 'keepdim': True}),
+    ('torch.norm', (2, 3, 4), {'dim': (-1, -2), 'keepdim': True}),
+    ('torch.cumsum', (2, 3), {'dim': 0}),
     ('torch.sum', (2, 3, 4), {'dim': (-1, -2)}),
     ('torch.norm', (2, 3, 4), {'dim': (-1, -2)}),
     ('torch.bitwise_not', (2, 3), {}),
@@ -234,3 +240,31 @@ def test_async_adapter_waits_for_each_merge_input(monkeypatch):
     assert events == [('receive', 0), ('receive', 1), ('wait', 0), ('wait', 1)]
     torch.testing.assert_close(namespace[emitter.tensor_name(output)], torch.arange(4, dtype=torch.float32) * 2 + 10)
     handler.check_clear()
+
+
+@pytest.mark.parametrize('signature', ['torch.any', 'torch.sum', 'torch.mean'])
+def test_full_reduction_without_keepdim_emits_plain_call(signature):
+    # torch.any(x, dim=None, ...) is rejected by older PyTorch (e.g. 2.0); a full reduction
+    # without keepdim must keep the plain call, and dim/keepdim only appear for keepdim=True
+    from nnscaler.graph.parser.mapping import SignFx2Op
+
+    for kwargs, spelled_out in (({}, False), ({'dim': None, 'keepdim': True}, True)):
+        tensor = IRFullTensor((2, 3), dtype=torch.bool if signature == 'torch.any' else torch.float32,
+                              requires_grad=False)
+        node = SignFx2Op.map(signature)(tensor, **kwargs)
+        for index, inferred_shape in node.infer_shape().items():
+            node.set_output(index, IRFullTensor(inferred_shape, requires_grad=False))
+        code = '\n'.join(FuncEmission().emit_fnode(node, 0, 1, 1))
+        assert ('dim=' in code) == spelled_out
+        assert ('keepdim=' in code) == spelled_out
+
+
+def test_cumsum_emits_dtype_only_when_given():
+    from nnscaler.graph.parser.mapping import SignFx2Op
+
+    for kwargs in ({'dim': 0}, {'dim': 0, 'dtype': torch.float64}):
+        tensor = IRFullTensor((2, 3), requires_grad=False)
+        node = SignFx2Op.map('torch.cumsum')(tensor, **kwargs)
+        node.set_output(0, IRFullTensor((2, 3), requires_grad=False))
+        code = '\n'.join(FuncEmission().emit_fnode(node, 0, 1, 1))
+        assert ('dtype=' in code) == ('dtype' in kwargs)

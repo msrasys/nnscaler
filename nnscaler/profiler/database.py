@@ -438,10 +438,11 @@ class ProfileDataBase:
         requires_grads = '-'.join(str(require_grad) for require_grad in requires_grads)
 
         def metadata(value):
-            if isinstance(value, IRObject) and not isinstance(value, IRTensor):
-                return metadata(value.value)
             if isinstance(value, IRTensor):
-                return ('tensor', tuple(value.shape), str(value.dtype), value.requires_grad)
+                # tensors are already described by the shape / dtype / requires_grad fields
+                return None
+            if isinstance(value, IRObject):
+                return metadata(value.value)
             if isinstance(value, dict):
                 return tuple(sorted(
                     ((k, metadata(v)) for k, v in value.items()),
@@ -449,10 +450,19 @@ class ProfileDataBase:
                 ))
             if isinstance(value, (tuple, list)):
                 return (type(value).__name__, tuple(metadata(v) for v in value))
+            if callable(value) and hasattr(value, '__qualname__'):
+                # the repr of a function contains its address, which would change the key on every run
+                return f'{getattr(value, "__module__", None)}.{value.__qualname__}'
             return value
 
-        return (shapes + ' : ' + dtypes + ' : ' + requires_grads
-                + ' : ' + repr((metadata(node.inputs()), metadata(node.kwargs))))
+        key = shapes + ' : ' + dtypes + ' : ' + requires_grads
+        args = tuple(metadata(t) for t in node.inputs())
+        kwargs = metadata(dict(node.kwargs))
+        if any(arg is not None for arg in args) or kwargs:
+            # non-tensor arguments (e.g. dim) change the computation, so they are part of the key;
+            # operators without them keep the old key, so existing profile databases stay valid
+            key += ' : ' + repr((args, kwargs))
+        return key
 
     def _deserialize(self, key: str) -> Tuple[Shapes, DTypes, RequiresGrad]:
         """

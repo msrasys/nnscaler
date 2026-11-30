@@ -59,6 +59,7 @@ How to create a SchedulePlan for users:
 
 """
 
+import logging
 from typing import Dict, List,  Optional, Tuple, Set, Union
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -71,6 +72,8 @@ from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.graph.graph import IRGraph
 from nnscaler.graph.segment import IRSegment
 from nnscaler.flags import CompileFlag
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -511,15 +514,7 @@ class SchedulePlan(PlanBase):
         an execution sequence in topological order.
         This can only be called by system after adapter generation..
         """
-        ungrouped = [node for node in self.graph.nodes()
-                     if isinstance(node, IRFwOperation) and not isinstance(node, IRSegment)]
-        if ungrouped:
-            raise ValueError(
-                "Pipeline schedule has operations outside any scheduled segment: "
-                + ", ".join(f"{node.signature} (cid={node.cid})" for node in ungrouped)
-                + ". Group these operations (including sample metadata lookups) into pipeline "
-                "segments in the PAS policy before scheduling."
-            )
+        self._check_ungrouped_operations()
         # step 1: build dependency for scheduling
         self._dependency.build()
         # step 2: insert adapters and dataloaders to the plan
@@ -527,6 +522,45 @@ class SchedulePlan(PlanBase):
         self._place_dataloader()
         # step 3: generate topological sequence, append reducers
         self.topo_sort()
+
+    def _check_ungrouped_operations(self):
+        """Operators outside every segment are never scheduled, so they never run.
+
+        If a segment or the graph output needs one of their results (directly, or through other
+        ungrouped operators), the generated `_train_step` / `_infer_step` would use an undefined
+        name, so raise and name the operators. Ungrouped operators whose results nothing uses
+        are only reported with a warning.
+        """
+        ungrouped = [node for node in self.graph.nodes()
+                     if isinstance(node, IRFwOperation) and not isinstance(node, IRSegment)]
+        if not ungrouped:
+            return
+        producer = {}
+        for node in ungrouped:
+            for obj in IRCell.get_objects_from_complex(list(node.outputs())):
+                producer[obj.parent] = node
+        wanted = [obj.parent for obj in IRCell.get_objects_from_complex(list(self.graph.outputs()))]
+        for segment in self.graph.nodes():
+            if isinstance(segment, IRSegment):
+                wanted += [obj.parent for obj in IRCell.get_objects_from_complex(list(segment.inputs()))]
+        needed = []
+        while wanted:
+            node = producer.pop(wanted.pop(), None)
+            if node is None or node in needed:
+                continue
+            needed.append(node)
+            wanted += [obj.parent for obj in IRCell.get_objects_from_complex(list(node.inputs()))]
+        if needed:
+            raise ValueError(
+                "Pipeline schedule has operations outside any scheduled segment whose results are used: "
+                + ", ".join(f"{node.signature} (cid={node.cid})" for node in needed)
+                + ". Group these operations (including sample metadata lookups) into pipeline "
+                "segments in the PAS policy before scheduling."
+            )
+        _logger.warning(
+            "Operations outside any scheduled segment will not run (their results are not used): "
+            + ", ".join(f"{node.signature} (cid={node.cid})" for node in ungrouped)
+        )
 
     def validate(self) -> bool:
         """

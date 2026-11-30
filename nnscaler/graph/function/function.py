@@ -1333,7 +1333,9 @@ def Sum(input, dim=None, keepdim=False, *, dtype=None, signature = None):
         einput = [edim + '+' for edim in einput]
         eoutput = ['1'] * len(einput) if keepdim else ['1']
         anno = OpAnno.create_op_str([einput], [eoutput])
-        return IRDimops(Sum, 'sum', signature, [anno], [input], dim=None, keepdim=keepdim)
+        # only spell out dim/keepdim when needed, so `torch.sum(x)` is emitted unchanged
+        kwargs = {'dim': None, 'keepdim': keepdim} if keepdim else {}
+        return IRDimops(Sum, 'sum', signature, [anno], [input], **kwargs)
     else:
         dim = (dim,) if isinstance(dim, int) else dim
         dim = tuple(d if d >= 0 else d + len(input.shape) for d in dim)
@@ -1364,7 +1366,10 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
     if dim_value is None:
         eoutput = ['1'] * len(einput) if _unwrap_value(keepdim) else ['1']
         anno = OpAnno.create_op_str([einput], [eoutput])
-        return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=None, keepdim=keepdim)
+        # torch.any(x, dim=None, ...) is rejected by older PyTorch (e.g. 2.0), so `torch.any(x)`
+        # is emitted unchanged and dim/keepdim are only spelled out for keepdim=True
+        kwargs = {'dim': None, 'keepdim': keepdim} if _unwrap_value(keepdim) else {}
+        return IRDimops(TorchAny, 'any', signature, [anno], [input], **kwargs)
     else:
         eoutput = copy.copy(einput)
         keepdim_value = _unwrap_value(keepdim)
@@ -1405,8 +1410,9 @@ def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
     anno = OpAnno.create_op_str([einput], [eoutput or ['1']])
     if dim is not None:
         return IRDimops(Mean, 'mean', signature, [anno], [input], dim=dim, keepdim=keepdim)
-    else:
-        return IRDimops(Mean, 'mean', signature, [anno], [input], dim=None, keepdim=keepdim)
+    # only spell out dim/keepdim when needed, so `torch.mean(x)` is emitted unchanged
+    kwargs = {'dim': None, 'keepdim': keepdim} if keepdim else {}
+    return IRDimops(Mean, 'mean', signature, [anno], [input], **kwargs)
 
 
 def Transpose(input, dim0, dim1, signature = None):
@@ -1831,7 +1837,8 @@ def CumSum(tensor, dim, *, dtype=None, signature = None):
     edim_in[dim] += '^'
     edim_ou = copy.copy(edim_in)
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    return IRDimops(CumSum, 'cumsum', signature, [anno], [tensor], dim=dim, dtype=dtype)
+    kwargs = {} if dtype is None else {'dtype': dtype}
+    return IRDimops(CumSum, 'cumsum', signature, [anno], [tensor], dim=dim, **kwargs)
 
 
 # def Pad(signature, inputs):
@@ -2510,11 +2517,6 @@ def Size(tensor, dim=None, signature = None) -> Union[List[int], IRPyFunc]:
     else:
         val = tuple(IRObject('size', value=s, value_track=t) for s, t in zip(tensor.shape, tensor.dim_tracks))
 
-    tracks = (tensor.dim_tracks[dim],) if isinstance(dim, int) else tensor.dim_tracks
-    if all(track.is_constant for track in tracks):
-        # Use logical metadata, not the shape of a runtime shard.
-        logical_size = tensor.shape[dim] if isinstance(dim, int) else tuple(tensor.shape)
-        return IRPyFunc('nnscaler.runtime.function.identity', [logical_size], [val])
     if dim is None:
         return IRPyFunc(signature, [tensor], [val])
     return IRPyFunc(signature, [tensor], [val], dim=dim)
@@ -2757,8 +2759,6 @@ def Len(__obj: Any, signature = None) -> Union[Any, IRPyFunc]:
     """builtins.len"""
     if isinstance(__obj, IRTensor):
         val = IRObject(name='len', value=__obj.shape[0], value_track=__obj.dim_tracks[0])
-        if __obj.dim_tracks[0].is_constant:
-            return IRPyFunc('nnscaler.runtime.function.identity', [__obj.shape[0]], [val])
         return IRPyFunc(signature, [__obj], [val])
     elif isinstance(__obj, IRObject):
         return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj.value), is_constant=__obj.is_constant)])
@@ -2777,8 +2777,6 @@ def GetAttr(instance: object, field: str, signature = None) -> Union[List[int], 
         if name == 'shape':
             assert isinstance(obj, IRFullTensor), f"type {type(obj)} is not supported"
             shape = tuple(IRObject('shape', value=s, value_track=t) for s, t in zip(obj.shape, obj.dim_tracks))
-            if all(track.is_constant for track in obj.dim_tracks):
-                return IRPyFunc('nnscaler.runtime.function.identity', [tuple(obj.shape)], [shape])
             return IRPyFunc(signature, [instance, field], [shape])
         if name == 'dtype':
             assert isinstance(obj, IRFullTensor), f"type {type(obj)} is not supported"

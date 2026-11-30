@@ -44,11 +44,14 @@ def _checked_fake_fn(signature, fake_fn):
                 isinstance(t, torch.Tensor) and (t.is_floating_point() or t.is_complex())
                 and not t.requires_grad for t in outputs
             ):
-                _logger.warning(
+                # Info, not warning: this is also expected for correct fakes of no-grad/detached
+                # operators, and the generated code checks the real flags at runtime
+                # (nnscaler.runtime.function.check_fake_requires_grad), so a wrong fake still fails loudly.
+                _logger.info(
                     "Custom op %s fake_fn returns floating/complex output with requires_grad=False "
-                    "despite differentiable inputs. Verify this is intentional (e.g. detach); "
-                    "incorrect fake metadata can silently remove backward communication. "
-                    "nnScaler does not infer or override the runtime gradient contract.",
+                    "despite differentiable inputs. This is expected for no-grad or detached outputs; "
+                    "incorrect fake metadata can remove backward communication, so the generated code "
+                    "checks the real outputs' requires_grad at runtime and raises on a mismatch.",
                     signature,
                 )
                 warned = True

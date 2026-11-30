@@ -101,47 +101,6 @@ def expand_devices(tensors: List[Optional[IRSubTensor]],
     return all_tensors
 
 
-def _validate_zigzag_layouts(graph: IRGraph):
-    """Reject redistribution of zigzag rows until an explicit unshuffle."""
-    shuffled = {}
-    prefix = 'nnscaler.customized_ops.ring_attention.maybe_shuffle.'
-    for node in graph.select(ntype=IRFwOperation):
-        if isinstance(node, IRSegment):
-            continue
-        inputs = [t for t in IRCell.get_objects_from_complex(node.inputs()) if isinstance(t, IRSubTensor)]
-        tainted = False
-        for tensor in inputs:
-            if tensor.parent not in shuffled:
-                continue
-            tainted = True
-            layout = (tensor.indmap, tensor.valmap, tuple(tensor.device))
-            if layout not in shuffled[tensor.parent]:
-                raise ValueError(
-                    f"Cannot redistribute zigzag-shuffled tensor {tensor} for {node.signature}. "
-                    "Insert wrap_maybe_unshuffle with the same sequence partition and process group "
-                    "before changing its layout; ordinary RVD adapters do not encode zigzag row order."
-                )
-        if node.signature == prefix + 'wrap_maybe_unshuffle':
-            continue
-        outputs = [t for t in IRCell.get_objects_from_complex(node.outputs()) if isinstance(t, IRSubTensor)]
-        is_shuffle = (
-            node.signature == prefix + 'wrap_maybe_shuffle'
-            and node.kwargs.get('enable_ring', True) is not False
-            and inputs and inputs[0].shape[0] != inputs[0].parent.shape[0]
-        )
-        if tainted or is_shuffle:
-            for tensor in outputs:
-                shuffled.setdefault(tensor.parent, set()).add(
-                    (tensor.indmap, tensor.valmap, tuple(tensor.device))
-                )
-    for tensor in IRCell.get_objects_from_complex(graph.outputs()):
-        if isinstance(tensor, IRSubTensor) and tensor.parent in shuffled:
-            raise ValueError(
-                "A zigzag-shuffled graph output needs wrap_maybe_unshuffle before gathering "
-                "into the logical output order."
-            )
-
-
 class IRAdapterGener:
 
     @staticmethod
@@ -164,12 +123,16 @@ class IRAdapterGener:
         # remove anchor node
         graph = IRAdapterGener.remove_anchor(graph)
         _logger.info("finish removing anchor nodes")
+        # rows reordered by a sequence-partitioned wrap_maybe_shuffle must be restored before the output
+        IRAdapterGener.check_zigzag_order(graph)
         # automatic replicate pyfunc
         graph = IRAdapterGener.auto_pyfunc(graph)
         _logger.info("finish replacing auto pyfunc")
         # automatic transform multiref
         graph = IRAdapterGener.autoref(graph)
         _logger.info("finish transforming multiref nodes")
+        # shape reads of partitioned tensors read the local shard instead of gathering the tensor
+        graph = IRAdapterGener.local_shape_reads(graph)
         # generate adapters for activation
         graph = IRAdapterGener.gen_activation(graph, cost_fn=cost_fn)
         # generate weight reducer
@@ -190,6 +153,131 @@ class IRAdapterGener:
             elif isinstance(anchor, IRSegment):
                 IRAdapterGener.remove_anchor(anchor)
         return graph
+
+    @staticmethod
+    def check_zigzag_order(graph: IRGraph):
+        """Reject plans where rows reordered by wrap_maybe_shuffle reach the module output.
+
+        When wrap_maybe_shuffle is partitioned along the sequence dimension, each device keeps the
+        zigzag chunks of the sequence, so the concatenation of the shards (in device order) is a
+        row permutation of the tensor. Its annotation (`l h -> l h`) and the single-device program
+        (where the shuffle returns its input) keep the original order. Row-wise operators and
+        adapters carry the permutation along consistently, and wrap_maybe_unshuffle undoes it.
+        A tensor that still carries the permutation when it reaches the module output makes the
+        multi-device result a row permutation of the single-device result, so it is rejected here.
+
+        The order is followed through IRDimops by their annotations (a dimension keeps the order
+        if it shares an identifier with an ordered input dimension); reductions over the ordered
+        dimension (e.g. sum) end it. For operators without an annotation, every tensor output is
+        conservatively treated as still carrying the order.
+
+        Regathering zigzag rows (e.g. for a replicated row-wise operator) and splitting them again
+        before wrap_maybe_unshuffle is allowed: the rows stay consistently permuted on every device.
+        An unshuffle only restores the order if it is partitioned like the shuffle (same number of
+        sequence chunks on the same devices); otherwise (e.g. a replicated unshuffle, which returns
+        its input unchanged) the rows are still treated as reordered.
+        """
+        from nnscaler.graph.function.dimops import IRDimops
+
+        def is_sig(op, name):
+            return isinstance(getattr(op, 'signature', None), str) and op.signature.endswith(name)
+
+        fops = graph.select(ntype=IRFwOperation, flatten=True)
+        consumers: Dict[IRFullTensor, List[Tuple[IRFwOperation, int]]] = {}
+        for op in fops:
+            for idx, t in enumerate(op.inputs()):
+                if isinstance(t, IRSubTensor):
+                    consumers.setdefault(t.parent, []).append((op, idx))
+
+        ordered: Dict[IRFullTensor, Set[Optional[int]]] = {}   # full tensor -> dims in zigzag order (None: unknown)
+        origin: Dict[IRFullTensor, IRFwOperation] = {}
+        frontier: List[Tuple[IRFullTensor, int]] = []
+        mismatched: List[IRFwOperation] = []
+
+        def chunks(pairs) -> Dict[int, Tuple[int, int]]:
+            """device -> (index of the sequence chunk, number of chunks) for (operator, sub-tensor) pairs"""
+            layout = {}
+            for op, t in pairs:
+                start, end = tuple(t.indmap)[0]
+                for device in op.device:
+                    layout[device] = (start // (end - start), t.parent.shape[0] // (end - start))
+            return layout
+
+        shuffle_chunks: Dict[IRFullTensor, Dict[int, Tuple[int, int]]] = {}
+        for op in fops:
+            if is_sig(op, 'wrap_maybe_shuffle') and isinstance(op.output(0), IRSubTensor):
+                shuffle_chunks.setdefault(op.output(0).parent, {}).update(chunks([(op, op.output(0))]))
+        restored: Dict[IRFullTensor, bool] = {}
+
+        def restores(ftensor) -> bool:
+            """Whether the wrap_maybe_unshuffle partitions reading ftensor undo its zigzag order: on every
+            device they must read the same sequence chunk (out of the same number of chunks) as the
+            shuffle partition on that device wrote."""
+            if ftensor not in restored:
+                undone = chunks((op, op.input(0)) for op, idx in consumers.get(ftensor, [])
+                                if is_sig(op, 'wrap_maybe_unshuffle') and idx == 0)
+                made = shuffle_chunks.get(origin[ftensor].output(0).parent, {})
+                restored[ftensor] = len(undone) > 1 and undone == made
+            return restored[ftensor]
+
+        def mark(ftensor: IRFullTensor, dim: Optional[int], source: IRFwOperation):
+            if dim not in ordered.setdefault(ftensor, set()):
+                ordered[ftensor].add(dim)
+                origin.setdefault(ftensor, source)
+                frontier.append((ftensor, dim))
+
+        for op in fops:
+            # enable_ring=False makes the shuffle return its input unchanged
+            if (is_sig(op, 'wrap_maybe_shuffle') and isinstance(op.input(0), IRSubTensor)
+                    and op.kwargs.get('enable_ring', True) is not False):
+                sub = op.input(0)
+                if sub.shape[0] != sub.parent.shape[0] and isinstance(op.output(0), IRSubTensor):
+                    mark(op.output(0).parent, 0, op)
+
+        while frontier:
+            ftensor, dim = frontier.pop()
+            for op, idx in consumers.get(ftensor, []):
+                if is_sig(op, 'wrap_maybe_unshuffle'):
+                    if idx == 0 and restores(ftensor):
+                        continue
+                    # an unshuffle partitioned differently from the shuffle does not restore the order
+                    mismatched.append(op)
+                    known = False
+                else:
+                    known = (isinstance(op, IRDimops) and dim is not None
+                             and idx < len(op.anno.inputs()) and dim < op.anno.input(idx).ndims)
+                if not known:
+                    # no annotation to follow (or the ordered dimension is unknown): every tensor
+                    # output may still carry the zigzag order
+                    for out in IRCell.get_objects_from_complex(list(op.outputs())):
+                        if isinstance(out, IRSubTensor):
+                            mark(out.parent, None, origin[ftensor])
+                    continue
+                ids = set(op.anno.input(idx)[dim].identifiers)
+                for k, out in enumerate(op.outputs()):
+                    if not isinstance(out, IRSubTensor) or k >= len(op.anno.outputs()):
+                        continue
+                    for e, dim_anno in enumerate(op.anno.output(k).dims):
+                        if ids & set(dim_anno.identifiers):
+                            mark(out.parent, e, origin[ftensor])
+
+        bad = [t for t in IRCell.get_objects_from_complex(graph.outputs())
+               if isinstance(t, IRSubTensor) and ordered.get(t.parent)]
+        if bad:
+            shuffle = origin[bad[0].parent]
+            hint = ''
+            if mismatched:
+                hint = (f" The wrap_maybe_unshuffle at {mismatched[0].comment or mismatched[0]} does not restore it, "
+                        f"because it is not partitioned like the shuffle (same number of sequence chunks on the "
+                        f"same devices).")
+            raise ValueError(
+                f"The module output {bad[0].parent} still has its rows in the zigzag order made by "
+                f"{shuffle.signature} ({shuffle.comment or shuffle}), which is partitioned along the sequence "
+                f"dimension in this plan. The single-device program keeps the original row order, so the "
+                f"multi-device result would be a row permutation of it.{hint} Apply wrap_maybe_unshuffle "
+                f"partitioned like the shuffle before the rows reach the output, or do not partition the "
+                f"shuffle along the sequence dimension."
+            )
 
     @staticmethod
     def auto_pyfunc(graph: IRGraph):
@@ -238,6 +326,75 @@ class IRAdapterGener:
             for pyfunc in pyfuncs[::-1]:
                 segment.insert(pyfunc, position)
         return graph
+
+    @staticmethod
+    def local_shape_reads(graph: IRGraph) -> IRGraph:
+        """Let each device's replica of `x.shape` / `x.size(d)` / `len(x)` read the shard of `x`
+        that is already on that device, so that no communication is generated for it.
+
+        This runs after `auto_pyfunc` (one replica per device) and `autoref` (multiref partitioned),
+        when the per-device shards of each tensor are known.
+        """
+        for func in graph.select(ntype=IRPyFunc, flatten=True):
+            if len(func.device) != 1:
+                continue
+            segment: IRSegment = graph.segment(func)
+            local = IRAdapterGener._local_shape_read(segment, func, func.device[0])
+            if local is None:
+                continue
+            local.device = func.device[0]
+            position = segment.remove(func)
+            segment.insert(local, position)
+        return graph
+
+    # shape reads and the runtime functions that rebuild the full shape from a local shard
+    _SHAPE_READS = {
+        'builtins.getattr': 'nnscaler.runtime.function.full_shape',
+        'torch.Tensor.size': 'nnscaler.runtime.function.full_size',
+        'builtins.len': 'nnscaler.runtime.function.full_len',
+    }
+
+    @staticmethod
+    def _local_shape_read(segment: IRSegment, func: IRPyFunc, devid: int) -> Optional[IRPyFunc]:
+        """Replica of a shape-reading pyfunc on `devid` that reads a shard already on that device.
+
+        `x.shape`, `x.size(d)` and `len(x)` take the whole tensor as input, so a partitioned `x`
+        would be gathered to every device just to read its shape. If a shard of `x` is already on
+        `devid` (produced there, or a weight consumed there) and every dimension of `x` is an exact
+        multiple of the shard, the replica reads the shard and multiplies by the number of shards.
+        Returns None when this does not apply, so the caller falls back to a plain replica.
+        """
+        runtime_fn = IRAdapterGener._SHAPE_READS.get(func.signature)
+        inputs = func.inputs()
+        if runtime_fn is None or not inputs or not isinstance(inputs[0], IRSubTensor):
+            return None
+        if func.signature == 'builtins.getattr' and not (len(inputs) == 2 and inputs[1] == 'shape'):
+            return None
+        if func.signature != 'builtins.getattr' and len(inputs) != 1:
+            return None
+        tensor: IRSubTensor = inputs[0]
+        ftensor = tensor.parent
+        if tuple(tensor.shape) != tuple(ftensor.shape):
+            return None
+        candidates = [t for t in segment.ptensors(ftensor) if tuple(t.device) == (devid,)]
+        if not candidates and ftensor.is_attr():
+            candidates = [t for t in segment.ctensors(ftensor) if tuple(t.device) == (devid,) and t.cell is not func]
+        for shard in candidates:
+            if len(shard.shape) != len(ftensor.shape) or tuple(shard.shape) == tuple(ftensor.shape):
+                continue
+            if any(s == 0 or f % s != 0 for s, f in zip(shard.shape, ftensor.shape)):
+                continue
+            scale = tuple(f // s for s, f in zip(shard.shape, ftensor.shape))
+            pyfunc = func.replicate()
+            pyfunc.signature = runtime_fn
+            pyfunc.reset_inputs(1)
+            local = pyfunc.set_input(0, shard)
+            # the shape read is not differentiable: it gives no gradient to the shard
+            if isinstance(local, IRSubTensor) and local.requires_grad:
+                local.grad = None
+            pyfunc.set_kwarg('scale', scale)
+            return pyfunc
+        return None
 
     @staticmethod
     def _get_gen_reducer_info(
@@ -815,7 +972,6 @@ class IRAdapterGener:
         Returns:
             graph (IRGraph): the (inplace) modified graph with activation adapters.
         """
-        _validate_zigzag_layouts(graph)
         segments = [seg for seg in graph.nodes() if isinstance(seg, IRSegment) and seg.isfw()]
 
         # finalize the compute graph

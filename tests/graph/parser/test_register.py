@@ -332,7 +332,12 @@ def test_register_fake_fn():
 
 
 def test_suspicious_fake_grad_metadata_warns_without_overriding(caplog):
+    import logging
     from nnscaler.graph.parser.converter import _checked_fake_fn
+
+    # the hint is logged at info level: correct fakes of no-grad ops trigger it too, and
+    # the generated code checks the real flags at runtime
+    caplog.set_level(logging.INFO, logger='nnscaler.graph.parser.converter')
 
     fake = _checked_fake_fn('test.detached', lambda x: {'out': x.new_empty(x.shape)})
     x = torch.randn(2, requires_grad=True)

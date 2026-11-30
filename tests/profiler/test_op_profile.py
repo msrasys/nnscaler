@@ -65,3 +65,24 @@ def test_cache_key_includes_arguments_and_is_order_independent():
     assert key(0, options={1: 'x', 'mode': 2}) == key(0, options={'mode': 2, 1: 'x'})
     assert key(0, options={1: 'x'}) != key(0, options={1: 'y'})
     assert db._deserialize(key(0)) == db._deserialize(key(1))
+
+
+def test_cache_key_keeps_old_format_and_is_stable():
+    db = ProfileDataBase()
+    tensor = IRTensor(shape=[10, 20], dtype=torch.float)
+
+    plain = IRFwOperation('test', 'cube_test', [tensor], 1)
+    plain.set_output(0, tensor)
+    # operators without non-tensor arguments keep the old key (shapes : dtypes : requires_grads),
+    # so existing profile databases stay valid
+    assert db._serialize(plain) == '(10, 20)-(10, 20) : torch.float32-torch.float32 : False-False'
+
+    def make(fn):
+        op = IRFwOperation('test', 'cube_test', [tensor], 1, fn=fn)
+        op.set_output(0, tensor)
+        return db._serialize(op)
+
+    # a function argument is keyed by its name, not by its address
+    assert make(torch.relu) == make(torch.relu)
+    assert make(torch.relu) != make(torch.tanh)
+    assert '0x' not in make(torch.relu)
