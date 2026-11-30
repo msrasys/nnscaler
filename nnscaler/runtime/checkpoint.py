@@ -166,13 +166,20 @@ def _gather_region(
                 continue
             dst_index = (slice(lo, hi),) + dst_index[1:]
             src_index = (slice(lo + shift, hi + shift),) + src_index[1:]
-        target_positions = _flat_positions(dst_index, target_shape)
-        source_positions = _flat_positions(src_index, box_shape)
-        mask = (target_positions >= flat[0]) & (target_positions < flat[1]) \
-            & (source_positions >= src_flat[0]) & (source_positions < src_flat[1])
-        positions = target_positions[mask] - flat[0]
-        out[positions] = data[(source_positions[mask] - src_flat[0]).to(data.device)].to('cpu')
-        covered[positions] = True
+        # The dims after `k`, the last dim the intersection does not span fully in both boxes,
+        # are contiguous in both flattened spaces. So the intersection is made of runs,
+        # one per index of the dims before `k`, each copied as a slice clipped to both ranges.
+        k = first_or(reversed(range(len(inter))), lambda d: not inter[d].stop - inter[d].start == target_shape[d] == box_shape[d], default=0)
+        run = math.prod(i.stop - i.start for i in dst_index[k:])
+        # The first element of each run: every index of the dims before `k`,
+        # and only the start index of `k` and the dims after it.
+        dst_starts = _flat_positions(dst_index[:k] + tuple(slice(i.start, i.start + 1) for i in dst_index[k:]), target_shape)
+        src_starts = _flat_positions(src_index[:k] + tuple(slice(i.start, i.start + 1) for i in src_index[k:]), box_shape)
+        for t, s in zip(dst_starts.reshape(-1).tolist(), src_starts.reshape(-1).tolist()):
+            lo, hi = max(t, flat[0], src_flat[0] - s + t), min(t + run, flat[1], src_flat[1] - s + t)
+            if lo < hi:
+                out[lo - flat[0]:hi - flat[0]] = data[lo - t + s - src_flat[0]:hi - t + s - src_flat[0]]
+                covered[lo - flat[0]:hi - flat[0]] = True
 
     if not covered.all():
         raise ValueError(
