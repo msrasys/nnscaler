@@ -1656,7 +1656,10 @@ def Unbind(input, dim=0, signature = None):
 
 
 # Arguments that decide the structure of an annotation (which dims are reduced, moved or frozen).
-_STRUCTURE_KWARGS = ('dim', 'dims', 'dim0', 'dim1', 'start_dim', 'end_dim', 'keepdim', 'axis', 'source', 'destination')
+# `reduction` of a loss (e.g. 'none' or 'mean') decides whether the batch dims are kept in the output.
+_STRUCTURE_KWARGS = (
+    'dim', 'dims', 'dim0', 'dim1', 'start_dim', 'end_dim', 'keepdim', 'axis', 'source', 'destination', 'reduction',
+)
 
 
 def keep_unregistered_if_dynamic_structure(op: Any) -> Any:

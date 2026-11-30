@@ -431,6 +431,10 @@ def test_irobject_args_constant_folding_false():
     assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
     assert str(F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)).anno) \
         == 'a b f^ e^, a b c^ e^, a b c^ d -> a b f^ d'
+    # a dynamic reduction of a loss decides whether the batch dim is kept, so the op is kept unregistered
+    loss = F.keep_unregistered_if_dynamic_structure(
+        F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none')))
+    assert not isinstance(loss, IRDimops)
     # a dynamic return_indices can give the indices at runtime
     assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
     # new_* keep their options, and a dynamic dtype (None at runtime takes the dtype of the input) is kept
