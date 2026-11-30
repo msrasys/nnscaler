@@ -217,7 +217,9 @@ def deepseek_moe_grouped_gemm(
     ):
         local_mask = (selected_experts >= local_expert_start) & (selected_experts < local_expert_end)
         if not local_mask.any():
-            return hidden_states.new_zeros(hidden_states.shape)
+            anchor = sum(tensor[:0].sum().to(hidden_states.dtype)
+                         for tensor in (hidden_states, routing_weights, gate_up_proj, down_proj))
+            return hidden_states.new_zeros(hidden_states.shape) + anchor
         token_idx, slot_idx = torch.where(local_mask)
         local_expert_ids = selected_experts[token_idx, slot_idx] - local_expert_start
         order = torch.argsort(local_expert_ids, stable=True)
@@ -235,12 +237,13 @@ def deepseek_moe_grouped_gemm(
         out = hidden_states.new_zeros(hidden_states.shape)
         return out.index_add(0, sorted_tokens, weighted)
 
-    accum = hidden_states.new_zeros(hidden_states.shape)
+    anchor = sum(tensor[:0].sum().to(hidden_states.dtype)
+                 for tensor in (hidden_states, routing_weights, gate_up_proj, down_proj))
+    accum = hidden_states.new_zeros(hidden_states.shape) + anchor
     for local_idx in range(num_local_experts):
         global_expert_id = local_expert_start + local_idx
         mask = selected_experts == global_expert_id
         if not mask.any():
-            accum = accum + (gate_up_proj[local_idx].sum() * 0.0 + down_proj[local_idx].sum() * 0.0).to(accum.dtype)
             continue
         # Match HF `torch.where(expert_mask[expert_idx])` where `expert_mask` is `[E, K, N]`
         slot_idx, token_idx = torch.where(mask.transpose(0, 1))

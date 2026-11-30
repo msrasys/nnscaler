@@ -8,6 +8,7 @@ from pathlib import Path
 import operator
 import threading
 import warnings
+from functools import wraps
 
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.graph.parser.register import CustomizedOps
@@ -29,6 +30,33 @@ from torch.autograd.graph import saved_tensors_hooks
 _logger = logging.getLogger(__name__)
 
 
+def _checked_fake_fn(signature, fake_fn):
+    warned = False
+
+    @wraps(fake_fn)
+    def checked(*args, **kwargs):
+        nonlocal warned
+        result = fake_fn(*args, **kwargs)
+        if torch.is_grad_enabled() and not warned:
+            inputs, _ = torch.utils._pytree.tree_flatten((args, kwargs))
+            outputs, _ = torch.utils._pytree.tree_flatten(result)
+            if any(isinstance(t, torch.Tensor) and t.requires_grad for t in inputs) and any(
+                isinstance(t, torch.Tensor) and (t.is_floating_point() or t.is_complex())
+                and not t.requires_grad for t in outputs
+            ):
+                _logger.warning(
+                    "Custom op %s fake_fn returns floating/complex output with requires_grad=False "
+                    "despite differentiable inputs. Verify this is intentional (e.g. detach); "
+                    "incorrect fake metadata can silently remove backward communication. "
+                    "nnScaler does not infer or override the runtime gradient contract.",
+                    signature,
+                )
+                warned = True
+        return result
+
+    return checked
+
+
 def _customized_leaf_functions() -> Dict[Any, LeafWrapInfo]:
     leaf_functions = {}
     for signature, runtime_fn in CustomizedOps.kOpRuntime.items():
@@ -39,7 +67,8 @@ def _customized_leaf_functions() -> Dict[Any, LeafWrapInfo]:
         if leaf_info is None:
             leaf_info = LeafWrapInfo([], True, None, replace_traced_code=False)
             leaf_functions[runtime_fn] = leaf_info
-        leaf_info.replacement = CustomizedOps.kOpFakeRuntime.get(signature)
+        fake_fn = CustomizedOps.kOpFakeRuntime.get(signature)
+        leaf_info.replacement = _checked_fake_fn(signature, fake_fn) if fake_fn is not None else None
 
         # find the location of the function in its namespace
         # Note if a function has multiple aliases

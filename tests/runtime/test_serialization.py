@@ -73,3 +73,29 @@ def test_bad_shared_params(tmp_path):
     model = Model()
     with pytest.raises(RuntimeError):
         save(model.state_dict(), tmp_path / "model.safetensors")
+
+
+def test_empty_tensor_dtypes_and_lazy_sequences(tmp_path):
+    values = {
+        'float': torch.empty(0),
+        'int': torch.empty(0, dtype=torch.int64),
+        'list': [torch.tensor([7.]), {'nested': torch.tensor([8.])}],
+        'tuple': (torch.tensor([9.]),),
+    }
+    path = tmp_path / 'mixed.safetensors'
+    save(values, path)
+    restored = load(path)
+    assert restored['int'].dtype == torch.int64
+    with load(path, lazy=True) as loader:
+        lazy = loader.get_lazy_data()
+        assert list(lazy) == list(values)
+        first, nested = lazy['list']
+        torch.testing.assert_close(first, values['list'][0])
+        torch.testing.assert_close(nested['nested'], values['list'][1]['nested'])
+        torch.testing.assert_close(next(iter(lazy['tuple'])), values['tuple'][0])
+
+
+def test_reinterpreted_storage_is_not_deduplicated(tmp_path):
+    value = torch.arange(4, dtype=torch.float32)
+    with pytest.raises(RuntimeError, match='share memory'):
+        save({'float': value, 'int': value.view(torch.int32)}, tmp_path / 'views.safetensors')

@@ -170,6 +170,13 @@ validate the full `fake_fn` contract: test its output metadata against the runti
 function and compare training gradients. Bypassing the generated training step
 does not repair missing backward communication.
 
+Tracing warns when a fake returns a floating/complex output without gradients
+despite gradient-requiring inputs. This is a conservative diagnostic, not proof
+of an invalid fake: an intentionally detached output is legal. The warning does
+not execute the real kernel, change output flags, or restore missing gradients.
+Review the runtime dependency of each output and test frozen inputs and
+`torch.no_grad()` before relying on the fake for distributed training.
+
 
 ### Example: Distributed Communication Op
 

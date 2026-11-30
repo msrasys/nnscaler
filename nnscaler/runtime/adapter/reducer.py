@@ -1210,7 +1210,7 @@ class Reducer:
                     continue
 
                 chunk_size = (param.numel() + self._zero_size - 1) // self._zero_size
-                start = self._z3_rank * chunk_size
+                start = min(self._z3_rank * chunk_size, param.numel())
                 end = min(start + chunk_size, param.numel())
                 self._params_info[param] = ReducerParamInfo(shape=param.shape, start=start, end=end)
                 # clone the data so original param can be released

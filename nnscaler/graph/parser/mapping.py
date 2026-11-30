@@ -133,7 +133,7 @@ class SignFx2Op:
         '_operator.and_': function.BitwiseAnd,
         __ttemplate('bitwise_or'): function.BitwiseOr,
         '_operator.or_': function.BitwiseOr,
-        __ttemplate('bitwise_not'): function.BitwiseOr,
+        __ttemplate('bitwise_not'): function.BitwiseNot,
         '_operator.invert': function.BitwiseNot,
         __ftemplate('embedding'): function.Embedding,
         'torch.functional.einsum': function.EinSum,

@@ -49,3 +49,19 @@ def test_serialize():
     key2 = db._serialize(op)
     # test different output have different serialize
     assert key1 != key2
+
+
+def test_cache_key_includes_arguments_and_is_order_independent():
+    db = ProfileDataBase()
+
+    def key(dim, **kwargs):
+        tensor = IRTensor(shape=[10, 20], dtype=torch.float)
+        op = IRFwOperation('test', 'cube_test', [tensor], 1, dim=dim, **kwargs)
+        op.set_output(0, tensor)
+        return db._serialize(op)
+
+    assert key(0) != key(1)
+    assert key(0, scale=1, mode='x') == key(0, mode='x', scale=1)
+    assert key(0, options={1: 'x', 'mode': 2}) == key(0, options={'mode': 2, 1: 'x'})
+    assert key(0, options={1: 'x'}) != key(0, options={1: 'y'})
+    assert db._deserialize(key(0)) == db._deserialize(key(1))

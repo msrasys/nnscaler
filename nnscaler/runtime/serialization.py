@@ -56,12 +56,12 @@ def save(obj: Any, f, *, format="safetensors") -> None:
     # TODO: Currently we only detect shared tensors that are exactly the same
     # (i.e., share the same data_ptr and shape and stride).
     # We may improve it in the future if needed.
-    # key: (tensor.data_ptr(), tensor.shape, tensor.stride()), value: _Index
-    tensor_ids: dict[tuple[int, tuple[int, ...], tuple[int, ...]], _Index] = {}
+    # Include dtype/device: empty tensors share pointer 0 and views may reinterpret storage.
+    tensor_ids: dict[tuple, _Index] = {}
     def transform_fn(o: Any) -> Any:
         nonlocal index
         if isinstance(o, torch.Tensor):
-            key = (o.data_ptr(), o.shape, o.stride())
+            key = (o.data_ptr(), o.shape, o.stride(), o.dtype, o.device)
             if key in tensor_ids:
                 idx = tensor_ids[key]
             else:
@@ -133,7 +133,9 @@ class _LazyContainer:
         return copy.deepcopy(self.load_all(), memo)
 
     def __iter__(self):
-        return iter(self.data)
+        if isinstance(self.data, dict):
+            return iter(self.data)
+        return map(self._v, self.data)
 
     def __repr__(self):
         return f"{self.__class__.__name__}({repr(self.data)})"

@@ -1079,8 +1079,10 @@ def Softmax(input, dim=None, _stacklevel=3, dtype=None, signature = None):
         edim_in[dim] += '^'
         edim_ou[dim] += '^'
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    return IRDimops(Softmax, 'softmax', signature, [anno], [input],
-                    dim=dim, _stacklevel=_stacklevel, dtype=dtype)
+    kwargs = {'dim': dim, 'dtype': dtype}
+    if signature == 'torch.nn.functional.softmax':
+        kwargs['_stacklevel'] = _stacklevel
+    return IRDimops(Softmax, 'softmax', signature, [anno], [input], **kwargs)
 
 
 def LogSoftmax(input, dim=None, _stacklevel=3, dtype=None, signature=None):
@@ -1296,10 +1298,12 @@ def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signatur
     }
     if dim is None:
         einput = [edim + '^' for edim in einput]
-        anno = OpAnno.create_op_str([einput], [['1']])
+        eoutput = ['1'] * len(einput) if keepdim else ['1']
+        anno = OpAnno.create_op_str([einput], [eoutput])
         return IRDimops(Norm, 'norm', signature, [anno], [input], **kwargs)
     else:
         dim = (dim,) if isinstance(dim, int) else dim
+        dim = tuple(d if d >= 0 else d + len(input.shape) for d in dim)
         for dimidx in dim:
             einput[dimidx] += '^'
         if keepdim:
@@ -1310,7 +1314,7 @@ def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signatur
             sort_dim.sort()
             for dimidx in sort_dim[::-1]:
                 eoutput.pop(dimidx)
-        anno = OpAnno.create_op_str([einput], [eoutput])
+        anno = OpAnno.create_op_str([einput], [eoutput or ['1']])
         return IRDimops(Norm, 'norm', signature, [anno], [input], **kwargs)
 
 
@@ -1327,10 +1331,12 @@ def Sum(input, dim=None, keepdim=False, *, dtype=None, signature = None):
     eoutput = copy.copy(einput)
     if dim is None:
         einput = [edim + '+' for edim in einput]
-        anno = OpAnno.create_op_str([einput], [['1']])
-        return IRDimops(Sum, 'sum', signature, [anno], [input])
+        eoutput = ['1'] * len(einput) if keepdim else ['1']
+        anno = OpAnno.create_op_str([einput], [eoutput])
+        return IRDimops(Sum, 'sum', signature, [anno], [input], dim=None, keepdim=keepdim)
     else:
         dim = (dim,) if isinstance(dim, int) else dim
+        dim = tuple(d if d >= 0 else d + len(input.shape) for d in dim)
         for dimidx in dim:
             einput[dimidx] += '+'
         if keepdim:
@@ -1356,16 +1362,21 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
     einput = ShapeAnno.create_shape_str(input.shape, '^')
     dim_value = _unwrap_value(dim)
     if dim_value is None:
-        anno = OpAnno.create_op_str([einput], [['1']])
-        return IRDimops(TorchAny, 'any', signature, [anno], [input])
+        eoutput = ['1'] * len(einput) if _unwrap_value(keepdim) else ['1']
+        anno = OpAnno.create_op_str([einput], [eoutput])
+        return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=None, keepdim=keepdim)
     else:
         eoutput = copy.copy(einput)
         keepdim_value = _unwrap_value(keepdim)
+        dims = (dim_value,) if isinstance(dim_value, int) else tuple(dim_value)
+        dims = tuple(d if d >= 0 else d + len(input.shape) for d in dims)
         if keepdim_value:
-            eoutput[dim] = '1'
+            for dimidx in dims:
+                eoutput[dimidx] = '1'
         else:
-            eoutput.pop(dim)
-        anno = OpAnno.create_op_str([einput], [eoutput])
+            for dimidx in sorted(dims, reverse=True):
+                eoutput.pop(dimidx)
+        anno = OpAnno.create_op_str([einput], [eoutput or ['1']])
         return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=dim, keepdim=keepdim)
 
 
@@ -1389,13 +1400,13 @@ def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
                 eoutput.pop(dim)
         dim = dims
     else:
-        eoutput = ['1']
+        eoutput = ['1'] * len(einput) if keepdim else ['1']
         einput = [edim + '^' for edim in einput]
-    anno = OpAnno.create_op_str([einput], [eoutput])
+    anno = OpAnno.create_op_str([einput], [eoutput or ['1']])
     if dim is not None:
         return IRDimops(Mean, 'mean', signature, [anno], [input], dim=dim, keepdim=keepdim)
     else:
-        return IRDimops(Mean, 'mean', signature, [anno], [input])
+        return IRDimops(Mean, 'mean', signature, [anno], [input], dim=None, keepdim=keepdim)
 
 
 def Transpose(input, dim0, dim1, signature = None):
@@ -1756,8 +1767,9 @@ def Squeeze(input, dim=None, signature = None):
             # else remove this dimension in edim_out
         else:
             edim_ou.append(edim_in[idx])
-    anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    return IRDimops(Squeeze, 'squeeze', signature, [anno], [input], dim=dim)
+    anno = OpAnno.create_op_str([edim_in], [edim_ou or ['1']])
+    kwargs = {} if dim is None else {'dim': dim}
+    return IRDimops(Squeeze, 'squeeze', signature, [anno], [input], **kwargs)
 
 
 def Unsqueeze(input, dim, signature = None):
@@ -1811,15 +1823,15 @@ def Tril(input, diagonal=0, *, out=None, signature=None):
                     diagonal=diagonal)
 
 
-def CumSum(tensor, dim, signature = None):
+def CumSum(tensor, dim, *, dtype=None, signature = None):
     """
-    out = torch.cumsum(tensor, dim)
+    out = torch.cumsum(tensor, dim, dtype=None)
     """
     edim_in = ShapeAnno.create_shape_str(tensor.shape)
     edim_in[dim] += '^'
     edim_ou = copy.copy(edim_in)
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    return IRDimops(CumSum, 'cumsum', signature, [anno], [tensor], dim=dim)
+    return IRDimops(CumSum, 'cumsum', signature, [anno], [tensor], dim=dim, dtype=dtype)
 
 
 # def Pad(signature, inputs):
@@ -2498,10 +2510,14 @@ def Size(tensor, dim=None, signature = None) -> Union[List[int], IRPyFunc]:
     else:
         val = tuple(IRObject('size', value=s, value_track=t) for s, t in zip(tensor.shape, tensor.dim_tracks))
 
+    tracks = (tensor.dim_tracks[dim],) if isinstance(dim, int) else tensor.dim_tracks
+    if all(track.is_constant for track in tracks):
+        # Use logical metadata, not the shape of a runtime shard.
+        logical_size = tensor.shape[dim] if isinstance(dim, int) else tuple(tensor.shape)
+        return IRPyFunc('nnscaler.runtime.function.identity', [logical_size], [val])
     if dim is None:
         return IRPyFunc(signature, [tensor], [val])
-    else:
-        return IRPyFunc(signature, [tensor], [val], dim=dim)
+    return IRPyFunc(signature, [tensor], [val], dim=dim)
 
 
 def Dim(tensor, signature=None) -> Union[List[int], IRPyFunc]:
@@ -2740,8 +2756,10 @@ def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union
 def Len(__obj: Any, signature = None) -> Union[Any, IRPyFunc]:
     """builtins.len"""
     if isinstance(__obj, IRTensor):
-        # TODO: IRTensor did not support dynamic shape attr now, so here the returned IRObject is constant
-        return IRPyFunc(signature, [__obj], [IRObject(value=__obj.shape[0])])
+        val = IRObject(name='len', value=__obj.shape[0], value_track=__obj.dim_tracks[0])
+        if __obj.dim_tracks[0].is_constant:
+            return IRPyFunc('nnscaler.runtime.function.identity', [__obj.shape[0]], [val])
+        return IRPyFunc(signature, [__obj], [val])
     elif isinstance(__obj, IRObject):
         return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj.value), is_constant=__obj.is_constant)])
     else:
@@ -2759,6 +2777,8 @@ def GetAttr(instance: object, field: str, signature = None) -> Union[List[int], 
         if name == 'shape':
             assert isinstance(obj, IRFullTensor), f"type {type(obj)} is not supported"
             shape = tuple(IRObject('shape', value=s, value_track=t) for s, t in zip(obj.shape, obj.dim_tracks))
+            if all(track.is_constant for track in obj.dim_tracks):
+                return IRPyFunc('nnscaler.runtime.function.identity', [tuple(obj.shape)], [shape])
             return IRPyFunc(signature, [instance, field], [shape])
         if name == 'dtype':
             assert isinstance(obj, IRFullTensor), f"type {type(obj)} is not supported"
@@ -3439,7 +3459,7 @@ def SVD(input, some=True, compute_uv=True, *, out=None, signature=None):
     # for the some is False or compute_uv is False
     o1_shape = copy.copy(in_shape)
     o1_shape[-1] = o1_shape[-2]
-    o2_shape = [in_shape[-1] if m > n else in_shape[-2]]
+    o2_shape = in_shape[:-2] + [in_shape[-1] if m > n else in_shape[-2]]
     o3_shape = copy.copy(in_shape)
     o3_shape[-2] = o3_shape[-1]
 

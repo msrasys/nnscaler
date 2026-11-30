@@ -40,3 +40,7 @@ shelf
 # cppimport generated file
 .rendered.*.cpp
 .nnscaler/
+
+# nnscaler known issues
+nnscaler_known_issues/
+2026-11-28_nnscaler_auto_adpt_bug_report_1811.md

@@ -3,6 +3,7 @@
 
 import torch
 import pytest
+import numpy as np
 from nnscaler.codegen.emit import CodeEmission, IRValue
 from nnscaler.ir.cten import IRCell, IRObject
 from nnscaler.codegen.emit import FuncEmission
@@ -12,6 +13,46 @@ from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.runtime.device import _group_batches
 from nnscaler.ir.adapter import IRAdapter
 from nnscaler.ir.adapter.prim import ChunkPrim, MovePrim, SumPrim
+
+
+@pytest.mark.parametrize('signature,shape,kwargs', [
+    ('torch.softmax', (2, 3), {'dim': -1}),
+    ('torch.nn.functional.softmax', (2, 3), {'dim': -1}),
+    ('torch.squeeze', (1, 2, 1), {}),
+    ('torch.squeeze', (1, 1), {}),
+    ('torch.sum', (3,), {'dim': None, 'keepdim': True}),
+    ('torch.sum', (2, 3), {'dim': None, 'keepdim': True}),
+    ('torch.mean', (2, 3), {'dim': None, 'keepdim': True}),
+    ('torch.any', (2, 3), {'dim': None, 'keepdim': True}),
+    ('torch.any', (2, 3, 4), {'dim': (-1, -2)}),
+    ('torch.sum', (2, 3, 4), {'dim': (-1, -2)}),
+    ('torch.norm', (2, 3, 4), {'dim': (-1, -2)}),
+    ('torch.bitwise_not', (2, 3), {}),
+    ('torch.svd', (2, 3, 4), {}),
+    ('torch.cumsum', (2, 3), {'dim': 0, 'dtype': torch.float64}),
+])
+def test_operator_call_codegen_matches_torch(signature, shape, kwargs):
+    from nnscaler.graph.parser.mapping import SignFx2Op
+
+    value = torch.randint(0, 5, shape) if signature == 'torch.bitwise_not' else torch.randn(shape)
+    tensor = IRFullTensor(shape, dtype=value.dtype, requires_grad=False)
+    node = SignFx2Op.map(signature)(tensor, **kwargs)
+    for index, inferred_shape in node.infer_shape().items():
+        node.set_output(index, IRFullTensor(inferred_shape, requires_grad=False))
+    emitter = FuncEmission()
+    namespace = {'torch': torch, emitter.tensor_name(node.input(0)): value}
+    exec('\n'.join(emitter.emit_fnode(node, 0, 1, 1)), namespace)
+    expected = eval(signature, {'torch': torch})(value, **kwargs)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    for output, reference in zip(node.outputs(), expected):
+        torch.testing.assert_close(namespace[emitter.tensor_name(output)], reference)
+        assert tuple(output.shape) == (tuple(reference.shape) or (1,))
+
+
+@pytest.mark.parametrize('scalar', [np.float64(0.5), np.float32(0.25), np.int64(2), np.bool_(True)])
+def test_numpy_scalar_codegen_does_not_require_numpy_alias(scalar):
+    expression = CodeEmission().tensor_name({'nested': [scalar]})
+    assert eval(expression, {'__builtins__': {}}) == {'nested': [scalar.item()]}
 
 
 def test_tensor_name():

@@ -141,6 +141,35 @@ def test_moe_kernel_dtype_dispatch(monkeypatch, dtype, fused):
     assert len(calls) == ((2 if fused else 1) if dtype == torch.bfloat16 else 0)
 
 
+@pytest.mark.parametrize('family', ['qwen3p5', 'Deepseek'])
+@pytest.mark.parametrize('fast', [False, True])
+@pytest.mark.parametrize('tokens', [0, 3])
+def test_fused_moe_empty_local_experts_keep_all_gradients(monkeypatch, family, fast, tokens):
+    import importlib
+
+    module = importlib.import_module(f'examples.{family}.ops.moe_ops')
+    operation = getattr(module, 'qwen3_5_moe_grouped_gemm' if family == 'qwen3p5'
+                        else 'deepseek_moe_grouped_gemm')
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('No local tokens should reach grouped GEMM')
+
+    monkeypatch.setattr(module, '_cutlass_gmm', forbidden if fast else None)
+    monkeypatch.setattr(torch.Tensor, 'is_cuda', property(lambda tensor: fast))
+    inputs = torch.randn(tokens, 3, dtype=torch.bfloat16, requires_grad=True)
+    probs = torch.ones(tokens, 1, requires_grad=True)
+    experts = torch.zeros(tokens, 1, dtype=torch.long)
+    gate_up = torch.full((2, 4, 3), float('inf'), dtype=torch.bfloat16, requires_grad=True)
+    down = torch.full((2, 3, 2), float('nan'), dtype=torch.bfloat16, requires_grad=True)
+    output = operation(inputs, probs, experts, gate_up, down,
+                       local_expert_start=2, local_expert_end=4)
+    output.sum().backward()
+    torch.testing.assert_close(output, torch.zeros_like(output))
+    for tensor in (inputs, probs, gate_up, down):
+        assert tensor.grad is not None
+        torch.testing.assert_close(tensor.grad, torch.zeros_like(tensor))
+
+
 def test_gdn_ops_tp_split_forward_backward_parity() -> None:
     register_all_qwen3_5_ops()
     torch.manual_seed(7)

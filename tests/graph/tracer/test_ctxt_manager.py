@@ -55,7 +55,7 @@ def test_requires_grad():
         dummy_input = {'x': torch.rand(1, 100, 128), 'position_ids': torch.arange(0, 100, dtype=torch.int64).reshape(1, 100)}
         graph = convert_model(model, dummy_input, tempdir)
 
-    hidden_mul_cos_node = graph.nodes()[15]
+    hidden_mul_cos_node = graph.select(name='mul')[0]
 
     # hidden requires_grad is True
     assert hidden_mul_cos_node.inputs()[0].parent.requires_grad is True

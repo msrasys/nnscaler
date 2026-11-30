@@ -2026,7 +2026,7 @@ def build_optimizer(
                 # copied from Module.zero_grad()
                 if set_to_none:
                     p.grad = None
-                else:
+                elif p.grad is not None:
                     if p.grad.grad_fn is not None:
                         p.grad.detach_()
                     else:

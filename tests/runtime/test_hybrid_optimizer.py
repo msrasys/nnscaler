@@ -19,6 +19,29 @@ from nnscaler.runtime.hybrid_optimizer import (
 )
 from tests.parallel_module.common import assert_close, assert_equal
 from ..launch_torchrun import launch_torchrun
+from tests.utils import mock_reducer_env
+
+
+def test_zero_grad_with_unmanaged_parameters_without_grad(tmp_path, monkeypatch):
+    from nnscaler.parallel import ComputeConfig, build_optimizer, parallelize
+
+    with mock_reducer_env(0, 1), monkeypatch.context() as context:
+        context.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+        context.setattr(torch.distributed, 'barrier', lambda *args, **kwargs: None)
+        context.setattr(torch.distributed, 'broadcast_object_list', lambda *args, **kwargs: None)
+        parallel = parallelize(
+            torch.nn.Linear(4, 4), {'input': torch.randn(2, 4)}, 'dp',
+            ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=tmp_path,
+            broadcast_strategy='none',
+        )
+        model = torch.nn.Sequential(parallel, torch.nn.Linear(4, 4))
+        optimizer = build_optimizer(model, torch.optim.SGD, lr=0.1)
+        optimizer.zero_grad(set_to_none=False)
+        assert model[1].weight.grad is None
+        model[1].weight.grad = torch.ones_like(model[1].weight)
+        optimizer.zero_grad(set_to_none=False)
+        torch.testing.assert_close(model[1].weight.grad, torch.zeros_like(model[1].weight))
+        assert model[1].bias.grad is None
 
 
 def test_empty_optimizer_partitions():

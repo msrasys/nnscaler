@@ -331,6 +331,24 @@ def test_register_fake_fn():
             assert profile_name == p_name, f'{profile_name} should be {p_name}'
 
 
+def test_suspicious_fake_grad_metadata_warns_without_overriding(caplog):
+    from nnscaler.graph.parser.converter import _checked_fake_fn
+
+    fake = _checked_fake_fn('test.detached', lambda x: {'out': x.new_empty(x.shape)})
+    x = torch.randn(2, requires_grad=True)
+    output = fake(x)
+    assert not output['out'].requires_grad
+    fake(x)
+    assert caplog.text.count('incorrect fake metadata') == 1
+    assert 'test.detached' in caplog.text
+    caplog.clear()
+    with torch.no_grad():
+        _checked_fake_fn('test.no_grad', lambda x: x.detach())(x)
+    _checked_fake_fn('test.frozen', lambda x: x.new_empty(x.shape))(x.detach())
+    _checked_fake_fn('test.indices', lambda x: x.new_zeros(x.shape, dtype=torch.long))(x)
+    assert not caplog.records
+
+
 class BuiltinFunctionFakeFnModel(torch.nn.Module):
     def forward(self, x, y):
         return torch.add(x, y)

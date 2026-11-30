@@ -5,6 +5,7 @@ import inspect
 from typing import Generator, Iterable, List, Any, Optional, Tuple, Dict
 import logging
 
+import numpy as np
 import torch
 
 from nnscaler.ir.cten import IRCell, IRTensor, IRObject
@@ -52,6 +53,8 @@ def _safe_repr_value(val: Any, prefix_attr: Optional[str] = None,
     Returns:
         the val that can be repr safely
     """
+    if isinstance(val, np.generic):
+        return _safe_repr_value(val.item(), prefix_attr, strip_star=strip_star)
     if isinstance(val, IRValue):
         return val
     if isinstance(val, IRObject):

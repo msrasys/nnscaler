@@ -101,6 +101,47 @@ def expand_devices(tensors: List[Optional[IRSubTensor]],
     return all_tensors
 
 
+def _validate_zigzag_layouts(graph: IRGraph):
+    """Reject redistribution of zigzag rows until an explicit unshuffle."""
+    shuffled = {}
+    prefix = 'nnscaler.customized_ops.ring_attention.maybe_shuffle.'
+    for node in graph.select(ntype=IRFwOperation):
+        if isinstance(node, IRSegment):
+            continue
+        inputs = [t for t in IRCell.get_objects_from_complex(node.inputs()) if isinstance(t, IRSubTensor)]
+        tainted = False
+        for tensor in inputs:
+            if tensor.parent not in shuffled:
+                continue
+            tainted = True
+            layout = (tensor.indmap, tensor.valmap, tuple(tensor.device))
+            if layout not in shuffled[tensor.parent]:
+                raise ValueError(
+                    f"Cannot redistribute zigzag-shuffled tensor {tensor} for {node.signature}. "
+                    "Insert wrap_maybe_unshuffle with the same sequence partition and process group "
+                    "before changing its layout; ordinary RVD adapters do not encode zigzag row order."
+                )
+        if node.signature == prefix + 'wrap_maybe_unshuffle':
+            continue
+        outputs = [t for t in IRCell.get_objects_from_complex(node.outputs()) if isinstance(t, IRSubTensor)]
+        is_shuffle = (
+            node.signature == prefix + 'wrap_maybe_shuffle'
+            and node.kwargs.get('enable_ring', True) is not False
+            and inputs and inputs[0].shape[0] != inputs[0].parent.shape[0]
+        )
+        if tainted or is_shuffle:
+            for tensor in outputs:
+                shuffled.setdefault(tensor.parent, set()).add(
+                    (tensor.indmap, tensor.valmap, tuple(tensor.device))
+                )
+    for tensor in IRCell.get_objects_from_complex(graph.outputs()):
+        if isinstance(tensor, IRSubTensor) and tensor.parent in shuffled:
+            raise ValueError(
+                "A zigzag-shuffled graph output needs wrap_maybe_unshuffle before gathering "
+                "into the logical output order."
+            )
+
+
 class IRAdapterGener:
 
     @staticmethod
@@ -774,6 +815,7 @@ class IRAdapterGener:
         Returns:
             graph (IRGraph): the (inplace) modified graph with activation adapters.
         """
+        _validate_zigzag_layouts(graph)
         segments = [seg for seg in graph.nodes() if isinstance(seg, IRSegment) and seg.isfw()]
 
         # finalize the compute graph

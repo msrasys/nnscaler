@@ -66,7 +66,7 @@ from enum import IntEnum
 from nnscaler.ir.cten import IRCell
 from nnscaler.ir.adapter import IRAdapter
 from nnscaler.ir.adapter import IRWeightReducer
-from nnscaler.ir.operator import IRDataOperation
+from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 
 from nnscaler.graph.graph import IRGraph
 from nnscaler.graph.segment import IRSegment
@@ -511,6 +511,15 @@ class SchedulePlan(PlanBase):
         an execution sequence in topological order.
         This can only be called by system after adapter generation..
         """
+        ungrouped = [node for node in self.graph.nodes()
+                     if isinstance(node, IRFwOperation) and not isinstance(node, IRSegment)]
+        if ungrouped:
+            raise ValueError(
+                "Pipeline schedule has operations outside any scheduled segment: "
+                + ", ".join(f"{node.signature} (cid={node.cid})" for node in ungrouped)
+                + ". Group these operations (including sample metadata lookups) into pipeline "
+                "segments in the PAS policy before scheduling."
+            )
         # step 1: build dependency for scheduling
         self._dependency.build()
         # step 2: insert adapters and dataloaders to the plan

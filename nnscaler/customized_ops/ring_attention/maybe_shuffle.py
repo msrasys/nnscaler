@@ -102,7 +102,8 @@ def input_gen_fn(node: IRDimops):
     device = torch.cuda.current_device()
     seqlen = hidden_states.shape[0]
     return (
-        torch.randn(hidden_states.shape, dtype=hidden_states.dtype, device=device, requires_grad=hidden_states.requires_grad),
+        (torch.randn if hidden_states.dtype.is_floating_point or hidden_states.dtype.is_complex else torch.zeros)(
+            hidden_states.shape, dtype=hidden_states.dtype, device=device, requires_grad=hidden_states.requires_grad),
         torch.tensor([0, seqlen], dtype=torch.int32, device=device),
     )
 

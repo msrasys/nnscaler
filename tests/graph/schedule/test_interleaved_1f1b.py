@@ -26,6 +26,18 @@ from tests.launch_torchrun import torchrun
 from tests.parallel_module.common import assert_equal
 from tests.parallel_module.test_gencode import _gencode_contains
 from tests.launch_torchrun import launch_torchrun, clone_to_cpu_recursively
+from nnscaler.graph.function.pyfunc import IRPyFunc
+from nnscaler.graph.schedule.schedplan import SchedulePlan
+from nnscaler.ir.cten import IRObject
+
+
+def test_schedule_rejects_ungrouped_sample_metadata():
+    sample = IRObject('sample', value={'scale': 7}, is_constant=False)
+    lookup = IRPyFunc('builtins.dict.get', [sample, 'scale', 7],
+                      [IRObject('scale', value=7, is_constant=False)])
+    graph = IRGraph([lookup], [sample], [lookup.output(0)], 'metadata')
+    with pytest.raises(ValueError, match='outside any scheduled segment.*builtins.dict.get'):
+        SchedulePlan(graph, 2).apply()
 
 
 class Model(torch.nn.Module):

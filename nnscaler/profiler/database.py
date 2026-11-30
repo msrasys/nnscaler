@@ -410,13 +410,13 @@ class ProfileDataBase:
 
     def _serialize(self, node: IRFwOperation) -> str:
         """
-        Serialize the shapes, dtypes and kwargs into a string
+        Serialize tensor metadata and normalized arguments into a cache key.
 
         e.g.,
             shapes: ((1024,), (1024,1024))
             dtypes: (torch.float32, torch.float32)
             requires_grads: (True, False)
-        => (1024,)-(1024,1024) : torch.float32-torch.float32 : True-False
+        => (1024,)-(1024,1024) : torch.float32-torch.float32 : True-False : arguments
 
         Args:
             node IRFwOperation: node in IRGraph
@@ -436,7 +436,23 @@ class ProfileDataBase:
         shapes = '-'.join(str(tuple(shape)) if shape is not None else str(None) for shape in shapes)
         dtypes = '-'.join(str(dtype) for dtype in dtypes)
         requires_grads = '-'.join(str(require_grad) for require_grad in requires_grads)
-        return shapes + ' : ' + dtypes + ' : ' + requires_grads
+
+        def metadata(value):
+            if isinstance(value, IRObject) and not isinstance(value, IRTensor):
+                return metadata(value.value)
+            if isinstance(value, IRTensor):
+                return ('tensor', tuple(value.shape), str(value.dtype), value.requires_grad)
+            if isinstance(value, dict):
+                return tuple(sorted(
+                    ((k, metadata(v)) for k, v in value.items()),
+                    key=lambda item: repr(item[0]),
+                ))
+            if isinstance(value, (tuple, list)):
+                return (type(value).__name__, tuple(metadata(v) for v in value))
+            return value
+
+        return (shapes + ' : ' + dtypes + ' : ' + requires_grads
+                + ' : ' + repr((metadata(node.inputs()), metadata(node.kwargs))))
 
     def _deserialize(self, key: str) -> Tuple[Shapes, DTypes, RequiresGrad]:
         """
@@ -455,7 +471,7 @@ class ProfileDataBase:
             dtypes DTypes: the dtypes of each input tensor
             requires_grads RequiresGrad: whether the input tensor requires gradient
         """
-        shapes, dtypes, requires_grads = key.split(' : ')
+        shapes, dtypes, requires_grads = key.split(' : ')[:3]
         shapes = tuple(eval(shape) for shape in shapes.split('-'))
         dtypes = tuple(eval(dtype) for dtype in dtypes.split('-'))
         requires_grads = tuple(eval(require_grad) for require_grad in requires_grads.split('-'))

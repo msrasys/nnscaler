@@ -29,6 +29,24 @@ from ..launch_torchrun import torchrun
 from ..utils import catch_log, init_parameter, assert_parity, mock_reducer_env
 
 
+@pytest.mark.parametrize('numel', [1, 5, 8])
+@pytest.mark.parametrize('rank', range(4))
+def test_zero3_small_parameter_shards(monkeypatch, rank, numel):
+    with mock_reducer_env(rank, 4), monkeypatch.context() as context:
+        context.setattr(torch.cuda, 'current_device', lambda: 'cpu')
+        reducer = Reducer(list(range(4)), zero=3)
+        param = torch.nn.Parameter(torch.arange(1., numel + 1))
+        reducer.add_param(param)
+        reducer.build_buckets()
+        chunk_size = (numel + 3) // 4
+        info = reducer._params_info[param]
+        assert 0 <= info.start <= info.end <= numel
+        assert param.numel() == chunk_size
+        expected = torch.arange(1., numel + 1)[info.start:info.end]
+        expected = torch.nn.functional.pad(expected, (0, chunk_size - expected.numel()))
+        torch.testing.assert_close(param.detach(), expected)
+
+
 class MLP(torch.nn.Module):
     def __init__(self, dim=512, nlayers=4):
         super().__init__()

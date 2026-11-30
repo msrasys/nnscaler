@@ -110,7 +110,9 @@ def qwen3_5_moe_grouped_gemm(
     ):
         local_mask = (selected_experts >= local_expert_start) & (selected_experts < local_expert_end)
         if not local_mask.any():
-            return hidden_states.new_zeros(hidden_states.shape)
+            anchor = sum(tensor[:0].sum().to(hidden_states.dtype)
+                         for tensor in (hidden_states, routing_weights, gate_up_proj, down_proj))
+            return hidden_states.new_zeros(hidden_states.shape) + anchor
         token_idx, slot_idx = torch.where(local_mask)
         local_expert_ids = selected_experts[token_idx, slot_idx] - local_expert_start
         order = torch.argsort(local_expert_ids, stable=True)
@@ -129,13 +131,13 @@ def qwen3_5_moe_grouped_gemm(
         return out.index_add(0, sorted_tokens, weighted)
 
     # Differentiable out-of-place PyTorch reference (CPU & fallback CUDA)
-    accum = hidden_states.new_zeros(hidden_states.shape)
+    anchor = sum(tensor[:0].sum().to(hidden_states.dtype)
+                 for tensor in (hidden_states, routing_weights, gate_up_proj, down_proj))
+    accum = hidden_states.new_zeros(hidden_states.shape) + anchor
     for local_idx in range(num_local_experts):
         global_expert_id = local_expert_start + local_idx
         mask = selected_experts == global_expert_id
         if not mask.any():
-            # Touch slice with zero contribution so autograd populates zero grad for unhit experts
-            accum = accum + (gate_up_proj[local_idx].sum() * 0.0 + down_proj[local_idx].sum() * 0.0).to(accum.dtype)
             continue
         token_idx, slot_idx = torch.where(mask)
         cur_x = hidden_states.index_select(0, token_idx)
