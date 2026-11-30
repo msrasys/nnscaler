@@ -10,11 +10,11 @@ IRGraph:
     will be inserted at scheduling time.
 """
 
-from typing import Union, Tuple, List, Optional, Dict, Any, TYPE_CHECKING
+from typing import BinaryIO, Union, Tuple, List, Optional, Dict, Any, TYPE_CHECKING
 import logging
 import copy
-import dill
 import hashlib
+import io
 
 from nnscaler.ir.cten import IRTensor, IRCell, IRObject, IR
 from nnscaler.ir.unique import IDGenerator
@@ -1173,22 +1173,11 @@ class IRGraph(IRSegment):
 
     # =================== Helpers ====================
 
-    @staticmethod
-    def no_cell_pickle_context():
-        class PicklingContextNoCell:
-            def __enter__(self):
-                IRObject.__getstate__ = IRObject.getstate_for_dump
-            def __exit__(self, exc_type, exc_value, traceback):
-                IRObject.__getstate__ = lambda self: self.__dict__.copy()
-        return PicklingContextNoCell()
-
-    def dumps(self) -> str:
+    def dumps(self) -> bytes:
         """
         Dump the graph into binary by dill
         """
-        with self.no_cell_pickle_context():
-            save = (IDGenerator().get_states(), self)
-            return dill.dumps(save)
+        return IR.dumps((IDGenerator().get_states(), self))
 
     def dump(self, filename: str) -> None:
         """
@@ -1234,6 +1223,11 @@ class IRGraph(IRSegment):
                 t.cell = segment
 
         reset_node(graph)
+        IRGraph._rebuild_membership_indexes(graph)
+        return graph
+
+    @staticmethod
+    def _rebuild_membership_indexes(graph: 'IRGraph') -> None:
         # Dumps written before IRSegment kept membership indexes have no
         # `_node_set` / `_sub_segments`, so reusing such a graph.ckp would fail on
         # the first `exist`/`index` call. Rebuild every index derived from `_nodes`
@@ -1241,7 +1235,6 @@ class IRGraph(IRSegment):
         # so checking the root is enough.
         if not hasattr(graph, '_node_set'):
             graph._reorder_producer_consumer()
-        return graph
 
     @staticmethod
     def load(filename: str):
@@ -1256,9 +1249,31 @@ class IRGraph(IRSegment):
             IRGraph: the built graph
         """
         with open(filename, 'rb') as f:
-            id_state, graph = dill.load(f)
+            return IRGraph._load(f)
 
-        return IRGraph.from_dill(id_state, graph)
+    @staticmethod
+    def loads(data: bytes) -> 'IRGraph':
+        """
+        Load the graph from the binary written by `dumps`.
+        Note IDGenerator will also be reset to match with graph status
+
+        Args:
+            data (bytes): the dumped graph
+
+        Returns:
+            IRGraph: the built graph
+        """
+        return IRGraph._load(io.BytesIO(data))
+
+    @staticmethod
+    def _load(file: BinaryIO) -> 'IRGraph':
+        (id_state, graph), cells_restored = IR._load(file)
+        if not cells_restored:
+            # dumped by an older version, which drops all cells
+            return IRGraph.from_dill(id_state, graph)
+        IDGenerator().load_states(id_state)
+        IRGraph._rebuild_membership_indexes(graph)
+        return graph
 
     def checksum(self, strict: bool = True) -> str:
         """Get the MD5 checksum of the graph.
