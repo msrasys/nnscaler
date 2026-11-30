@@ -1223,6 +1223,11 @@ class IRGraph(IRSegment):
                 t.cell = segment
 
         reset_node(graph)
+        IRGraph._rebuild_membership_indexes(graph)
+        return graph
+
+    @staticmethod
+    def _rebuild_membership_indexes(graph: 'IRGraph') -> None:
         # Dumps written before IRSegment kept membership indexes have no
         # `_node_set` / `_sub_segments`, so reusing such a graph.ckp would fail on
         # the first `exist`/`index` call. Rebuild every index derived from `_nodes`
@@ -1230,7 +1235,6 @@ class IRGraph(IRSegment):
         # so checking the root is enough.
         if not hasattr(graph, '_node_set'):
             graph._reorder_producer_consumer()
-        return graph
 
     @staticmethod
     def load(filename: str):
@@ -1268,6 +1272,7 @@ class IRGraph(IRSegment):
             # dumped by an older version, which drops all cells
             return IRGraph.from_dill(id_state, graph)
         IDGenerator().load_states(id_state)
+        IRGraph._rebuild_membership_indexes(graph)
         return graph
 
     def checksum(self, strict: bool = True) -> str:
