@@ -174,6 +174,31 @@ def test_device_mapping_leaves_container_keys_alone(monkeypatch, strategy):
     assert op.kwargs == {'device': 'cuda'}             # the operator's keyword is recorded and passed through as written
 
 
+def noise_like(x):
+    # a registered operator drawing with a CUDA generator: fx rejects a generator argument, so it lives in the body
+    generator = torch.Generator(device='cuda').manual_seed(0)
+    return x + torch.rand(x.shape, device='cuda', generator=generator) + torch.empty_like(x).uniform_(generator=generator) \
+        + torch.poisson(torch.ones_like(x), generator) \
+        + torch.empty_like(x).exponential_(generator=generator)   # a positional generator; a meta kernel that rejects any generator
+
+
+nnscaler.register_op('n -> n')(noise_like)
+
+
+class CudaGeneratorModel(torch.nn.Module):
+    def forward(self, x):
+        return noise_like(x).sum()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU to create a CUDA generator')
+@pytest.mark.parametrize('strategy', ['cpu', 'meta'])
+def test_cuda_generator_follows_strategy_device(monkeypatch, strategy):
+    """The random calls run on the strategy device, so a CUDA generator there is replaced by one on that device."""
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
+    graph = to_fx_graph(CudaGeneratorModel(), {'x': torch.ones(2)})
+    assert [n.target.__name__ for n in graph.graph.nodes if n.op == 'call_function'] == ['noise_like']
+
+
 def test_patcher_contexts_nest_in_the_supported_order():
     from nnscaler.graph.tracer.function_patcher import FunctionPatcher
     import builtins

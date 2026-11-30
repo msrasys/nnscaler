@@ -105,7 +105,26 @@ class _DeviceRedirect(TorchFunctionMode):
             args = (args[0], self.device, *args[2:])
         if self.is_mapped_device(kwargs.get('device')):
             kwargs['device'] = self.device
+        # A random op runs on `device` (its tensors were placed there, its `device=` redirected),
+        # and torch requires the generator on the same device: a CUDA generator fails on cpu.
+        # A generator cannot be a node argument (fx rejects it), so this only happens in an opaque body
+        # (a registered operator, an `autograd.Function`).
+        # It is usually the `generator=` keyword, but a few ops take it positionally (`torch.poisson(x, g)`).
+        args = tuple(self._redirect_generator(arg) for arg in args)
+        kwargs = {key: self._redirect_generator(value) for key, value in kwargs.items()}
         return func(*args, **kwargs)
+
+    def _redirect_generator(self, value: Any) -> Any:
+        if not isinstance(value, torch.Generator):
+            return value
+        if self.device == 'meta':
+            # Meta tensors carry no data, so the generator is never used,
+            # and some meta kernels reject any generator (`exponential_` asserts it is None).
+            return None
+        if value.device.type != torch.device(self.device).type:
+            # The trace needs shapes, not the runtime random numbers, so an equally seeded generator stands in.
+            return torch.Generator(device=self.device).manual_seed(value.initial_seed())
+        return value
 
 
 class BaseTraceStrategy:
