@@ -21,6 +21,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 import torch.distributed.distributed_c10d as c10d
+from torch._C._distributed_c10d import _create_work_from_future
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from nnscaler.parallel import ComputeConfig
@@ -122,7 +123,10 @@ def replace_all_device_with(device='cpu', force=False):
         return
 
     from nnscaler.graph.tracer import wrap_utils
+    from torch.utils._device import _device_constructors
 
+    # Cache real factory identities before mocking; torch.device reuses this set.
+    _device_constructors()
     orig_to = torch.Tensor.to
     orig_cuda = torch.Tensor.cuda
     orig_cpu = torch.Tensor.cpu
@@ -150,8 +154,17 @@ def replace_all_device_with(device='cpu', force=False):
     def patch_tensor_constructor(fn):
         orig_func = getattr(fn, '__cube_orig_func__', fn)  # to support nested patching
         def wrapper(*args, **kwargs):
+            """
+            The main reason for this device-redirection is: `meta` device has higher priority than any devices
+            So if meta is requested here, we will preserve it and not override with the target device.
+            """
             # Meta kernels can call Python factories internally; keep those allocations symbolic.
-            if kwargs.get("device") is None or torch.device(kwargs["device"]).type != 'meta':
+            requested = kwargs.get("device")
+            if requested is None:
+                # `new_*` / `*_like` default to the source tensor's device: a meta source stays meta
+                if not (args and isinstance(args[0], torch.Tensor) and args[0].is_meta):
+                    kwargs["device"] = device
+            elif torch.device(requested).type != 'meta':
                 kwargs["device"] = device
             return orig_func(*args, **kwargs)
         wrapper.__name__ = orig_func.__name__
@@ -194,11 +207,14 @@ def replace_all_device_with(device='cpu', force=False):
     def patched_to(self, *args, **kwargs):
         if device == 'meta':
             return self
+        # explicit meta requests stay meta, as in the dispatch-level replacement above
         if len(args) > 0 and isinstance(args[0], (torch.device, str)):
+            if torch.device(args[0]).type == 'meta':
+                return orig_to(self, *args, **kwargs)
             return orig_to(self, device, *args[1:], **kwargs)
-        if 'device' in kwargs:
+        # `device=None` is a dtype-only conversion, not a device request
+        if kwargs.get('device') is not None and torch.device(kwargs['device']).type != 'meta':
             kwargs['device'] = device
-            return orig_to(self, *args, **kwargs)
         return orig_to(self, *args, **kwargs)
 
     def patched_cuda(self, *args, **kwargs):
@@ -269,6 +285,20 @@ class MockProcessGroup(dist.ProcessGroup):
 
     def getBackendName(self):
         return "cube_mock_pg"
+
+    def _completed_work(self, tensors: list[torch.Tensor]) -> dist.Work:
+        # No-op collectives are correct only when there are no peer ranks.
+        if self.size() != 1:
+            raise NotImplementedError("MockProcessGroup collectives only support a single rank")
+        future = torch.futures.Future()
+        future.set_result(tensors)
+        return _create_work_from_future(future)
+
+    def barrier(self, opts=None):
+        return self._completed_work([])
+
+    def broadcast(self, tensors, opts=None):
+        return self._completed_work(tensors)
 
 
 def create_mock_pg(prefix_store, rank, world_size, timeout):
@@ -343,6 +373,7 @@ def mock_dist(rank, world_size):
 def mock_cube_env(rank, world_size):
     old_device_group = nnscaler.runtime.device._instance
     old_dev_mode = CompileFlag.dev_mode
+    current_device = torch.cuda.current_device() if torch.cuda.is_available() else 0
     used_cuda_fns = ['set_device', 'current_device', 'default_stream']
     old_cuda_fns = {
         fname: getattr(torch.cuda, fname)
@@ -358,6 +389,8 @@ def mock_cube_env(rank, world_size):
         CompileFlag.dev_mode = False
         for fname, fn in old_cuda_fns.items():
             setattr(torch.cuda, fname, lambda *args, **kwargs: None)
+        # RNG preservation requires a device index, not a no-op return value.
+        torch.cuda.current_device = lambda: current_device
         os.environ['RANK'] = os.environ['LOCAL_RANK'] = str(rank)
         os.environ['WORLD_SIZE'] = os.environ['LOCAL_WORLD_SIZE'] = str(world_size)
         os.environ['GROUP_RANK'] = '0'

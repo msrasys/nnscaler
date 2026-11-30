@@ -817,6 +817,17 @@ Where `ResumeOptions` and `SerializerOptions` are:
 
 Please note
 
+Trainer constructs generated modules in a CUDA context, including cached FILE
+code generated before explicit CUDA allocations. New generated code also
+explicitly allocates parameters and buffers on the current CUDA device.
+Automatic SHARD initialization allows meta capture and materializes real weights
+on CUDA. These rules apply to both fresh training and checkpoint resume.
+See [device placement during construction](parallel_module.md#device-placement-during-construction)
+for the CPU tracing/FULL source defaults and the device rules for each path.
+Its **Important boundaries** section explains explicit-device overrides, device
+changes to supplied model instances during tracing, and bare legacy FILE classes.
+Models with only selected parallel submodules are also covered there.
+
 1.  If only generated parameter/buffer names change after re-tracing, sharded
     and deduped loading automatically aligns names using checkpoint metadata.
     Original model names, module prefixes, shard layouts and optimizer
@@ -1281,7 +1292,7 @@ class ComputeConfig:
     runtime_ngpus: Optional[int] = None
 
     constant_folding: bool = False
-    trace_strategy: Literal['cpu', 'cuda', 'meta', 'cuda_run_cpu_offload', 'reuse_cache'] = 'cuda_run_cpu_offload'
+    trace_strategy: str = 'cuda_run_cpu_offload'
 
     use_zero: int = 0
     zero_ngroups: int = 1
@@ -1334,9 +1345,19 @@ We can categorize the fields into 4 categories:
       2.  `cuda`: Execute all functions on cuda device, model weights
           and intermediate results are on cuda device. This strategy is
           recommended if the model can inference on single gpu.
-      3.  `meta`: Execute all functions on meta device, model weights
-          are on cpu and intermediate results are on meta device. For
-          more information about meta device type, please view
+      3.  `meta`: Execute all functions on meta device; intermediate
+          results are on meta device. Requires `param_init_strategy='shard'`:
+          a module class is then constructed symbolically and traced on meta
+          without materializing weights; a supplied model instance must carry
+          real weights, which stay on cpu.
+          Operations that read tensor
+          values (`.item()`, `bool(tensor)`, `nonzero`, ...) cannot run
+          on meta and raise an error naming the operator. Give such a call
+          a stand-in result with `trace_fake(fn, fake, *args)` at the call
+          site, or a stand-in function with `update_op(..., fake_fn=...)` /
+          `register_op(..., fake_fn=...)`
+          (see [Register Custom Operators](register_custom_op.md)).
+          For more information about meta device type, please view
           <https://pytorch.org/docs/stable/meta.html>.
       4.  `cuda_run_cpu_offload`: Try to execute all functions on cuda,
           and retry to execute the function on cpu as backup if OOM is
@@ -1532,10 +1553,16 @@ of `ComputeConfig` as a dictionary.
     - `pipeline_nmicros`: the number of microbatches in the pipeline.
       Required.
     - `pipeline_scheduler`: the scheduler name. Training schedulers are
-      `1f1b`, `1f1b_plus`, `1f1b_interleaved`, `gpipe`, and `chimera_direct`
-      (four logical stages only); inference uses `infer_pipe`. Default is
-      `1f1b`. `1f1b_interleaved` requires the microbatch count to be a
-      multiple of `pipeline_size`.
+      `1f1b`, `1f1b_plus`, `1f1b_interleaved`, `gpipe`, `chimera_direct`
+      (four logical stages only), and `zero_bubble`; inference uses
+      `infer_pipe`. Default is `1f1b`. `1f1b_interleaved` requires the
+      microbatch count to be a multiple of `pipeline_size`. `zero_bubble`
+      splits each backward into input- and weight-backward actions and fills
+      pipeline bubbles with the weight part (see [F/B/W Split
+      Backward](./fbw.md)); it requires stages to be assigned round-robin
+      over the pipeline groups and the microbatch count to be a multiple of
+      `max(1, pipeline_nmicros // pipeline_size)`. It is not supported with
+      `use_zero=3`.
 
     For example, `plan_ngpus=8`, `pipeline_nstages=4`, and `pipeline_size=2`
     create two groups of four GPUs. Stages 0 and 2 use GPUs `[0, 1, 2, 3]`,

@@ -434,6 +434,8 @@ class OpPlan:
     # op's inputs will be passed to the hook.
     # The signature will be like
     # def pre_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+    # A hooked dataloader lookup is never recomputed in other pipeline stages
+    # (see `_duplicate_dataloader_index_ops_per_stage`), so the hook runs once.
     pre_hook: Optional[Callable[['ParallelModule', Any, tuple[Any, ...], dict[str, Any]], None]] = None
 
     # function to be called after the op is executed
@@ -441,6 +443,8 @@ class OpPlan:
     # op's inputs and outputs will be passed to the hook.
     # the signature will be like
     # def post_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any], output: Any) -> None:
+    # A hooked dataloader lookup is never recomputed in other pipeline stages
+    # (see `_duplicate_dataloader_index_ops_per_stage`), so the hook runs once.
     post_hook: Optional[Callable[['ParallelModule', Any, tuple[Any, ...], dict[str, Any], Any], None]] = None
 
     # OpPartition: user specified partition plan
@@ -482,6 +486,70 @@ class OpPlan:
         if len(self.partitions) == 1:
             self.partition = self.partitions[0]
             self.partitions = []
+
+
+def group_nodes_by_modules(
+    graph: IRGraph,
+    module_types: Union[type[torch.nn.Module], Iterable[type[torch.nn.Module]]],
+) -> list[list[IRFwOperation]]:
+    """Group forward operators by each invocation of the given module types.
+
+    Each group holds the consecutive operators of one call to a module of `module_types`,
+    so a module instance called several times in a row gives one group per call.
+    An operator belongs to the outermost matching module in its `module_stack`,
+    so nested matches (e.g. both a layer and its attention are given) never split the outer call.
+    Calls are told apart by module FQN and traced invocation id (`node.module_call_stack`).
+    Graphs traced before invocation ids existed fall back to grouping consecutive operators by FQN.
+    An operator outside `module_types` ends the current group.
+
+    A typical use in an `fn` policy is module-based recompute or CPU offload:
+
+        def policy(graph, cfg):
+            plans = {op: OpPlan(op) for op in get_pas_ops(graph)}
+            for group_id, group in enumerate(group_nodes_by_modules(graph, TransformerLayer)):
+                for node in group:
+                    plans[node].recompute_id = group_id  # or offload_id
+            return plans.values()
+
+    The groups only follow module boundaries.
+    Constraints of the recompute/offload group itself still apply,
+    e.g. all operators of a group must be in the same pipeline stage,
+    and an operator with a hook should not be recomputed, otherwise its hook runs twice.
+
+    Returns:
+        the groups, in graph order.
+    """
+    if isinstance(module_types, type):
+        module_types = (module_types,)
+    else:
+        module_types = tuple(module_types)
+    if not all(
+        isinstance(module_type, type) and issubclass(module_type, torch.nn.Module)
+        for module_type in module_types
+    ):
+        raise TypeError("module_types must contain torch.nn.Module classes")
+
+    groups: list[list[IRFwOperation]] = []
+    current_key = None
+    for node in graph.select(ntype=IRFwOperation):
+        # module_stack is ordered from the outermost module inwards.
+        fqn = next(
+            (fqn for fqn, mod_cls in (node.module_stack or {}).items() if mod_cls in module_types),
+            None,
+        )
+        if fqn is None:
+            current_key = None
+            continue
+        calls = node.module_call_stack or {}
+        # (FQN, invocation id) identifies one module call.
+        # An invocation id is unique within a trace, so it alone is enough when present;
+        # FQN is kept for graphs traced without ids, whose ids are all None.
+        key = (fqn, calls.get(fqn))
+        if key != current_key:
+            groups.append([])
+            current_key = key
+        groups[-1].append(node)
+    return groups
 
 
 def get_layer_index(fqn: str) -> int:
@@ -577,7 +645,11 @@ def _get_new_node_outputs_splits(node: IRFwOperation, stage: IRSegment, op_plans
             op_partition_map = op_partition_maps.get(consumer, {})
             stage_id = op_plans[consumer].stage_id
 
-            if not op_partition_map:
+            if not op_partition_map or tensor_idx is None:
+                # `tensor_idx is None`: the tensor sits inside a container input
+                # (e.g. the dict default of `dict.get`), which only non-differentiable
+                # IRPyFunc ops have; no gradient flows back through it, so the op's
+                # own partition map cannot say anything about it: replicated, no reduce.
                 tensor_split = 'rn'
             else:
                 assert tensor_idx in op_partition_map, "Internal Error: tensor_idx should be in op_partition_map"
@@ -802,10 +874,10 @@ def _pp_detach_aux_outputs(
         # `fn` first lets the detach follow the layout this stage's other consumers
         # of the source already need; only without such a layout does 'auto'
         # infer the detach partition from its input, keeping the memory region.
-        # Note if the input is value partitioned,
-        # the detach node will introduce an all-reduce communication.
-        # But as it is the output of segments and value partitioning can't go through segments
-        # all-reduce will be inserted anyway, so it is not a real problem.
+        # Note if the input is value partitioned, the replicated detach consumes
+        # the full value inside this stage, so the expander keeps the segment
+        # output un-narrowed and an all-reduce is inserted anyway; the detach
+        # adds no extra communication.
         op_plans[detach] = OpPlan(
             detach, stage_id=stage_id, partition='auto',
             recompute_id=plan.recompute_id, offload_id=plan.offload_id,
@@ -957,9 +1029,11 @@ def _identity_segment_output(graph: IRGraph, tensor: IRSubTensor, segment: IRSeg
     return fwop
 
 
-# signatures of cheap, deterministic, non-differentiable indexing/attribute ops
-# that are safe to recompute (e.g. `data['loss']` -> `_operator.getitem`).
-_SINKABLE_INDEX_SIGNATURES = ('_operator.getitem', )
+# signatures of cheap, deterministic, non-differentiable lookup ops that are safe
+# to recompute per stage (e.g. `data['loss']` -> `_operator.getitem`,
+# `data['meta'].get('scale', 1)` -> `builtins.dict.get`). Recomputing them locally
+# avoids a cross-stage object transfer for every microbatch.
+_SINKABLE_INDEX_SIGNATURES = ('_operator.getitem', 'builtins.dict.get')
 
 
 def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) -> None:
@@ -971,8 +1045,8 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
 
     Motivation:
     The dataloader operation is replicated to all devices (see the end of ``fn``),
-    hence its raw output is available in every pipeline stage. An indexing op
-    (``getitem`` / ``getattr``) on that output is non-differentiable and cheap, so
+    hence its raw output is available in every pipeline stage. A lookup op
+    (``getitem`` / ``dict.get``) on that output is non-differentiable and cheap, so
     recomputing it per stage is strictly better than transferring its result.
 
     Consider::
@@ -989,6 +1063,14 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
     original becomes dead (no remaining consumer and not a graph output), it is
     removed.
 
+    Ops that are not sinkable stay in their assigned stage and their results are
+    forwarded through adapters as before: lookups whose inputs are not all
+    dataloader-derived (parameters, buffers, activations, also when nested in a
+    container default), lookups whose output requires grad, and lookups with a
+    ``pre_hook`` or ``post_hook``. A hook is bound to the op in its assigned stage
+    and must run exactly once per microbatch; a copy in another stage would either
+    drop it or run it once more per consuming stage.
+
     This must be called before ``graph.staging`` (i.e. before any partition), while
     all forward ops still live at the top level of the graph and stage ids are known
     from ``op_plans``.
@@ -1000,6 +1082,12 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
             dataloader_output_tids.add(out.tid)
     if not dataloader_output_tids:
         return
+    # graph outputs are not consumers, so a sinkable op that only feeds a graph
+    # output looks dead after sinking; it must stay in its own stage to keep
+    # the output defined.
+    graph_output_tids = {
+        out.tid for out in IRCell.get_objects_from_complex(graph.outputs())
+    }
 
     def _get_node_stage(node) -> Optional[int]:
         plan = op_plans.get(node)
@@ -1029,12 +1117,22 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
             node_sinkable_cache[node.cid] = False
             return False
 
-        for inp in node.inputs():
-            if not isinstance(inp, IRObject):
-                continue
+        # hooks are bound to this op in its assigned stage; a copy in another
+        # stage would either drop them or run them once more per stage
+        plan = op_plans.get(node)
+        if plan is not None and (plan.pre_hook is not None or plan.post_hook is not None):
+            node_sinkable_cache[node.cid] = False
+            return False
+
+        for inp in node.iobjs():
             if inp.tid in dataloader_output_tids:
                 continue
             prods = graph.producers(inp.parent)
+            if not prods:
+                # parameters, buffers and other producer-less values are not
+                # available in every stage, so the lookup must stay where it is
+                node_sinkable_cache[node.cid] = False
+                return False
             assert len(prods) == 1, "Internal Error: call this before graph partitioning, each tensor/object should have a single producer"
             if _is_sinkable(prods[0]):
                 continue
@@ -1047,14 +1145,17 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
 
     # cache of sinkable status for each node, keyed by node.cid
     node_sinkable_cache: dict[int, bool] = {}
-    # stage_id -> first forward op in that stage (used as insertion anchor for copies)
-    stage_anchors: dict[int, IRFwOperation] = {}
     sinkable_obj_memo: dict[tuple[IRObject, int], IRObject] = {}
-    for node in graph.select(ntype=IRFwOperation):
+    # stage_id -> position where copies sunk into that stage are inserted. It
+    # starts at the stage's first forward op and is advanced past each inserted
+    # copy, so later copies follow the ones they may reuse through
+    # `sinkable_obj_memo` while still preceding every consumer in the stage.
+    stage_starts: dict[int, int] = {}
+    for pos, node in enumerate(graph.nodes()):
+        if not isinstance(node, IRFwOperation):
+            continue
         stage_id = _get_node_stage(node)
-        if stage_id not in stage_anchors:
-            stage_anchors[stage_id] = node
-
+        stage_starts.setdefault(stage_id, pos)
         if _is_sinkable(node):  # also populate node_sinkable_cache
             for out in node.oobjs():
                 sinkable_obj_memo[(out, stage_id)] = out
@@ -1066,11 +1167,16 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
             return out.like()
         return out  # static / constant output: reuse as-is
 
-    def _resolve(node: IRFwOperation, stage: int):
+    def _resolve(node: IRFwOperation, stage: int, pos: int) -> int:
+        """Copy `node` (and, recursively, its sinkable producers) into `stage`,
+        inserting the copies in dependency order starting at `pos`.
+        Returns the position right after the inserted copies."""
         assert _is_sinkable(node), "Internal Error: only sinkable nodes can be resolved"
 
-        if _get_node_stage(node) == stage:
-            return
+        # already available in `stage`: either the node lives there, or a copy was
+        # made earlier while resolving one of its consumers into the same stage
+        if all((out, stage) in sinkable_obj_memo for out in node.oobjs()):
+            return pos
 
         copy_node = node.replicate()
         copy_node._id = IDGenerator().gen_cell_id()  # a distinct op, not a device replica
@@ -1089,7 +1195,7 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
                     assert len(prods) == 1, "Internal Error: call this before graph partitioning, each tensor/object should have a single producer"
                     assert _is_sinkable(prods[0]), "Internal Error: only sinkable nodes can be resolved"
 
-                    _resolve(prods[0], stage)
+                    pos = _resolve(prods[0], stage, pos)
 
                 resolved = sinkable_obj_memo[(inp, stage)]
                 copy_node.replace(inp, resolved)
@@ -1100,12 +1206,17 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
             copy_node.replace(out, new_out)
             sinkable_obj_memo[(out, stage)] = new_out
 
-        graph.insert(copy_node, graph.index(stage_anchors[stage]))
+        graph.insert(copy_node, pos)
         op_plans[copy_node] = OpPlan(op=copy_node, stage_id=stage, partition=None)
+        return pos + 1
 
     # try to sink each sinkable node into its consumer stages, creating copies as needed
     # Note that we iterate in reverse topological order
     # so we have better chance to remove dead sinkable nodes after the sinking.
+    # Dead nodes are removed after the loop so that `stage_starts` stays valid;
+    # they are skipped as consumers so their producers are not kept alive or
+    # copied for them.
+    dead: dict[IRFwOperation, None] = {}  # insertion-ordered set
     for node in reversed(graph.select(ntype=IRFwOperation)):
         if not _is_sinkable(node):
             continue
@@ -1116,6 +1227,8 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
         found_consumer_in_current_stage = False
         for oobj in node.oobjs():
             for consumer in graph.consumers(oobj.parent):
+                if consumer in dead:
+                    continue
                 cs = _get_node_stage(consumer)
                 if cs != node_stage:
                     foreign.setdefault(cs, []).append(consumer)
@@ -1124,7 +1237,12 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
 
         for stage, consumers in foreign.items():
             # recursively resolve the node in the consumer stage, creating a copy if needed
-            _resolve(node, stage)
+            pos = stage_starts[stage]
+            inserted = _resolve(node, stage, pos) - pos
+            if inserted:
+                for sid in stage_starts:
+                    if stage_starts[sid] >= pos:
+                        stage_starts[sid] += inserted
 
             for consumer in consumers:
                 with graph.update(consumer):
@@ -1134,9 +1252,13 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
                             consumer.replace(iobj, new_iobj)
 
         # dead sinkable nodes that are not needed in their own stage can be removed
-        if not found_consumer_in_current_stage:
-            graph.remove(node)
-            op_plans.pop(node, None)
+        is_graph_output = any(out.tid in graph_output_tids for out in node.oobjs())
+        if not found_consumer_in_current_stage and not is_graph_output:
+            dead[node] = None
+
+    for node in dead:
+        graph.remove(node)
+        op_plans.pop(node, None)
 
 
 def fn(
@@ -1157,13 +1279,18 @@ def fn(
     2. use `node.fn` to get the operator function.
     3. use `node.module_stack` to get the module stack info.
     4. use `node.module_class_chain` to get the module class chain.
-    5. use `node.call_expr` to get the call expression string. And you can user `ast.parse` to parse it.
-    6. use `get_layer_index` to get the layer index in a torch.nn.ModuleList.
-    7. use `get_called_self_module_name` to get the called self module name from the call expression.
-    8. use `node.inputs()` the get the input tensors of the operator.
+    5. use `node.module_call_stack` to get the traced invocation id of each module in `node.module_stack`.
+        It distinguishes repeated calls to the same module instance (e.g., a shared block called in a loop),
+        which have identical `module_stack`.
+        To get the operators of each module call directly (e.g., for module-based recompute or offload),
+        use `group_nodes_by_modules`.
+    6. use `node.call_expr` to get the call expression string. And you can user `ast.parse` to parse it.
+    7. use `get_layer_index` to get the layer index in a torch.nn.ModuleList.
+    8. use `get_called_self_module_name` to get the called self module name from the call expression.
+    9. use `node.inputs()` the get the input tensors of the operator.
         We can further check whether the input tensor is a parameter by `tensor.is_param`,
         or get the full name of the parameter by `tensor.name`, etc.
-    9. insert anchors in code with `nnscaler.anchor` to help locate the operator (intrusive way).
+    10. insert anchors in code with `nnscaler.anchor` to help locate the operator (intrusive way).
 
     A good way to locate the operator will be like:
     1. Locate the module first by module_class_chain (`target_module in node.module_class_chain`)
@@ -1173,6 +1300,12 @@ def fn(
        we can further locate the operator by
        `node.name`,`node.call_expr`, `node.fn`, `node.inputs()` (especially the `is_param`/`name` of input)
        or other properties.
+
+    cfg.pas_config['pipeline_multiref_replicated_params'] controls shared replicated
+    parameters across stages. True inserts multiref; False skips it.
+    None (the default) decides per parameter: skip multiref when the sharing stages
+    use the same layout and physical device group, otherwise insert it.
+    Mixed layouts always require multiref regardless of this option.
 
     Args:
         graph: the input IRGraph
@@ -1465,7 +1598,7 @@ def fn(
     assert nstages == len(pp_stages), "Internal Error: nstages should be equal to the number of pipeline stages"
     scheduler = cfg.pas_config.get('pipeline_scheduler', '1f1b')
     pp_multiref_replicated_params = \
-        cfg.pas_config.get('pipeline_multiref_replicated_params', True)
+        cfg.pas_config.get('pipeline_multiref_replicated_params', None)
 
     # set recompute groups
     for group in recompute_groups.values():
@@ -1486,8 +1619,18 @@ def fn(
             continue
         splits = set(k for v in stage_info.values() for k in v)
         find_replicated = 'rr' in splits or 'rn' in splits
+        multiref_replicated_param = pp_multiref_replicated_params
+        if multiref_replicated_param is None:
+            # Same-layout uses in stages on one physical device group can keep the parameter local.
+            is_colocated_param = (
+                nstages > pp_size and len(stage_info) > 1
+                # all uses are colocated on the same physical device group
+                and len({stage_id % pp_size for stage_id in stage_info}) == 1
+                and len(splits) == 1
+            )
+            multiref_replicated_param = not is_colocated_param
         splits = list(splits)
-        # For safety, we will add multiref when detecting shared param are all replicated for pipeline parallelism.
+        # Unless colocated uses are retained, add multiref for shared replicated parameters.
         # The reason is that stages may have different number of devices, it is hard to synchronize gradients directly
         # by inserting reducers although weights are all REPLICAED.
 
@@ -1509,7 +1652,7 @@ def fn(
         # shared parameter several times with the same partition receives one copy per
         # consumer and returns one gradient per copy.
         # It is a waste. Should create multiref per (stage, partition) instead of per consumer.
-        if len(splits) > 1 or (pp_multiref_replicated_params and len(stage_info) > 1 and find_replicated):
+        if len(splits) > 1 or (multiref_replicated_param and len(stage_info) > 1 and find_replicated):
             if ftensor in aux_param_uses:
                 # Only the first consumer stage keeps the parameter; every other
                 # consumer gets its own alias as an activation and declares a gradient

@@ -3,7 +3,7 @@
 
 import functools
 import pickle
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import Callable, List, Set, Dict, Tuple, Optional, TYPE_CHECKING, Any, Union, ClassVar, Generator
 from typing_extensions import Self
 import logging
@@ -1219,9 +1219,16 @@ class _ModuleTensorRegistry:
         if owner is not None:
             return owner
 
-        # A gathered ZeRO-3 parameter is absent from the storage snapshot.
+        # ZeRO-3 gather replaces a parameter's storage after this registry is
+        # built, so the parameter and its views can miss tensors_by_storage.
+        # The parameter object is unchanged:
+        # check tensor itself,
+        # then follow its _base chain to find a registered parameter by identity.
         base = tensor
         while base is not None and (owner := self.parameters_by_id.get(id(base))) is None:
+            # _base is the underlying tensor that a view is based on.
+            # v = p.T
+            # v._base is p  # True
             base = base._base
 
         return owner
@@ -1240,6 +1247,10 @@ class ParallelModule(CubeModule):
 
     # the rank of the module, assigned by `nnscaler.parallel._load_parallel_module_class` when loaded
     rank: int
+    # True when the policy places no operator on this rank's plan position.
+    # Such a module holds no parameters and must not be called,
+    # but it still joins collective calls such as gradient norm and checkpointing.
+    is_inactive_rank: bool = False
     # the world size to run this module, will be assigned in the generated subclasses
     world_size: int
     # the runtime version of the module when it is generated, will be assigned in the generated subclasses
@@ -1457,7 +1468,7 @@ class ParallelModule(CubeModule):
                     capture_init_weights, module_fn=type(self)._init_module_fn, module=module,
                 )
             seen = set()
-            with torch.no_grad(), closing(initializer(dict(attrs))) as values:
+            with torch.device('cuda'), torch.no_grad(), closing(initializer(dict(attrs))) as values:
                 for item in values:
                     if not isinstance(item, (tuple, list)) or len(item) != 2:
                         raise RuntimeError("__shard__init__ must yield (attribute_name, tensor) pairs.")
@@ -1492,7 +1503,8 @@ class ParallelModule(CubeModule):
                     "Independent initialization requires parallelize() with the original "
                     "module class/module_fn, or an init_module instance."
                 )
-            module = factory()
+            with torch.device('cpu'):
+                module = factory()
 
         with torch.no_grad():
             for attr, meta in attrs.items():
@@ -1746,6 +1758,23 @@ class ParallelModule(CubeModule):
             for reducer in self._reducers:
                 reducer.sync_grads()
 
+    @contextmanager
+    def _cuda_sync_fence(self):
+        """Fence a generated multi-stream step against the caller's stream.
+
+        The generated code orders work between its own named streams but not
+        against the caller's current stream: inputs produced before the step
+        (eager activations feeding a nested module) and results read after it
+        (outputs, retained boundary gradients) would otherwise race.
+        """
+        if getattr(self, 'cuda_sync_required', False):
+            torch.cuda.synchronize()
+        try:
+            yield
+        finally:
+            if getattr(self, 'cuda_sync_required', False):
+                torch.cuda.synchronize()
+
     def _train_step(self, dataloader) -> Union[List[Any], Any]:
         """
         This function is assigned automatically when loading end2end module class
@@ -1857,15 +1886,17 @@ class ParallelModule(CubeModule):
             if len(samples) not in valid_nmicros:
                 raise ValueError(f"Expected one of {valid_nmicros} samples, but got {sample_count}")
             # only one step, so begin/end are both True
-            with accum_mode(begin=True, end=True):
-                return self._train_step(dataloader)
+            with self._cuda_sync_fence(), accum_mode(begin=True, end=True):
+                outputs = self._train_step(dataloader)
         else:
             outputs = []
-            for idx in range(sample_count):
-                with accum_mode(begin=(idx==0), end=(idx==sample_count-1)):
-                    output = self._train_step(dataloader)
-                outputs.append(output)
-            return outputs
+            with self._cuda_sync_fence():
+                for idx in range(sample_count):
+                    with accum_mode(begin=(idx==0), end=(idx==sample_count-1)):
+                        output = self._train_step(dataloader)
+                    outputs.append(output)
+        Executor.check_input_grad_callbacks_fired()
+        return outputs
 
     def infer_step(self, samples: List[Any]) -> List[Any]:
         """
@@ -1891,12 +1922,14 @@ class ParallelModule(CubeModule):
                 valid_nmicros = (valid_nmicros,)
             if len(samples) not in valid_nmicros:
                 raise ValueError(f"Expected one of {valid_nmicros} samples, but got {sample_count}")
-            return self._infer_step(dataloader)
+            with self._cuda_sync_fence():
+                return self._infer_step(dataloader)
         else:
             outputs = []
-            for _ in range(sample_count):
-                output = self._infer_step(dataloader)
-                outputs.append(output)
+            with self._cuda_sync_fence():
+                for _ in range(sample_count):
+                    output = self._infer_step(dataloader)
+                    outputs.append(output)
             return outputs
 
     def clip_gnorm(self, max_norm: Optional[float] = None) -> Tuple[torch.Tensor, List[torch.Tensor]]:
@@ -2243,17 +2276,23 @@ class ParallelModule(CubeModule):
         _logger.info(f'Rank {self.rank}: Gathering model state dict for parallel module {self.__class__.__name__}')
 
         state_dict: dict[str, torch.Tensor] = self.state_dict()
+        # Names of the original module's state dict, which are the same on every rank.
+        persistent_names = set(self.origin_module_metadata.origin_state_dict_names)
         merged_state_dict = {}
         for key, pas in attr_pas.items():
             metas = [pa[1] if pa else None for pa in pas]
 
-            # None means the parameter is not in this rank (pipeline parallelism)
-            local_attr_name = pas[self.rank][0] if pas[self.rank] else None
             # Skip non-persistent buffers (e.g. rope_cos_sin_cache) that appear in
             # attr_meta_map but are not included in state_dict.
-            if local_attr_name and local_attr_name not in state_dict:
-                _logger.debug(f'Rank {self.rank}: Skipping attribute {key} (local name {local_attr_name}) — not in state_dict (likely a non-persistent buffer).')
+            # Decide on every rank alike: a rank without this tensor
+            # (pipeline parallelism, or a module inactive on this rank) cannot see that it is non-persistent,
+            # and would wait alone in the collective below.
+            if key not in persistent_names:
+                _logger.debug(f'Rank {self.rank}: Skipping attribute {key} — not in the original state dict (likely a non-persistent buffer).')
                 continue
+
+            # None means the parameter is not in this rank (pipeline parallelism, or an inactive rank)
+            local_attr_name = pas[self.rank][0] if pas[self.rank] else None
 
             full_tensor = DTensor(
                 self.rank,
