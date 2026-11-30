@@ -105,8 +105,10 @@ class _DeviceRedirect(TorchFunctionMode):
             args = (args[0], self.device, *args[2:])
         if self.is_mapped_device(kwargs.get('device')):
             kwargs['device'] = self.device
-        # A random op runs on `device` (its tensors were placed there, its `device=` redirected),
-        # and torch requires the generator on the same device: a CUDA generator fails on cpu.
+        # torch requires a random op's generator on the op's device,
+        # so a generator follows the same rule as a device argument:
+        # one on a device that is redirected (cuda, or any device on meta) moves to `device` with it,
+        # and one on a device kept as written (an explicit cpu) is kept, as is the op.
         # A generator cannot be a node argument (fx rejects it), so this only happens in an opaque body
         # (a registered operator, an `autograd.Function`).
         # It is usually the `generator=` keyword, but a few ops take it positionally (`torch.poisson(x, g)`).
@@ -115,7 +117,7 @@ class _DeviceRedirect(TorchFunctionMode):
         return func(*args, **kwargs)
 
     def _redirect_generator(self, value: Any) -> Any:
-        if not isinstance(value, torch.Generator):
+        if not isinstance(value, torch.Generator) or not self.is_mapped_device(value.device):
             return value
         if self.device == 'meta':
             # Meta tensors carry no data, so the generator is never used,

@@ -190,6 +190,23 @@ class CudaGeneratorModel(torch.nn.Module):
         return noise_like(x).sum()
 
 
+def cpu_noise_like(x):
+    # explicit cpu random calls with a cpu generator: the cuda strategies keep them as written
+    generator = torch.Generator().manual_seed(0)
+    noise = torch.rand(x.shape, device='cpu', generator=generator) \
+        + torch.empty(x.shape, device='cpu').uniform_(generator=generator) \
+        + torch.poisson(torch.ones(x.shape), generator)
+    return x + noise.to(x.device)
+
+
+nnscaler.register_op('n -> n')(cpu_noise_like)
+
+
+class CpuGeneratorModel(torch.nn.Module):
+    def forward(self, x):
+        return cpu_noise_like(x).sum()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU to create a CUDA generator')
 @pytest.mark.parametrize('strategy', ['cpu', 'meta'])
 def test_cuda_generator_follows_strategy_device(monkeypatch, strategy):
@@ -197,6 +214,15 @@ def test_cuda_generator_follows_strategy_device(monkeypatch, strategy):
     monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
     graph = to_fx_graph(CudaGeneratorModel(), {'x': torch.ones(2)})
     assert [n.target.__name__ for n in graph.graph.nodes if n.op == 'call_function'] == ['noise_like']
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a GPU for the cuda strategies')
+@pytest.mark.parametrize('strategy', ['cuda', 'cuda_run_cpu_offload'])
+def test_explicit_cpu_generator_is_kept(monkeypatch, strategy):
+    """An explicit `device='cpu'` is kept on the cuda strategies, so its cpu generator is kept with it."""
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
+    graph = to_fx_graph(CpuGeneratorModel(), {'x': torch.ones(2)})
+    assert [n.target.__name__ for n in graph.graph.nodes if n.op == 'call_function'] == ['cpu_noise_like']
 
 
 def test_patcher_contexts_nest_in_the_supported_order():
