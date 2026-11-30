@@ -26,6 +26,8 @@ MAP_PRIVATE|MAP_ANONYMOUS mapping instead:
 Only direct calls of those three ops are intercepted. Tensors produced by
 other ops (ones, clone, cat, arithmetic, ...) allocate their outputs inside
 the C++ kernel below the mode and keep using the native allocator.
+With deterministic algorithms enabled, empty and empty_strided also use the
+native allocator to preserve PyTorch's uninitialized-memory filling behavior.
 
 Usage
 -----
@@ -178,6 +180,11 @@ class DirectTensorAllocator(TorchDispatchMode):
                 or kwargs.get("layout", torch.strided) != torch.strided
                 or kwargs.get("pin_memory", False)
                 or kwargs.get("memory_format") not in (None, torch.contiguous_format)):
+            return func(*args, **kwargs)
+
+        # Native empty factories apply deterministic uninitialized-memory fills.
+        if (func is not torch.ops.aten.zeros.default
+                and torch.are_deterministic_algorithms_enabled()):
             return func(*args, **kwargs)
 
         dtype = kwargs.get("dtype") or torch.get_default_dtype()

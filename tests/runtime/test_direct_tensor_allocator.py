@@ -61,6 +61,30 @@ def test_passthrough(allocator):
     assert allocator.ram_stats["allocated_bytes"] == 0
 
 
+@pytest.mark.parametrize("factory", ["empty", "empty_strided"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+def test_deterministic_empty_factories(allocator, monkeypatch, factory, dtype):
+    deterministic = pytest.importorskip("torch.utils.deterministic")
+    monkeypatch.setattr(deterministic, "fill_uninitialized_memory", True)
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    n = allocator.hugepage_bytes // torch.empty((), dtype=dtype).element_size()
+    args = ((n,), (1,)) if factory == "empty_strided" else ((n,),)
+    try:
+        torch.use_deterministic_algorithms(True)
+        with allocator:
+            tensor = getattr(torch, factory)(*args, dtype=dtype)
+            zeros = torch.zeros(n, dtype=dtype)
+        if dtype.is_floating_point:
+            assert torch.isnan(tensor).all()
+        else:
+            assert (tensor == torch.iinfo(dtype).max).all()
+        assert torch.count_nonzero(zeros) == 0
+        assert allocator.ram_stats["allocated_bytes"] == zeros.untyped_storage().nbytes()
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
 def test_inactive_without_thp(monkeypatch):
     monkeypatch.setattr(direct_tensor_allocator, "_detect_hugepage_bytes", lambda: None)
     allocator = DirectTensorAllocator()
