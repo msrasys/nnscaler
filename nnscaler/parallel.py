@@ -2573,6 +2573,11 @@ def load_merged_state_dict(
     """
     Load the merged state dicts to the module, and optionally the optimizer to a specified device.
 
+    Non-parallel parameters and buffers are loaded leniently:
+    missing and unexpected keys are ignored, and the module keeps its current values for them.
+    Every ParallelModule must find all its parameters and persistent buffers;
+    otherwise a RuntimeError is raised.
+
     Args:
         module (torch.nn.Module): the module to be loaded
         module_state_dict (Dict[str, Any]): the merged model state dict
@@ -2588,15 +2593,14 @@ def load_merged_state_dict(
 
     module.to(device)
 
-    # non ParallelModule parameters will be loaded here
-    # there will be mismatched keys if the module is a ParallelModule or contains ParallelModule
-    # so we need to ignore the mismatched keys
-    module.load_state_dict(module_state_dict, strict=False)
-    # load ParallelModule state dicts
-    for name, child_module in module.named_modules():
-        if isinstance(child_module, ParallelModule):
-            prefix = name + '.' if name else ''
-            child_module.load_merged_state_dict(module_state_dict, prefix=prefix)
+    # ParallelModule._load_from_state_dict loads each ParallelModule from the merged keys,
+    # so this one call loads the whole module.
+    # strict=False keeps the non-parallel part lenient; only the ParallelModules' missing keys raise.
+    missing_keys = module.load_state_dict(module_state_dict, strict=False).missing_keys
+    parallel_prefixes = [name + '.' if name else '' for name, m in module.named_modules() if isinstance(m, ParallelModule)]
+    missing_keys = [key for key in missing_keys if any(key.startswith(p) for p in parallel_prefixes)]
+    if missing_keys:
+        raise RuntimeError(f'Missing key(s) in state_dict: {missing_keys}.')
 
     if optimizer is not None and optimizer_state_dict is not None:
         new_optimizer_state_dict = _trim_optimizer_merged_state_dict(module, optimizer._extra_state, optimizer_state_dict, device='cpu')
@@ -3496,7 +3500,6 @@ def _broadcast_weights(module: torch.nn.Module, stride_size: int):
     torch.distributed.barrier()
 
 
-@torch.no_grad()
 @torch.no_grad()
 def load_sharded_state_dict(
     module: torch.nn.Module,
