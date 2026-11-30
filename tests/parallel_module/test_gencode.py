@@ -237,6 +237,27 @@ def test_codegen_legacy_emit_fn_disables_shared_code(tmp_path, caplog):
 
 
 @replace_all_device_with('cpu')
+def test_load_incomplete_per_rank_code_raises(tmp_path):
+    """A per-rank file must not be reused by other scale units when the files of other ranks are missing."""
+    parallelize(
+        LegacyEmitModule(),
+        {'x': torch.randn(2, 4), 'y': torch.randn(2, 4)},
+        'dp',
+        ComputeConfig(1, 3),
+        gen_savedir=tmp_path,
+        instance_name='incomplete',
+        load_module=False,
+    )
+    from nnscaler.parallel import _prepare_namespace
+    _, outdir = _prepare_namespace(tmp_path, LegacyEmitModule, 'incomplete')
+    for rank in (1, 2):
+        (outdir / f'gencode{rank}.py').unlink()
+    assert _load_parallel_module_class(LegacyEmitModule, gen_savedir=tmp_path, instance_name='incomplete', rank=0).rank == 0
+    with pytest.raises(RuntimeError, match='incomplete: rank 2 would run the code generated for rank 0'):
+        _load_parallel_module_class(LegacyEmitModule, gen_savedir=tmp_path, instance_name='incomplete', rank=2)
+
+
+@replace_all_device_with('cpu')
 def test_codegen_emit_context_shared_code(tmp_path):
     """An EmitContext emit_fn keeps the shared layout and emits runtime rank expressions."""
     parallelize(

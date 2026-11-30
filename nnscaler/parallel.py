@@ -1250,6 +1250,17 @@ def _load_parallel_module_class(
                 # like the import machinery, don't leave a half-initialized module behind
                 sys.modules.pop(module_name, None)
                 raise
+        # A shared file leaves `rank` as None.
+        # A file that bakes in another rank belongs to an incomplete per-rank layout
+        # (e.g. some files were removed by hand), and its hard-coded communication ranks
+        # would be wrong for this rank.
+        baked_rank = gen_imported.GenModel.rank
+        if baked_rank is not None and baked_rank != rank:
+            sys.modules.pop(module_name, None)
+            raise RuntimeError(
+                f"Generated code in {outdir} is incomplete: rank {rank} would run the code generated "
+                f"for rank {baked_rank}. Please regenerate it with reuse='override'."
+            )
 
     parallel_module_class = gen_imported.GenModel
     parallel_module_class.rank = rank

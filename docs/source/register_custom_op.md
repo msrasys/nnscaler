@@ -125,6 +125,9 @@ This function has the following parameters:
     The legacy signature `(node, args, kwargs, runtime_devid, plan_ndevs, runtime_ndevs)` is still accepted. Because it
     hard-codes runtime ranks, a graph using such an operator is generated once per runtime rank (with a warning),
     which is slower for large `runtime_ngpus`.
+    An `emit_fn` that can be called with 4 positional arguments is always treated as the `EmitContext` style,
+    including a legacy one whose rank parameters have default values.
+    To keep the legacy behavior, all 6 parameters must be required.
 - `transform_rules` (`Tuple[TransformRule]`): a tuple of special TransformRules which will be used when partitioning the node.
     Default: None.
 - `input_gen_fn` (`Callable`): input generator function for profiler, this function accepts the IRFwOperation as input and returns
