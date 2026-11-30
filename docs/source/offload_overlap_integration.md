@@ -4,7 +4,30 @@ Both repositories use the experimental branch `yileiyang/integration_offload_ove
 It starts from the deployed revisions and preserves the original production and
 feature worktrees. Integration and source-snapshot branches are committed and pushed.
 
-## Sources and disabled behavior
+## 2026-11-30 source sync
+
+| Repository | Previous overlap source | Imported overlap source | Integrated code |
+| --- | --- | --- | --- |
+| NNScaler | `95ae10df` | `bf09bb9d` | `7b583a4b` |
+| llm-train | `1516cf59` | `7a50c43e` | `1258bf09` |
+
+Both offload worktrees still matched the snapshots listed below, including their
+untracked source files. The overlap update adds shared-expert CUDA graphs, expert
+dW scheduling, checkpoint replay, and optional GPU expert counts. The overlap and
+replay-only launchers enable shape-stable RMSNorm. For a comparison with the same
+RMSNorm, set `NNSCALER_OVERLAP_STABLE_RMSNORM=1` for the baseline too.
+
+When offload selects a checkpoint, short replay uses its saved-input adapter and
+restores inputs on demand. A region selected for both CUDA graph capture and offload
+runs eagerly on the selected stream to keep its saved-tensor hooks active.
+
+CPU validation compared the previous and updated integration revisions across all
+eight merge/offload/stream settings on a small generated model. Outputs, input and
+parameter gradients, updated weights, and Adam state matched bitwise after each of
+three steps. The six-GPU training results below were measured on the November 25
+commits.
+
+## November 25 sources and disabled behavior
 
 - Tested nnscaler: `02b14b8dba8866896ddd8b23d2a7bf68541555b5`.
 - Tested llm-train: `1f3c393ce468baf95a86a719ac08265e7b87d421`.
