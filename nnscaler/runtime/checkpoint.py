@@ -12,7 +12,7 @@ _CONTROL_KEYWORDS = {
 } | {'preserve_rng_state'}
 
 
-def checkpoint(function, *args, use_reentrant=False, **kwargs):
+def checkpoint(function, *args, use_reentrant=False, _protect_replay_inputs=False, **kwargs):
     """Preserve saved input metadata when pipeline outputs are pseudo-freed.
 
     Saved-only views have independent TensorImpls and shared version counters.
@@ -41,8 +41,16 @@ def checkpoint(function, *args, use_reentrant=False, **kwargs):
             saved_args.append(value)
 
     def invoke(*saved):
-        active_args, active_kwargs = (originals.pop() if originals else
-                                      tree_unflatten([saved[index] for index in positions], structure))
+        if originals:
+            active_args, active_kwargs = originals.pop()
+        else:
+            active_args, active_kwargs = tree_unflatten([saved[index] for index in positions], structure)
+            if _protect_replay_inputs:
+                from .stream import input_stream_lifetime, hold_owners_through_backward
+                with input_stream_lifetime((active_args, active_kwargs), True) as owners:
+                    if owners:
+                        hold_owners_through_backward(owners, (torch.cuda.current_stream(),))
+                    return function(*active_args, **active_kwargs)
         return function(*active_args, **active_kwargs)
 
     return torch_checkpoint(invoke, *saved_args, use_reentrant=False, **controls)

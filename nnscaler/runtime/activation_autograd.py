@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 """Saved-tensor adapters; activation storage and transport live below this layer."""
 from contextlib import contextmanager, nullcontext
+from functools import partial
+from inspect import unwrap
 import sys
 import threading
 import weakref
@@ -170,15 +172,16 @@ class SavedActivationContext:
         if self._hooks is None:
             raise RuntimeError('Checkpoint requires an active saved activation context')
         kwargs.setdefault('use_reentrant', False)
+        replay_contexts = kwargs.get('context_fn')
+        kwargs['_protect_replay_inputs'] = replay_contexts is not None
         policy = None
         if self.store.config.forward_commit_unit == 'checkpoint':
-            if kwargs['use_reentrant'] or 'context_fn' in kwargs:
-                raise ValueError('Early checkpoint offload requires non-reentrant checkpoint '
-                                 'without a custom context_fn')
+            if kwargs['use_reentrant']:
+                raise ValueError('Early checkpoint offload requires a non-reentrant checkpoint')
             policy = self.store.checkpoint_submission
-            code = getattr(function, '__code__', None)
+            code = getattr(unwrap(function), '__code__', None)
             if policy.early(code):
-                kwargs['context_fn'] = self._checkpoint_contexts
+                kwargs['context_fn'] = partial(self._checkpoint_contexts, replay_contexts)
         # Preserve PyTorch's default context_fn (and debug support) unless
         # early submission was explicitly selected.
         if policy is None:
@@ -206,10 +209,12 @@ class SavedActivationContext:
         with saved_tensors_hooks(pack, self._unpack):
             yield saved_inputs
 
-    def _checkpoint_contexts(self):
-        return self._submit_checkpoint_inputs(), nullcontext()
+    def _checkpoint_contexts(self, context_fn):
+        forward, replay = context_fn() if context_fn else (nullcontext(), nullcontext())
+        return self._submit_checkpoint_inputs(forward), replay
 
     @contextmanager
-    def _submit_checkpoint_inputs(self):
+    def _submit_checkpoint_inputs(self, forward):
         self.group.flush()
-        yield
+        with forward:
+            yield

@@ -33,8 +33,11 @@ from nnscaler.codegen.syntax.blocks import ClassBlock, ForBlock, FunctionBlock, 
 from nnscaler.codegen.emit import FuncEmission
 from nnscaler.codegen.module.autograd import AutogradAdapterCodeGen
 from nnscaler.codegen.lifecycle import LifeCycle
-from nnscaler.graph.schedule.module_streams import checkpoint_stream
+from nnscaler.graph.schedule.module_streams import checkpoint_stream, weight_gradient_stream, direct_weight_gradients
 from nnscaler.codegen.module.stream import emit_module_streams
+from nnscaler.runtime.async_op import registered_async_ops
+from nnscaler.runtime.checkpoint_tail import registered_checkpoint_tails
+from nnscaler.codegen.module.checkpoint_tail import emit_checkpoint_tail
 
 from nnscaler.flags import CompileFlag
 from nnscaler.utils import fields
@@ -110,6 +113,10 @@ class ModuleCodeGen(FuncEmission):
         """
         super().__init__()
         self.execplan: ExecutionPlan = execplan
+        # Only names are needed in codegen workers. Runtime implementations
+        # are registered when the generated module imports each operator.
+        self.async_op_signatures = frozenset(registered_async_ops())
+        self.checkpoint_tails = registered_checkpoint_tails()
         if any(fnmatchcase(node.signature, pattern)
                for node in execplan.graph.select(ntype=IRFwOperation)
                for pattern in CompileFlag.multi_stream_ops):
@@ -154,6 +161,8 @@ class ModuleCodeGen(FuncEmission):
             'import nnscaler.runtime.stream',
             'import nnscaler.runtime.backward',
             'import nnscaler.runtime.checkpoint_stream',
+            'import nnscaler.runtime.checkpoint_prefetch',
+            'import nnscaler.runtime.module_graph',
             'import _operator', 'from numpy import inf', 'import builtins', '',
             f'runtime_version = {runtime_version!r}', '', ''
         ]
@@ -691,6 +700,7 @@ class ModuleCodeGen(FuncEmission):
             cb.insert_body(f'use_scheduler = {graph_sched is not None}')
             cb.insert_body(f'nmicros_per_scheduler_step = {graph_sched.nmicros if graph_sched is not None else 1}')
             cb.insert_body(f'use_multi_streams = {self.execplan.use_multi_streams}')
+            cb.insert_body(f'track_stream_inputs = {self.execplan.track_stream_inputs}')
             cb.insert_body(f'cuda_sync_required = {self.execplan.cuda_sync_required}')
             parameter_streams = {name: next(iter(streams)) for name, streams in self.module_parameter_uses.items()
                                  if len(streams) == 1 and None not in streams}
@@ -1069,7 +1079,7 @@ class ModuleCodeGen(FuncEmission):
         return codes
 
     def _emit_segment_nodes(self, segment, nodes, runtime_devid, lifetime=None, *, release_unused=True,
-                            checkpoint_readiness=None):
+                            checkpoint_readiness=None, weight_regions=None, checkpoint_prefetch=None):
         """Emit ordinary nodes/checkpoints with a caller-provided lifetime plan."""
         lifetime = lifetime or LifeCycle(nodes, segment.inputs(), segment.outputs())
         groups: List[List[IRCell]] = list(more_itertools.split_when(
@@ -1098,13 +1108,14 @@ class ModuleCodeGen(FuncEmission):
 
             group_segment = segment.create_segment(group) if rc_gid is not None or offload_gid is not None else None
             if rc_gid is None:
-                group_codes = self._emit_nodes(group, lifetime, runtime_devid)
+                group_codes = self._emit_nodes(group, lifetime, runtime_devid, weight_regions=weight_regions)
             else:
                 # get recompute excution code
                 group_codes = self._emit_recompute(group,
                     group_segment.inputs(), group_segment.outputs(), lifetime, runtime_devid,
                     offload=offload_gid is not None,
-                    backward_ready=(checkpoint_readiness or {}).get(rc_gid))
+                    backward_ready=(checkpoint_readiness or {}).get(rc_gid), weight_regions=weight_regions,
+                    prefetch=(checkpoint_prefetch or {}).get(rc_gid))
             if offload_gid is not None:
                 # Outside checkpoint(): capture checkpoint inputs, not replay intermediates.
                 tail_arg = 'tail=True' if last_offload_node in group else ''
@@ -1128,7 +1139,7 @@ class ModuleCodeGen(FuncEmission):
 
         return codes
 
-    def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int) -> List[str]:
+    def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int, *, weight_regions=None) -> List[str]:
         """
         Emit code to invoke operations and adapter,
         e.g. (the lines are split into `List[str]`)
@@ -1193,6 +1204,22 @@ class ModuleCodeGen(FuncEmission):
                     node.kwargs['clone_level'] = 1
 
                 code = self.emit_fnode(node, runtime_devid=runtime_devid, plan_ndevs=self.plan_ndevs, runtime_ndevs=self.runtime_ndevs, prefix_attr='self.')
+                weight_stream = weight_gradient_stream(node, CompileFlag.module_streams)
+                if weight_stream:
+                    parameters = list(dict.fromkeys(
+                        self.tensor_name(t, prefix_attr='self.') for t in node.iobjs()
+                        if isinstance(t, IRTensor) and t.is_param() and t.requires_grad
+                    ))
+                    if parameters:
+                        self.execplan.mark_module_streams()
+                        region = (weight_regions or {}).get(node)
+                        direct = direct_weight_gradients(node, CompileFlag.module_streams)
+                        scope = (f'{region}.operator()' if region else
+                                 f'nnscaler.WeightGradientAccumulator({weight_stream!r}, ({", ".join(parameters)}, ), '
+                                 f'direct_parameter_grads={direct!r})')
+                        with Block(f'with {scope}:') as block:
+                            block.insert_body(code)
+                        code = block.code
                 if not param_inputs or CompileFlag.use_zero <= 1:
                     node_code += code
                 else:
@@ -1328,7 +1355,8 @@ class ModuleCodeGen(FuncEmission):
         return node_codes
 
     def _emit_recompute(self, nodes: Tuple[IRCell], inputs: List[IRSubTensor], outputs: List[IRSubTensor],
-                        lifecycle: LifeCycle, runtime_devid: int, *, offload: bool = False, backward_ready=None) -> List[str]:
+                        lifecycle: LifeCycle, runtime_devid: int, *, offload: bool = False, backward_ready=None, weight_regions=None,
+                        prefetch=None) -> List[str]:
         """
         Emit code to define a Python function for Recomputing and invoke it
         e.g. (the lines are split into `List[str]`)
@@ -1359,7 +1387,6 @@ class ModuleCodeGen(FuncEmission):
 
         inputs = [t for t in inputs if not t.is_attr()]
         input_names = [self.tensor_name(t) for t in inputs]
-        input_names_tuple = ', '.join(input_names)
         output_names = [self.tensor_name(t) for t in outputs]
         output_names_tuple = ', '.join(output_names)
 
@@ -1368,7 +1395,11 @@ class ModuleCodeGen(FuncEmission):
         # And we will not generate 'return' statement for it, since it will cause the error
         # that the variable is not defined (because it has been 'del'-ed).
 
-        with FunctionBlock('recompute', input_names, False) as fb:
+        captures = list(dict.fromkeys(weight_regions[node] for node in nodes if node in (weight_regions or {})))
+        tail = emit_checkpoint_tail(self, nodes, outputs) if prefetch is None else None
+        # Explicit arguments keep each invocation's region alive through replay.
+        arguments = input_names + captures + (['*, _rebuilding'] if tail else [])
+        with FunctionBlock('recompute', arguments, False) as fb:
             # The nodes to recompute share the same space of line_ids (or "node ids") with non-recomputable nodes.
             # e.g. those ids in subgraphs are not 0-based, and incremented after the preceding non-rc nodes and so on.
             #
@@ -1379,21 +1410,37 @@ class ModuleCodeGen(FuncEmission):
 
             # for ncode in ModuleCodeGen._emit_nodes(nodes, lifecycle):
             #     fb.insert_body(ncode)
-            fb.insert_body(self._emit_nodes(nodes, lifecycle, runtime_devid))
+            if tail:
+                fb.insert_body(self._emit_nodes(nodes[:-2], lifecycle, runtime_devid, weight_regions=weight_regions))
+                fb.insert_body(tail)
+            fb.insert_body(self._emit_nodes(nodes[-2:] if tail else nodes, lifecycle, runtime_devid,
+                                           weight_regions=weight_regions))
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
         checkpoint = '_offload.checkpoint' if offload else 'ckpt.checkpoint'
         stream = checkpoint_stream(nodes, CompileFlag.module_streams)
         context = ''
-        if stream is not None:
-            self.execplan.use_multi_streams = True
+        if stream is not None and (stream != 'default' or prefetch is not None):
+            self.execplan.mark_module_streams()
             dependencies = list(dict.fromkeys([*inputs, *[obj for node in nodes for obj in node.iobjs() if obj.is_attr()]]))
+            resident = ''
+            if offload:
+                attributes = self.tuple_name([value for value in dependencies if value.is_attr()], prefix_attr='self.')
+                resident = f', resident_inputs={attributes}'
             dependencies = self.tuple_name(dependencies, prefix_attr='self.')
-            context = (f', context_fn=lambda: nnscaler.runtime.checkpoint_stream.contexts('
-                       f'{stream!r}, {dependencies}'
-                       f'{", backward_ready=" + backward_ready if backward_ready else ""})')
-        codes.append(f'{output_names_tuple} = {checkpoint}(recompute, {input_names_tuple}, '
-                     f'use_reentrant=False{context})')
+            if prefetch is not None:
+                context = f', context_fn=lambda: {prefetch}.contexts({dependencies})'
+            else:
+                context = (f', context_fn=lambda: nnscaler.runtime.checkpoint_stream.contexts('
+                           f'{stream!r}, {dependencies}{resident}'
+                           f'{", backward_ready=" + backward_ready if backward_ready else ""})')
+        checkpoint_args = ', '.join(['recompute', *input_names, *captures])
+        if tail:
+            codes.append(f'{output_names_tuple} = nnscaler.runtime.checkpoint_tail.run('
+                         f'{checkpoint_args}{context}, checkpoint_fn={checkpoint})')
+        else:
+            codes.append(f'{output_names_tuple} = {checkpoint}({checkpoint_args}, '
+                         f'use_reentrant=False{context})')
         return codes
 
     def _get_param_first_used_pos(self, segment: IRSegment) -> Dict[IRFullTensor, int]:

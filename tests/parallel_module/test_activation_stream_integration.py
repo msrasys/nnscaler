@@ -230,3 +230,55 @@ def test_disabled_activation_features_keep_deployed_checkpoint_execution(tmp_pat
     monkeypatch.setattr(activation_checkpoint,'checkpoint',forbidden)
     compare_gradients(generated,reference,x)
     assert len(calls)==3
+
+
+@replace_all_device_with('cpu', force=True)
+def test_offloaded_checkpoint_replays_on_demand_with_prefetch_selected(tmp_path):
+    from tests.parallel_module.test_checkpoint_prefetch import Model, policy
+
+    def offload_policy(graph, config):
+        graph.offload([node for node in graph.nodes() if 'layer' in (node.module_stack or {})])
+        return policy(graph, config)
+
+    rule = ModuleStreamRule('layer', stream='default', recompute_only=True,
+                            recompute_prefetch_on='*.prefetch_anchor', recompute_prefetch_phase='forward')
+    config = ComputeConfig(1, 1, module_streams=(rule,), cpu_offload=CPUOffloadConfig(
+        max_cpu_bytes=32 * 1024**2, min_tensor_bytes=0, host_reserve_bytes=0,
+        forward_commit_unit='checkpoint'))
+    model = Model()
+    reference = copy.deepcopy(model)
+    x = torch.randn(4, 8, requires_grad=True)
+    parallelize(model, {'x': x.detach().requires_grad_()}, offload_policy, config,
+                gen_savedir=tmp_path, load_module=False)
+    source = next(tmp_path.rglob('gencode0.py')).read_text()
+    assert '_offload.checkpoint(' in source
+    assert 'checkpoint_prefetch.Prefetch(' not in source
+    cls = _load_parallel_module_class(Model, gen_savedir=tmp_path, rank=0)
+    generated = new_empty(cls, device='cpu', init_params=True)
+    compare_gradients(generated, reference, x)
+
+
+@replace_all_device_with('cpu', force=True)
+def test_offloaded_region_with_graph_selected_runs_saved_hooks_each_forward(tmp_path, monkeypatch):
+    from tests.parallel_module.test_module_graph import EarlyPreparationModel
+    from nnscaler.policies import pas_dp
+
+    def offload_policy(graph, config):
+        graph.offload([node for node in graph.nodes() if 'branch' in (node.module_stack or {})])
+        return pas_dp(graph, config)
+
+    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
+    rule = ModuleStreamRule('branch', stream='shared', launch_after='*.ready_anchor',
+                            overlap_backward=True, cuda_graph='forward')
+    model = EarlyPreparationModel()
+    reference = copy.deepcopy(model)
+    x = torch.randn(4, 8, requires_grad=True)
+    config = ComputeConfig(1, 1, module_streams=(rule,), cpu_offload=configuration(False, True, False).cpu_offload)
+    parallelize(model, {'x': x.detach().requires_grad_()}, offload_policy, config,
+                gen_savedir=tmp_path, load_module=False)
+    source = next(tmp_path.rglob('gencode0.py')).read_text()
+    assert '.fork(' in source and 'self.cpu_offloading_hooks(' in source
+    assert 'run_module_graph(' not in source and 'prepare_module_graph_inputs(' not in source
+    cls = _load_parallel_module_class(EarlyPreparationModel, gen_savedir=tmp_path, rank=0)
+    generated = new_empty(cls, device='cpu', init_params=True)
+    compare_gradients(generated, reference, x)

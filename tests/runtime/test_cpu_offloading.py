@@ -1272,3 +1272,38 @@ def test_group_commit_waits_for_each_producer_stream():
     main.wait_stream(right_stream)
     torch.testing.assert_close(left.grad, (left + 1).cos())
     torch.testing.assert_close(right.grad, -(right + 1).sin())
+
+
+@cuda
+def test_offloaded_checkpoint_side_replay_reads_restored_storage():
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from nnscaler.runtime.checkpoint_stream import contexts
+    from nnscaler.runtime.stream import _get_module_stream
+
+    module = OffloadModule(forward_commit_unit='checkpoint')
+    leaf = torch.randn(64, 64, device='cuda', requires_grad=True)
+    expected = 2 * torch.cos(2 * leaf.detach())
+    original_stream = torch.cuda.current_stream()
+    name = 'offloaded_recompute'
+    replay_stream = _get_module_stream(leaf.device, name)
+    seen = []
+
+    def fn(value):
+        seen.append(torch.cuda.current_stream())
+        return torch.sin(value)
+
+    with module.activation_offload_scope('replay'):
+        intermediate = 2 * leaf
+        storage = StorageWeakRef(intermediate.untyped_storage())
+        with module.cpu_offloading_hooks() as saved:
+            y = saved.checkpoint(fn, intermediate,
+                                 context_fn=lambda: contexts(name, (intermediate,), resident_inputs=()))
+        saved.watch(y)
+        del intermediate
+    torch.cuda.synchronize()
+    assert storage.expired()
+    grad, = torch.autograd.grad(y.sum(), leaf)
+    torch.testing.assert_close(grad, expected)
+    assert seen == [original_stream, replay_stream]
+    module.finish_activation_offload('replay')
+    assert module.activation_offload_stats()['h2d_bytes'] > 0

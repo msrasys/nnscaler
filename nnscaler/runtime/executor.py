@@ -15,7 +15,7 @@ import logging
 from torch.distributed import Work
 
 from ._patch_torch import stage_backward_input, stage_backward_weight
-from .stream import input_stream_lifetime, drain_stream_holds
+from .stream import input_stream_lifetime, drain_stream_holds, drain_cuda_tasks
 from .pipeline_input import (
     InputReference, OutputReference, InputGradSlot, make_releasable_input,
     release_input_tensor as _make_input_reference,
@@ -910,6 +910,7 @@ class Executor:
     @staticmethod
     def clear():
         try:
+            drain_cuda_tasks()
             drain_stream_holds(wait=True)
         finally:
             Executor._detach = dict()

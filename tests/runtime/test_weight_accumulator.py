@@ -10,6 +10,96 @@ from torch.utils.checkpoint import checkpoint
 from nnscaler import WeightGradientAccumulator, prepare_weight_backward
 
 
+class CommunicationAnchor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, order):
+        from nnscaler.runtime.backward import capture_async_backward
+        ctx.point = capture_async_backward()
+        ctx.order = order
+        return x * 2
+
+    @staticmethod
+    def backward(ctx, dy):
+        if ctx.point is not None:
+            ctx.point.record_ready()
+        ctx.order.append('communication')
+        return dy * 2, None
+
+
+@pytest.mark.parametrize('recompute', [False, True])
+@pytest.mark.parametrize('only_weight', [False, True])
+def test_deferred_weights_follow_communication_without_changing_gradients(recompute, only_weight):
+    torch.manual_seed(173)
+    w = torch.nn.Parameter(torch.randn(4, 6))
+    ref_w = w.detach().clone().requires_grad_()
+    x = torch.randn(5, 4, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    order = []
+    region = WeightGradientAccumulator('deferred', (w,), defer_until_backward=True)
+    controlled = region.after_backward(x)
+    with region.backward_point():
+        h = CommunicationAnchor.apply(controlled, order)
+
+    def compute(h):
+        with region.compute():
+            return fragment(h, w, order)
+
+    y = checkpoint(compute, h, use_reentrant=False) if recompute else compute(h)
+    region.close_forward()
+    expected = (ref_x * 2) @ ref_w
+    if only_weight:
+        actual_grads = torch.autograd.grad(y.square().sum(), (w,))
+        expected_grads = torch.autograd.grad(expected.square().sum(), (ref_w,))
+        torch.testing.assert_close(actual_grads, expected_grads)
+        assert x.grad is w.grad is None
+    else:
+        y.square().sum().backward()
+        expected.square().sum().backward()
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        torch.testing.assert_close(w.grad, ref_w.grad)
+    assert len(order) == 2 and order[0] == 'communication' and isinstance(order[1], int)
+    assert not region.tasks
+
+
+def test_deferred_pruned_weights_release_inputs_without_running_callbacks():
+    x = torch.randn(5, 4, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(4, 6))
+    order = []
+    region = WeightGradientAccumulator('pruned_deferred', (w,), defer_until_backward=True)
+    h = CommunicationAnchor.apply(region.after_backward(x), order)
+    with region.operator():
+        y = fragment(h, w, order)
+    dx, = torch.autograd.grad(y.sum(), (x,))
+    torch.testing.assert_close(dx, torch.ones_like(y) @ w.t() * 2)
+    assert order == ['communication'] and w.grad is None and not region.tasks
+
+
+def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
+    import gc
+    from nnscaler.runtime.weight_accumulator import weight_backward_scopes
+    references = []
+    enabled = gc.isenabled()
+
+    def fail():
+        with weight_backward_scopes() as regions:
+            w = torch.nn.Parameter(torch.randn(4, 6))
+            region = WeightGradientAccumulator('failed_deferred', (w,), defer_until_backward=True)
+            regions.append(region)
+            references.append(weakref.ref(region))
+            region.after_backward(torch.randn(5, 4, requires_grad=True))
+            raise ValueError('anchor failed before compute')
+
+    try:
+        gc.disable()
+        try:
+            fail()
+        except ValueError:
+            pass
+        assert references[0]() is None
+    finally:
+        if enabled:gc.enable()
+
+
 class FragmentLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, binding, records, kind, delay):
@@ -58,8 +148,8 @@ def fragment(x, weight, records, kind='direct', delay=0):
     )
 
 
-def run(xs, weight, records, *, recompute=False, kind='direct', delay=0):
-    region = WeightGradientAccumulator('accumulator_test', (weight,))
+def run(xs, weight, records, *, recompute=False, kind='direct', delay=0, direct=False):
+    region = WeightGradientAccumulator('accumulator_test', (weight,), direct_parameter_grads=direct)
 
     def compute(x):
         with region.compute():
@@ -68,6 +158,69 @@ def run(xs, weight, records, *, recompute=False, kind='direct', delay=0):
     with region:
         outputs = [checkpoint(compute, x, use_reentrant=False) if recompute else compute(x) for x in xs]
     return outputs, region
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+@pytest.mark.parametrize('recompute', [False, True])
+def test_direct_leaf_grads_accumulate_across_microbatches_and_reset(device, recompute):
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('requires CUDA')
+    from nnscaler.runtime.stream import register_parameter_stream
+    w = torch.nn.Parameter(torch.randn(4, 6, device=device))
+    register_parameter_stream(w, 'accumulator_test')
+    ref = w.detach().clone().requires_grad_()
+    for step in range(3):
+        w.grad = ref.grad = None
+        for micro in range(3):
+            x = torch.randn(5, 4, device=device, requires_grad=True)
+            rx = x.detach().clone().requires_grad_()
+            records = []
+            ys, region = run([x[:2], x[2:]], w, records, recompute=recompute, direct=True)
+            (sum(y.square().sum() for y in ys) + .3 * w.square().sum()).backward()
+            ((rx @ ref).square().sum() + .3 * ref.square().sum()).backward()
+            torch.testing.assert_close(w.grad, ref.grad)
+            torch.testing.assert_close(x.grad, rx.grad)
+            assert records == [w.grad.data_ptr()] * 2
+            assert not region.tasks
+
+
+@pytest.mark.parametrize('hooked', [False, True])
+def test_direct_leaf_grads_preserve_partial_backward_and_tensor_hooks(hooked):
+    w = torch.nn.Parameter(torch.randn(4, 6))
+    x = torch.randn(5, 4, requires_grad=True)
+    seen = []
+    if hooked:
+        w.register_hook(lambda grad: seen.append(grad.clone()))
+    ys, region = run([x], w, [], direct=True)
+    expected = x.detach().t() @ torch.ones_like(ys[0])
+    dw, = torch.autograd.grad(ys[0].sum(), (w,), retain_graph=True)
+    torch.testing.assert_close(dw, expected)
+    assert w.grad is None
+    dx, = torch.autograd.grad(ys[0].sum(), (x,), retain_graph=True)
+    torch.testing.assert_close(dx, torch.ones_like(ys[0]) @ w.detach().t())
+    assert w.grad is None
+    ys[0].sum().backward()
+    torch.testing.assert_close(w.grad, expected)
+    assert len(seen) == (2 if hooked else 0)
+    assert not region.tasks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_direct_grads_survive_caller_reads_after_zero_grad():
+    from nnscaler.runtime.stream import register_parameter_stream
+    w = torch.nn.Parameter(torch.randn(128, 128, device='cuda'))
+    register_parameter_stream(w, 'accumulator_test')
+    x = torch.randn(256, 128, device='cuda', requires_grad=True)
+    outputs, region = run([x], w, [], direct=True)
+    outputs[0].sum().backward()
+    expected = w.grad.cpu()
+    torch.cuda._sleep(50_000_000)
+    read = w.grad.clone()
+    w.grad = None
+    del outputs
+    with torch.cuda.stream(region.stream):
+        scratch = [torch.empty_like(w).fill_(float('nan')) for _ in range(32)]
+    torch.testing.assert_close(read.cpu(), expected)
 
 
 @pytest.mark.parametrize('kind', ['direct', 'legacy'])

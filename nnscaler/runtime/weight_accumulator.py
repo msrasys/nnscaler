@@ -14,11 +14,23 @@ from .stream import (
     _get_module_stream,
     input_stream_lifetime,
     parameter_gradient_stream,
+    parameter_gradient_stream_name,
     parameter_uses_module_stream,
 )
 from .utils import get_grad_dtype
 
 _active = local()
+
+
+@contextmanager
+def weight_backward_scopes():
+    """Close aliases even if an earlier anchor fails before its compute call."""
+    regions = []
+    try:
+        yield regions
+    finally:
+        for region in regions:
+            region.close_forward(failed=True)
 
 
 class _ParameterGrads(torch.autograd.Function):
@@ -52,7 +64,10 @@ class WeightBackwardBinding:
 @dataclass
 class _AccumulationTask:
     buffers: dict = field(default_factory=dict)
+    pending: list = field(default_factory=list)
     done: object = None
+    direct: set = field(default_factory=set)
+    hooks: list = field(default_factory=list)
 
 
 class WeightGradientAccumulator:
@@ -61,7 +76,7 @@ class WeightGradientAccumulator:
     Use as a context manager around cooperative backend calls. The backend
     binds parameters with ``prepare_weight_backward`` and calls
     ``binding.accumulate(callback, inputs)`` from its first-order backward.
-    The callback receives zero-initialized gradient buffers on first use and
+    The callback receives zero-initialized private gradient buffers on first use and
     must ADD each contribution, returning those same buffers. Buffer dtypes
     follow each parameter's ``grad_dtype`` (or its dtype when unspecified).
 
@@ -69,9 +84,19 @@ class WeightGradientAccumulator:
     the accumulation buffers. Frozen parameters may be passed to the backend,
     but only trainable parameters belong in this region. A callback can receive
     ``None`` for an unbound/frozen parameter; its corresponding return is ignored.
+
+    ``direct_parameter_grads`` permits adding to an existing native leaf grad
+    during a full backward. CUDA parameters require compiler-proven exclusive
+    stream affinity. Hooks, reducer parameters and autograd.grad use private
+    buffers. Backward tasks must be serialized; custom AccumulateGrad node hooks
+    are not supported in this opt-in mode.
     """
 
-    def __init__(self, stream, parameters):
+    def __init__(self, stream, parameters, *, defer_until_backward=False, direct_parameter_grads=False):
+        if type(defer_until_backward) is not bool:
+            raise TypeError('defer_until_backward must be a boolean')
+        if type(direct_parameter_grads) is not bool:
+            raise TypeError('direct_parameter_grads must be a boolean')
         if not isinstance(stream, str) or not stream or stream == 'default':
             raise ValueError('Weight accumulation requires a distinct named stream')
         parameters = tuple(parameters)
@@ -90,6 +115,11 @@ class WeightGradientAccumulator:
         if self.device.type not in ('cpu', 'cuda'):
             raise ValueError('Weight backward supports CPU validation and CUDA execution')
         self.enabled = torch.is_grad_enabled()
+        self.deferred = defer_until_backward
+        self.direct_parameter_grads = direct_parameter_grads
+        self.stream_name = stream
+        self.backward_ready = None
+        self.anchored = False
         if self.enabled and self.device.type == 'cuda' and torch.cuda.is_current_stream_capturing():
             raise RuntimeError('Weight backward regions require eager execution')
         self.stream = _get_module_stream(self.device, stream) if self.enabled and self.device.type == 'cuda' else None
@@ -119,6 +149,34 @@ class WeightGradientAccumulator:
         self.forward_closed = False
         self._scope = None
 
+    def after_backward(self, value):
+        """Delay dW publication until an earlier async operator's backward.
+
+        Call before that operator's forward, then enter ``backward_point()``
+        around it. The operator must use the async-backward readiness protocol.
+        Parameter aliases carry only control edges; no communication-result
+        wait is imported onto the dW stream.
+        """
+        from .backward import (
+            BackwardLaunchPoint, after_backward, backward_boundaries, prioritize_backward,
+        )
+
+        if not self.deferred or self.anchored or self.forward_closed:
+            raise RuntimeError('A deferred weight region requires exactly one earlier backward anchor')
+        self.anchored = True
+        if not self.enabled:
+            return value
+        if self.stream is not None:
+            self.backward_ready = BackwardLaunchPoint((self.stream,))
+        boundaries = backward_boundaries((value, self.aliases))
+        controlled = after_backward(value, self.aliases, self.backward_ready)
+        prioritize_backward((controlled,), boundaries)
+        prioritize_backward(self.aliases, backward_boundaries(self.originals))
+        return controlled
+
+    def backward_point(self):
+        return self.backward_ready or nullcontext()
+
     @contextmanager
     def compute(self):
         previous = getattr(_active, 'compute', None)
@@ -127,6 +185,18 @@ class WeightGradientAccumulator:
             yield
         finally:
             _active.compute = previous
+
+    @contextmanager
+    def operator(self):
+        """One cooperative forward call, reused by non-reentrant replay."""
+        if not self.forward_closed:
+            with self:
+                yield
+        else:
+            if torch._C._current_graph_task_id() < 0:
+                raise RuntimeError('A weight accumulator owns one forward invocation')
+            with self.compute():
+                yield
 
     def bind(self, parameters):
         if self.forward_closed and torch._C._current_graph_task_id() < 0:
@@ -152,6 +222,8 @@ class WeightGradientAccumulator:
     def close_forward(self, failed=False):
         self.aliases = ()  # Break the autograd cycle when automatic GC is disabled.
         self.forward_closed = True
+        if self.enabled and not failed and self.deferred and not self.anchored:
+            raise RuntimeError('Deferred weight accumulation requires an earlier backward anchor')
         if self.enabled and not failed and len(self.bound_indices) != len(self.originals):
             raise RuntimeError('Every accumulator parameter must be bound by a cooperative backend')
 
@@ -178,15 +250,64 @@ class WeightGradientAccumulator:
         if gid not in self.tasks:
             if self.tasks:
                 raise RuntimeError('Concurrent backwards of one accumulator are unsupported')
-            self.tasks[gid] = _AccumulationTask()
+            task = self.tasks[gid] = _AccumulationTask()
 
-            def cleanup(region=self):
-                task = region.tasks.pop(gid, None)
-                if task is not None:
+            def cleanup(region=self, task=task):
+                pending = region.tasks.pop(gid, None)
+                if pending is not None or task.direct:
+                    # Direct grads are not autograd edge tensors. Protect them
+                    # on the backward caller before it reads/resets .grad.
                     region._join_accumulation(task)
+                for hook in task.hooks:
+                    hook.remove()
+                task.hooks.clear()
 
             torch.autograd.Variable._execution_engine.queue_callback(cleanup)
         return gid, self.tasks[gid]
+
+    def _parameter_buffer(self, index, task):
+        """Use a native leaf's accumulation buffer only for a full backward.
+
+        Tensor hooks and reducer-owned parameters keep ordinary publication.
+        The opt-in mode requires serial backward tasks and no custom node hooks.
+        """
+        from .adapter.reducer import has_reducer_grad_accumulator
+
+        parameter = self.originals[index]
+        if (not self.direct_parameter_grads or not isinstance(parameter, torch.nn.Parameter)
+                or not parameter.is_leaf or has_reducer_grad_accumulator(parameter)
+                or (self.stream is not None and parameter_gradient_stream_name(parameter) != self.stream_name)
+                or getattr(parameter, '_backward_hooks', None)
+                or getattr(parameter, '_post_accumulate_grad_hooks', None)):
+            return None
+        node = torch.autograd.graph.get_gradient_edge(parameter).node
+        try:
+            if not torch._C._will_engine_execute_node(node):
+                return None
+        except RuntimeError:
+            # autograd.grad captures leaf gradients without executing their
+            # AccumulateGrad nodes. Preserve its returned-gradient semantics.
+            return None
+        value = parameter.grad
+        if value is not None and (not value.is_contiguous() or value.requires_grad
+                or value.dtype != get_grad_dtype(parameter) or value.shape != parameter.shape):
+            return None
+        if value is None:
+            value = torch.zeros_like(parameter, dtype=get_grad_dtype(parameter))
+            parameter.grad = value
+        task.direct.add(index)
+        producer = self.stream
+
+        def wait_for_writes(gradients, task=task, producer=producer):
+            if task.done is not None:
+                caller = torch.cuda.current_stream(value.device)
+                if caller != producer:
+                    caller.wait_event(task.done)
+                    value.record_stream(caller)
+            return gradients
+
+        task.hooks.append(node.register_prehook(wait_for_writes))
+        return value
 
     def accumulate(self, indices, callback, inputs):
         gid, task = self._task()
@@ -194,6 +315,12 @@ class WeightGradientAccumulator:
         if self.stream is not None:
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream(self.device))
+        if self.deferred:
+            task.pending.append((indices, callback, inputs, ready))
+        else:
+            self._accumulate(gid, task, indices, callback, inputs, ready)
+
+    def _accumulate(self, gid, task, indices, callback, inputs, ready):
         try:
             with (
                 torch.cuda.stream(self.stream) if self.stream is not None else nullcontext(),
@@ -202,7 +329,9 @@ class WeightGradientAccumulator:
                 for index in indices:
                     if index is not None and index not in task.buffers:
                         parameter = self.originals[index]
-                        task.buffers[index] = torch.zeros_like(parameter, dtype=get_grad_dtype(parameter))
+                        buffer = self._parameter_buffer(index, task)
+                        task.buffers[index] = (buffer if buffer is not None else
+                                               torch.zeros_like(parameter, dtype=get_grad_dtype(parameter)))
                 # Zeroing private outputs depends only on parameter metadata.
                 # It can precede the producer event; callback reads cannot.
                 if ready is not None:
@@ -230,6 +359,11 @@ class WeightGradientAccumulator:
                         raise RuntimeError('Accumulation callback must preserve its supplied gradient buffers')
         except BaseException:
             self.failed = True
+            for index in task.direct:
+                self.originals[index].grad = None
+            for hook in task.hooks:
+                hook.remove()
+            task.hooks.clear()
             raise
         finally:
             if self.stream is not None:
@@ -264,13 +398,21 @@ class WeightGradientAccumulator:
 
     def gradients(self, incoming):
         gid = torch._C._current_graph_task_id()
-        task = self.tasks.pop(gid, None)
+        task = self.tasks.get(gid)
         if task is None:
             return incoming  # E.g. an empty backend retaining ordinary zero grads.
+        if task.pending:
+            if self.backward_ready is not None and not self.backward_ready.captured:
+                raise RuntimeError('The weight backward anchor did not capture async input readiness')
+            pending, task.pending = task.pending, []
+            for indices, callback, inputs, ready in pending:
+                self._accumulate(gid, task, indices, callback, inputs, ready)
+        self.tasks.pop(gid, None)
         self._join_accumulation(task)
         result = list(incoming)
         for index, value in task.buffers.items():
-            result[index] = value if result[index] is None else result[index] + value
+            if index not in task.direct:
+                result[index] = value if result[index] is None else result[index] + value
         return tuple(result)
 
 

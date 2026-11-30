@@ -4,9 +4,9 @@
 """Keep scheduled inputs alive until their consuming CUDA stream is done."""
 
 from contextlib import contextmanager, nullcontext
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from enum import Enum
-from threading import Lock
+from threading import Lock, RLock
 import weakref
 
 import torch
@@ -27,6 +27,48 @@ _SCALARS = (
 _module_streams = {}
 _module_streams_lock = Lock()
 _parameter_stream_names = {}
+_cuda_task_queues = {}
+_cuda_task_queues_lock = Lock()
+
+
+@contextmanager
+def cuda_task_queue(limit):
+    """Bound CPU submission of complete, caller-stream-joined CUDA tasks.
+
+    A completed autograd backward joins its side streams to the calling stream.
+    Recording that boundary lets later submissions wait for the oldest task,
+    rather than filling memory with buffers awaiting cross-stream reclamation.
+    The scope must not include a wait for work submitted by a later scope.
+    """
+    if type(limit) is not int or limit < 0:
+        raise ValueError('CUDA task queue limit must be a nonnegative integer')
+    if not limit or not torch.cuda.is_initialized():
+        yield
+        return
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError('CUDA task submission limits cannot run inside graph capture')
+    stream = torch.cuda.current_stream()
+    with _cuda_task_queues_lock:
+        events, lock = _cuda_task_queues.setdefault(stream, (deque(), RLock()))
+    with lock:
+        while len(events) >= limit:
+            events.popleft().synchronize()
+        try:
+            yield
+        finally:
+            done = torch.cuda.Event()
+            done.record(stream)
+            events.append(done)
+
+
+def drain_cuda_tasks():
+    """Drain submission boundaries at an explicit executor reset."""
+    with _cuda_task_queues_lock:
+        queues = list(_cuda_task_queues.values())
+    for events, lock in queues:
+        with lock:
+            while events:
+                events.popleft().synchronize()
 
 
 def has_module_streams():
@@ -57,6 +99,12 @@ def register_parameter_stream(param, name):
 def parameter_uses_module_stream(param):
     entry = _parameter_stream_names.get(id(param))
     return entry is not None and entry[0]() is param
+
+
+def parameter_gradient_stream_name(param):
+    """Return the exclusive gradient stream proven by the compiler, if any."""
+    entry = _parameter_stream_names.get(id(param))
+    return entry[1] if entry is not None and entry[0]() is param else None
 
 
 def hold_owners_through_backward(owners, streams):
@@ -101,8 +149,17 @@ class ModuleStreams:
         self.events, self.ready = {}, {}
         self.joined, self.streams = set(), {self.caller}
         self.owners = []
+        self.pending_ops = []
         self.region_streams, self.backward_points = {}, {}
+        self.prepared = {}
         return self
+
+    def submit(self, operator, *args, **kwargs):
+        from .async_op import PendingOp
+
+        pending = PendingOp(operator, args, kwargs)
+        self.pending_ops.append(pending)
+        return pending
 
     def stream(self, name):
         """Return a shared named stream on this region's device."""
@@ -142,7 +199,8 @@ class ModuleStreams:
         self.ready[key] = event
 
     @contextmanager
-    def fork(self, key, name, inputs, *, preserve_accumulators=False):
+    def prepare(self, key, name, inputs, *, preserve_accumulators=False):
+        """Prepare independent inputs before an anchor, without running the module."""
         if key in self.region_streams:
             raise ValueError(f'Duplicate module stream region: {key}')
         device = self.caller.device
@@ -160,12 +218,32 @@ class ModuleStreams:
         stream = _get_module_stream(device, name)
         self.region_streams[key] = stream
         self.streams.add(stream)
-        if key in self.ready:
-            stream.wait_event(self.ready[key])
+        ready = self.ready.get(key)
+        if ready is not None:
+            stream.wait_event(ready)
         else:
             stream.wait_stream(self.caller)
         with torch.cuda.stream(stream), input_stream_lifetime(inputs, True) as owners:
             self.owners.extend(owners)
+            self.prepared[key] = (name, tuple(inputs), preserve_accumulators, accumulator_holds, ready)
+            yield
+
+    @contextmanager
+    def fork(self, key, name, inputs, *, preserve_accumulators=False):
+        context = (torch.cuda.stream(self.region_streams[key]) if key in self.prepared else
+                   self.prepare(key, name, inputs, preserve_accumulators=preserve_accumulators))
+        with context:
+            prepared_name, prepared_inputs, preserve, accumulator_holds, prepared_ready = self.prepared.pop(key)
+            if (name != prepared_name or preserve != preserve_accumulators
+                    or len(inputs) != len(prepared_inputs)
+                    or any(a is not b for a, b in zip(inputs, prepared_inputs))):
+                raise ValueError('Prepared module stream inputs must match its fork')
+            stream = self.region_streams[key]
+            ready = self.ready.get(key)
+            if ready is not None and ready is not prepared_ready:
+                # Input copies may precede the anchor's input readiness. Keep
+                # model computation aligned with that later launch boundary.
+                stream.wait_event(ready)
             try:
                 yield
             finally:
@@ -212,6 +290,9 @@ class ModuleStreams:
             self.joined.add(key)
 
     def __exit__(self, exc_type, exc_value, traceback):
+        for pending in self.pending_ops:
+            pending.close()
+        self.pending_ops.clear()
         for key in self.events:
             self.join(key)
         if exc_type is not None:
@@ -220,6 +301,7 @@ class ModuleStreams:
         with input_stream_lifetime(self.owners, True):
             pass
         self.owners.clear()
+        self.prepared.clear()
 
 
 def drain_stream_holds(*, wait=False):

@@ -75,6 +75,10 @@ class _Recompute:
         caller = torch.cuda.current_stream(self.state.device)
         stream = _get_module_stream(caller.device, self.state.name)
         stream.wait_event(self.state.ready)
+        if self.state.offloaded:
+            # H2D restoration runs before the checkpoint enters this replay context.
+            # Import the caller's restore readiness before this stream reads the inputs.
+            stream.wait_stream(caller)
         if self.state.backward_ready is not None:
             if not self.state.backward_ready.captured:
                 raise RuntimeError('The recompute readiness backend did not capture its launch point')
@@ -113,10 +117,11 @@ class _Recompute:
 
 
 class _State:
-    def __init__(self, name, inputs, device, backward_ready):
+    def __init__(self, name, inputs, device, backward_ready, offloaded=False):
         self.name, self.inputs, self.device = name, inputs, device
         self.ready = None
         self.forward_stream = None
+        self.offloaded = offloaded
         self.backward_ready = backward_ready
         self.replays = {}
         self.cleanup_tasks = set()
@@ -145,7 +150,7 @@ class _State:
             tensor.record_stream(caller)
 
 
-def contexts(name, inputs, *, backward_ready=None):
+def contexts(name, inputs, *, backward_ready=None, resident_inputs=None):
     devices = {tensor.device for tensor in _tensors(inputs) if tensor.device.type == 'cuda'}
     if not devices:
         return nullcontext(), nullcontext()
@@ -155,5 +160,8 @@ def contexts(name, inputs, *, backward_ready=None):
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('Checkpoint stream contexts do not support CUDA graph capture')
-    state = _State(name, inputs, device, backward_ready)
+    # Holding the forward activation here would defeat CPU offload. Its checkpoint
+    # adapter protects the actual restored operands on the replay stream instead.
+    state = _State(name, inputs if resident_inputs is None else resident_inputs, device,
+                   backward_ready, offloaded=resident_inputs is not None)
     return _Forward(state), _Recompute(state)

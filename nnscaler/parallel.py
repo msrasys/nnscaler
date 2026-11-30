@@ -253,6 +253,10 @@ class ComputeConfig:
     # Keep the deployed PAS behavior unless single-op checkpoints are selected.
     recompute_single_ops: bool = False
 
+    # Bound CPU submission ahead of completed CUDA backwards; zero is unlimited.
+    max_pending_backward_tasks: int = field(
+        default_factory=lambda: int(os.environ.get('NNSCALER_MAX_PENDING_BACKWARD_TASKS', '0')))
+
     def __post_init__(self):
         if type(self._trace_metadata_version) is not int or self._trace_metadata_version < 0:
             raise ValueError('_trace_metadata_version must be a nonnegative integer')
@@ -280,6 +284,10 @@ class ComputeConfig:
         super().__setattr__('release_pipeline_inputs', legacy_release if release_inputs is None else release_inputs)
         super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))
         super().__setattr__('multi_stream_ops', normalize_multi_stream_ops(self.multi_stream_ops))
+        if type(self.max_pending_backward_tasks) is not int or self.max_pending_backward_tasks < 0:
+            raise ValueError('max_pending_backward_tasks must be a nonnegative integer')
+        if self.max_pending_backward_tasks and self.use_fbw:
+            raise ValueError('max_pending_backward_tasks requires complete backward tasks, not use_fbw')
         if self.module_streams and self.use_zero > 1:
             raise ValueError('module_streams currently supports ZeRO 0/1 only')
         if self.multi_stream_ops and self.use_zero > 1:
@@ -448,6 +456,17 @@ class ComputeConfig:
         """
         return DeviceGroup().get_sync_group(self.plan_ngpus, self.runtime_ngpus)
 
+    def __setstate__(self, state):
+        # Legacy pickled objects have no instance value for these default_factory fields.
+        self.__dict__.update(module_streams=(), multi_stream_ops=(), max_pending_backward_tasks=0)
+        self.__dict__.update(state)
+
+    @classmethod
+    def from_checkpoint_dict(cls, config):
+        # Missing fields describe a checkpoint produced before these scheduling options.
+        # A current process's environment defaults are only for new compilations.
+        return cls(**{'module_streams': (), 'multi_stream_ops': (), 'max_pending_backward_tasks': 0, **config})
+
     @classmethod
     def safe_dump_to_file(cls, cfg: 'ComputeConfig', file: Union[str, Path]) -> None:
         """
@@ -491,10 +510,8 @@ class ComputeConfig:
                     # Loading a saved config must preserve the compiler ABI
                     # that actually produced its code. Normal construction
                     # intentionally normalizes user/YAML rules to today's ABI.
-                    cfg.setdefault('module_streams', ())
-                    cfg.setdefault('multi_stream_ops', ())
-                    result = cls(**cfg)
-                    for saved, rule in zip(cfg['module_streams'], result.module_streams):
+                    result = cls.from_checkpoint_dict(cfg)
+                    for saved, rule in zip(cfg.get('module_streams', ()), result.module_streams):
                         version = (saved.get('_codegen_version') if isinstance(saved, dict)
                                    else getattr(saved, '_codegen_version', None))
                         object.__setattr__(rule, '_codegen_version', version)
@@ -557,6 +574,7 @@ def _compile_flags(compute_config: ComputeConfig):
                                   or compute_config.recompute_single_ops),
         module_streams=compute_config.module_streams,
         multi_stream_ops=compute_config.multi_stream_ops,
+        max_pending_backward_tasks=compute_config.max_pending_backward_tasks,
     )
 
 
@@ -1808,7 +1826,7 @@ class OptimizerExtraState:
             for k, v in self.parallel_module_locs.items()
         }
         self.parallel_module_configs = {
-            k: ComputeConfig(**v) if isinstance(v, dict) else v
+            k: ComputeConfig.from_checkpoint_dict(v) if isinstance(v, dict) else v
             for k, v in self.parallel_module_configs.items()
         }
         if self.non_parallel_extra_state is not None and isinstance(self.non_parallel_extra_state, dict):
@@ -2271,8 +2289,13 @@ def build_optimizer(
 
     optimizer.step = types.MethodType(_patched_step, optimizer)
 
+    module_graphs_enabled = any(
+        rule.cuda_graph for pm in parallel_modules for rule in pm.compute_config.module_streams
+    )
+    module_graphs_prepared = False
     orig_zero_grad = optimizer.zero_grad
     def _patched_zero_grad(self, set_to_none: bool = True):
+        nonlocal module_graphs_prepared
         orig_zero_grad(set_to_none)
         for m in parallel_modules:
             m.zero_grad()
@@ -2290,6 +2313,9 @@ def build_optimizer(
                     else:
                         p.grad.requires_grad_(False)
                     p.grad.zero_()
+        if module_graphs_enabled and not module_graphs_prepared:
+            from nnscaler.runtime.module_graph import prepare_module_graphs
+            module_graphs_prepared = prepare_module_graphs(module, synchronize=True)
 
     optimizer.zero_grad = types.MethodType(_patched_zero_grad, optimizer)
 
