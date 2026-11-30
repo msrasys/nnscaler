@@ -1565,3 +1565,63 @@ def test_view_sub_op_of_partitioned_derived_dim():
     # a sub-op gets a shard of the dim, which is not 2 * b
     subs = algo.instantiate(idx=0, dim=0, num=2)
     assert [tuple(sub.output(0).shape) for sub in subs] == [(1, 4, 8), (1, 4, 8)]
+
+    class StaticNested(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return x.view(2, 4, 16)
+
+    # a shard of a constant dim keeps its constant shard length, so nested partitioning still works
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(StaticNested(), {'x': torch.randn(2, 8, 8)},
+                                 attr_savedir=tempdir, constant_folding=False)
+    sview = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.view'][0]
+    sub0 = sview.algorithm('dim').instantiate(idx=0, dim=1, num=2)[0]
+    assert str(sub0.anno) == 'a (b 2^) 8^ -> a b 16^'
+    assert sub0.algorithm('dim').satisfy(idx=0, dim=1, num=2)
+
+
+@replace_all_device_with('cpu')
+def test_container_object_preserves_item_tracks():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor, sizes: list, n: int):
+            s = list(x.shape)  # [b, 6, 8]
+            s[-1] = 4
+            t = tuple(s)
+            sub = s[:2]  # [b, 6]
+            dyn_sub = x.shape[n:]  # dynamic start -> positions can shift at runtime
+            p_pad = [0, 0, 0, 0]
+            p_pad[2] = x.size(0)
+            return (
+                torch.zeros(t),
+                torch.zeros(len(t)),
+                torch.zeros(t[2]),
+                torch.zeros(tuple(sizes)),
+                y.expand(sub),
+                torch.zeros(dyn_sub),
+                torch.nn.functional.pad(x, p_pad),
+            )
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            MyModule(),
+            {
+                'x': mark_dynamic(torch.randn(2, 6, 8), [0]),
+                'y': torch.randn(1, 6),
+                'sizes': [2, 4],
+                'n': 1,
+            },
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    x_dim0 = ir_graph.inputs()[0].dim_tracks[0].value_id
+    z_t, z_len, z_item, z_in, exp_sub, z_dyn, padded = ir_graph.outputs()
+    assert [dt.is_constant for dt in z_t.dim_tracks] == [False, True, True]
+    assert z_t.dim_tracks[0].value_id == x_dim0
+    assert z_len.dim_tracks[0].is_constant
+    assert z_item.dim_tracks[0].is_constant
+    assert [dt.is_constant for dt in z_in.dim_tracks] == [False, False]
+    assert [dt.is_constant for dt in exp_sub.dim_tracks] == [False, True]
+    assert exp_sub.dim_tracks[0].value_id == x_dim0
+    assert [dt.is_constant for dt in z_dyn.dim_tracks] == [False, False]
+    assert [dt.is_constant for dt in padded.dim_tracks] == [False, False, True]
+
