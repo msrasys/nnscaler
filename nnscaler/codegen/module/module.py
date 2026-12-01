@@ -641,7 +641,7 @@ class ModuleCodeGen(FuncEmission):
                 if self.share_scale_unit_code:
                     # the loader (`nnscaler.parallel._load_parallel_module_class`) assigns the
                     # rank, because this file serves every rank `r` with `r % plan_ngpus == device`
-                    cb.insert_body(f'rank = None  # shared by ranks {device} + k * {len(self.devices)}, assigned when loaded')
+                    cb.insert_body(f'rank = None  # shared by ranks {device} + k * {self.plan_ndevs}, assigned when loaded')
                 else:
                     cb.insert_body(f'rank = {device}')  # save rank in class level
                 cb.insert_body(f'world_size = {self.runtime_ndevs}')  # save world size in class level

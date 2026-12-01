@@ -1542,8 +1542,10 @@ def test_lookup_with_non_sinkable_default(tmp_path):
         tmp_path, NonSinkableDefaultLookupModule, 0, r"builtins.dict.get\(data_\d+, 'meta', \{'bias': sum_[\d_]+\}\)"
     )
     assert not _gencode_contains(tmp_path, NonSinkableDefaultLookupModule, 1, r"builtins.dict.get")
+    # the 2-device plan is shared by both scale units, so p2p ranks are shifted at runtime
     assert len(_gencode_contains(
-        tmp_path, NonSinkableDefaultLookupModule, 1, r"nnscaler.runtime.adapter.move_object\(\(\), src=0, dst=1\)"
+        tmp_path, NonSinkableDefaultLookupModule, 1,
+        r"nnscaler.runtime.adapter.move_object\(\(\), src=0 \+ self\.scale_unit_index \* 2, dst=1 \+ self\.scale_unit_index \* 2\)"
     )) == 2
 
 
