@@ -10,6 +10,7 @@ from pathlib import Path
 import inspect
 import sys
 import importlib
+import importlib.util
 import multiprocessing
 from dataclasses import dataclass, asdict, field, replace
 from contextlib import contextmanager
@@ -37,8 +38,11 @@ from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.graph.function.wrapnn import convert_to_wrapnn, wrapnn
 from nnscaler.graph.gener.gen import IRAdapterGener
 from nnscaler.graph.parser import FxModuleParser
+from nnscaler.graph.tracer.trace_strategy import (
+    has_meta_tensors, place_real_tensors_to_cpu, trace_strategy_class,
+)
 from nnscaler.graph.schedule.predefined import PredefinedSched
-from nnscaler.graph.schedule.schedplan import SchedulePlan
+from nnscaler.graph.schedule.schedplan import ScheduleAction, SchedulePlan
 
 from nnscaler.ir.cten import IRObject, IRTensor, IR
 from nnscaler.ir.operator import IRBpOperation, IRDataOperation
@@ -49,7 +53,7 @@ from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamBucketConfig
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.runtime.checkpoint import align_state_dict_names, load_from_rank_state_dicts, slice_tensor  # re-exported by nnscaler, except slice_tensor
 from nnscaler.runtime.initialization import (
-    create_init_module, create_shard_init_weights,
+    create_init_module, create_shard_init_weights, DeferredInitialization,
 )
 from nnscaler.runtime.gnorm import calcuate_gnorm, clip_grads
 from nnscaler.runtime.module import (
@@ -90,6 +94,34 @@ for k, v in PredefinedSched.__dict__.items():
     if isinstance(v, staticmethod) and k.startswith(_PREDEFINE_SCHED_NAME_PREFIX):
         _PREDEFINE_SCHEDS[k[len(_PREDEFINE_SCHED_NAME_PREFIX):]] = getattr(PredefinedSched, k)  # be compatible with python 3.8
 
+# ZeRO-3 gathers a parameter with backward hooks on the activations right before the op's backward
+# and evicts it again as soon as the input gradient of that op has been produced.
+# Both hooks fire while the input backward runs, so a deferred weight backward
+# only sees the local shard of the parameter and cannot accumulate the full dW.
+# Reject every FBW form (the use_fbw flag and explicit I/W schedule actions) until
+# the weight backward can re-gather parameters by itself.
+_ZERO3_FBW_UNSUPPORTED = (
+    "FBW schedules (use_fbw or explicit input/weight backward actions) "
+    "are not supported with ZeRO-3: parameters are evicted during the input backward."
+)
+
+
+def _check_zero3_schedule(graph: IRGraph, compute_config: 'ComputeConfig') -> None:
+    """Reject bound schedules with explicit I/W actions under ZeRO-3.
+
+    A policy may bind a plan by constructing `SchedulePlan(graph, ...)` itself,
+    so this runs on whatever the policy returned rather than only on
+    `apply_pipeline_scheduler`.
+    """
+    if compute_config.use_zero <= 1 or graph.sched is None:
+        return
+    plans = graph.sched.values() if isinstance(graph.sched, dict) else [graph.sched]
+    split_actions = (ScheduleAction.BACKWARD_INPUT, ScheduleAction.BACKWARD_WEIGHT)
+    for plan in plans:
+        if any(block.action in split_actions for block in plan.all_blocks()):
+            raise ValueError(_ZERO3_FBW_UNSUPPORTED)
+
+
 _PREDEFINED_POLICIES: Dict[str, Callable[[IRGraph, 'ComputeConfig'], IRGraph]] = {}
 _PREDEFINED_POLICIES_NAME_PREFIX = 'pas_'
 for k, v in policies.__dict__.items():
@@ -104,9 +136,12 @@ class ParamInitStrategy:
     'file'     : load parameters from fullmodel.pt
     'full'     : initialize a full original model and copy its local parameter slices.
                  Save non-persistent buffers to npbuffer.pt for resume without reconstruction.
+                 The initialization is done on CPU to ensure consistency across devices.
     'shard'    : use the original module's `__shard__init__(attr_meta_map)` method
                  when defined, otherwise capture construction via `TorchDispatchMode`
-                 and replay required tensors on CPU to produce local slices.
+                 and replay required tensors on GPU to produce local slices.
+                 The only strategy that accepts a module constructed on the meta device
+                 (traced with trace_strategy='meta').
     """
     FILE = 'file'
     FULL = 'full'
@@ -121,7 +156,8 @@ class ComputeConfig:
     # whether to fold constant when generating code
     constant_folding: bool = False
 
-    # how to execute the functions during trace
+    # how to execute the functions during trace.
+    # 'meta' requires param_init_strategy='shard': the model is not materialized at compile time.
     trace_strategy: str = 'cuda_run_cpu_offload'
 
     # Only support 0/1/3 for now
@@ -159,10 +195,17 @@ class ComputeConfig:
     # whether to use FBW schedules or FB schedules. Default is False (FB schedules).
     # only effective when `use_end2end` is True and `inference_only` is False.
     # Only useful for pipeline training with multi-stream scheduling or `use_async_common` is True.
+    # This flag is not necessary when you explicitly use FBW-aware schedulers (e.g. zero_bubble).
+    # Not supported together with ZeRO-3.
     use_fbw: bool = False
     # whether to use async communication for cross-stage collective operations.
     # This option only works for pipeline.
     use_async_comm: bool = False
+    # whether to free a pipeline stage output's storage once it has been sent to the
+    # next stage. The tensor stays alive only as a backward root, so this saves one
+    # boundary activation per in-flight micro-batch.
+    # This option only works for pipeline.
+    pipeline_deallocate_outputs: bool = True
 
     # whether to use async reducer
     # if True, the gradient all-reduce will be async,
@@ -230,6 +273,12 @@ class ComputeConfig:
         strategies = (ParamInitStrategy.FILE, ParamInitStrategy.FULL, ParamInitStrategy.SHARD)
         if self.param_init_strategy not in strategies:
             raise ValueError(f"param_init_strategy must be one of {strategies}.")
+        trace_strategy_class(self.trace_strategy)
+        if self.trace_strategy == 'meta' and self.param_init_strategy != ParamInitStrategy.SHARD:
+            raise ValueError(
+                "trace_strategy='meta' requires param_init_strategy='shard': the model is not materialized "
+                "at compile time, so there are no weights to save for 'file' or 'full'."
+            )
         if type(self.param_init_seed) is not int or not 0 <= self.param_init_seed < 2 ** 32:
             raise ValueError("param_init_seed must be an integer in [0, 2**32).")
         if self.plan_ngpus <= 0:
@@ -285,6 +334,8 @@ class ComputeConfig:
                 raise ValueError("use_fbw is only supported in end2end mode.")
             if self.inference_only:
                 raise ValueError("use_fbw is not supported in inference mode.")
+            if self.use_zero > 1:
+                raise ValueError(_ZERO3_FBW_UNSUPPORTED)
 
     def apply_pipeline_scheduler(
             self,
@@ -415,10 +466,9 @@ class ComputeConfig:
         # create all groups
         plan_ngpus = self.plan_ngpus
         runtime_ngpus = self.runtime_ngpus
-        for i in range(plan_ngpus):
-            DeviceGroup().get_group(
-                list(range(i, runtime_ngpus, plan_ngpus))
-            )
+        DeviceGroup().get_groups([
+            list(range(i, runtime_ngpus, plan_ngpus)) for i in range(plan_ngpus)
+        ])
         rank_list = list(range(rank % plan_ngpus, runtime_ngpus, plan_ngpus))
         return rank_list, DeviceGroup().get_group(rank_list)
 
@@ -488,6 +538,7 @@ def _compile_flags(compute_config: ComputeConfig):
         async_reducer=compute_config.use_async_reducer, reducer_op='sum',
         max_reducer_bucket=compute_config.max_bucket_size_bytes,
         async_comm=compute_config.use_async_comm,
+        pipeline_deallocate_outputs=compute_config.pipeline_deallocate_outputs,
         use_zero=compute_config.use_zero,
         zero_ngroups=compute_config.zero_ngroups,
         zero_use_reduce_scatter=compute_config.zero_use_reduce_scatter,
@@ -738,8 +789,14 @@ def _prepare_and_check_reusable(
 
     if reuse == ReuseType.MATCH or reuse == ReuseType.MOO:
         # check if the module is already generated
-        expected_output_files = [outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.runtime_ngpus)]
-        expected_output_files.extend(trace_meta_files)
+        # The code is complete either as one file per runtime rank, or as one file per plan device
+        # shared by all scale units (see `_gencode`).
+        existing_gencode_files = set(outdir.glob(f'{_GENCODE_FILE_PREFIX}[0-9]*.py'))
+        is_gencode_complete = existing_gencode_files in (
+            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.runtime_ngpus)},
+            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.plan_ngpus)},
+        )
+        expected_output_files = list(trace_meta_files)
         expected_output_files.append(config_file)
         expected_output_files.append(outdir / _GRAPH_DUMP_FILE)
         expected_output_files.append(outdir / _FORWARD_ARGS_DUMP_FILE)
@@ -777,8 +834,9 @@ def _prepare_and_check_reusable(
 
         if existing_output_files:
             if is_config_match \
+                and is_gencode_complete \
                 and all([output_file.exists() for output_file in expected_output_files]) \
-                and len(existing_output_files) == len(expected_output_files) \
+                and len(existing_output_files) == len(expected_output_files) + len(existing_gencode_files) \
                 and _has_attr_map_file():
                 reusable = True  # everything is matched.
             elif is_config_match \
@@ -844,7 +902,8 @@ def _gen_graph(
     IDGenerator().clear()
     disable_global_graph()
 
-    module.cpu()
+    # only move real parameters to CPU, meta parameters remain as they are
+    place_real_tensors_to_cpu(module)
     forward_args_default = _get_arg_default_values(module.forward)
     for v in forward_args_default.values():
         if v is not inspect.Parameter.empty and not isinstance(v, (int, str, float, bool, type(None))):
@@ -940,9 +999,8 @@ _gen_rank_code_worker_args: Optional[_GenRankCodeArgs] = None
 
 def _init_gen_rank_code_worker(dilled_codegen: bytes) -> None:
     global _gen_rank_code_worker_args
-    # IRObjects back-reference their owning cells, making large graph pickle traversals deep.
     with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-        _gen_rank_code_worker_args = dill.loads(dilled_codegen)
+        _gen_rank_code_worker_args = IR.loads(dilled_codegen)
 
 
 def _gen_rank_code_worker(
@@ -1012,10 +1070,24 @@ def _gencode(
                     # it should only have 1 `self` parameter
                     if len(inspect.signature(module_or_module_class.__init__).parameters) > 1:
                         raise ValueError("Module class __init__ should be parameter-free.")
-                module = create_init_module(
-                    module_or_module_class, module_fn, module_dtype,
-                    seed=compute_config.param_init_seed,
-                )
+                if compute_config.trace_strategy == 'meta':
+                    # Capture the construction instead of running it: parameters and buffers come out
+                    # as meta tensors, so tracing never materializes the full model. Shard initialization
+                    # (required by the meta strategy) replays the same construction per rank at runtime,
+                    # so the concrete values are not needed here. The capture replays the few constructor
+                    # operations that need real data on cpu, the device the tracing stage constructs on,
+                    # so compilation works without a GPU.
+                    with DeferredInitialization(device='cpu'):
+                        module = create_init_module(
+                            module_or_module_class, module_fn, module_dtype,
+                            seed=compute_config.param_init_seed,
+                        )
+                else:
+                    with torch.device('cpu'):
+                        module = create_init_module(
+                            module_or_module_class, module_fn, module_dtype,
+                            seed=compute_config.param_init_seed,
+                        )
             except Exception as e:
                 raise RuntimeError(f"Error when creating module instance.") from e
         else:
@@ -1025,6 +1097,20 @@ def _gencode(
 
         if any(isinstance(m, CubeModule) for m in module.modules()):
             raise RuntimeError('Parallel modules can not be nested.')
+
+        if has_meta_tensors(module):
+            if not is_module_class:
+                # a supplied instance is the weight source at runtime; a meta instance has no values
+                raise ValueError(
+                    "A module instance on the meta device has no weight values. Pass the module class "
+                    "(or module_fn) so it is constructed under capture, or an instance with real weights."
+                )
+            # only the meta trace strategy can execute a meta module (and it implies shard initialization,
+            # the only one that needs no weight values at compile time, see ComputeConfig)
+            if compute_config.trace_strategy != 'meta':
+                raise ValueError(
+                    f"A module on the meta device requires trace_strategy='meta', got {compute_config.trace_strategy!r}."
+                )
 
         # save origin module metadata
         meta_info = OriginModuleMetadata(
@@ -1061,6 +1147,7 @@ def _gencode(
     graph = pas_policy(graph, compute_config)
     if not isinstance(graph, IRGraph):
         raise RuntimeError("Expected policy return IRGraph")
+    _check_zero3_schedule(graph, compute_config)
 
     # check assignment
     for node in graph.nodes(flatten=True):
@@ -1107,9 +1194,29 @@ def _gencode(
     repr_execplan = first(execplan.values()) if isinstance(execplan, dict) else execplan
 
     # code generation
-    assert len(repr_execplan.graph.device) == compute_config.plan_ngpus, f"{repr_execplan.graph.device}"
+    if compute_config.use_end2end and len(repr_execplan.graph.device) != compute_config.plan_ngpus:
+        raise ValueError("End-to-end schedules require all plan ranks to be active")
 
-    mgener = ModuleCodeGen(repr_execplan, compute_config.runtime_ngpus)
+    # Ranks at the same position of different scale units run the same code up to a rank
+    # offset, so one file is generated per plan device and shared by all scale units
+    # (`_load_parallel_module_class` maps a rank to its file), unless the graph uses a
+    # legacy `emit_fn` that hard-codes runtime ranks.
+    legacy_signatures = graph.legacy_emit_signatures()
+    share_scale_unit_code = not legacy_signatures
+    if legacy_signatures:
+        logger.warning(
+            f"Operators {legacy_signatures} are registered with an emit_fn of the legacy signature "
+            f"(node, args, kwargs, runtime_devid, plan_ndevs, runtime_ndevs), which hard-codes runtime ranks. "
+            f"Module code will be generated for each of the {compute_config.runtime_ngpus} ranks instead of "
+            f"being shared across scale units. Switch the emit_fn to (node, args, kwargs, ctx: EmitContext) "
+            f"to speed up code generation."
+        )
+    mgener = ModuleCodeGen(
+        repr_execplan, compute_config.runtime_ngpus,
+        plan_ndevs=compute_config.plan_ngpus,
+        share_scale_unit_code=share_scale_unit_code,
+    )
+    gen_ngpus = compute_config.plan_ngpus if share_scale_unit_code else compute_config.runtime_ngpus
     sgener = None
     attr_merged_meta_map = {}
     if compute_config.use_end2end:
@@ -1133,18 +1240,16 @@ def _gencode(
     codegen_args = (mgener, sgener, compute_config, forward_args, compile_flags)
     rank_args = [
         (rank, str(outdir / _GENCODE_FILE_TEMPLATE.format(rank)))
-        for rank in range(compute_config.runtime_ngpus)
+        for rank in range(gen_ngpus)
     ]
-    if max_workers == 1 or compute_config.runtime_ngpus == 1:
+    if max_workers == 1 or gen_ngpus == 1:
         rank_results = [_gen_rank_code(*codegen_args, *rank_arg) for rank_arg in rank_args]
     else:
         # pickle doesn't work for graph/codegen objects, so use dill for worker payloads.
         # ExecutePlan is too complex. default recursion limit is too low for dill to serialize it.
-        # To further reduce the serialization overhead,
-        # we use a custom pickling context that removes `_cell` from IRObject's state.
-        # TODO: Currently it looks safe, but should we restore `_cell`(using similar approach as IRGraph.from_dill) after unpickling
-        with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True), graph.no_cell_pickle_context():
-            dilled_codegen = dill.dumps(codegen_args)
+        # Codegen reads `IRObject.device`, which comes from `IRObject.cell`, so the cells are kept.
+        with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
+            dilled_codegen = IR.dumps(codegen_args)
         # Avoid inheriting parent CUDA/PyTorch runtime state through fork.
         mp_context = multiprocessing.get_context('spawn')
         with ProcessPoolExecutor(
@@ -1161,7 +1266,7 @@ def _gencode(
 
     attr_merged_meta_map.update(rank_results)
 
-    for rank in range(compute_config.plan_ngpus, compute_config.runtime_ngpus):
+    for rank in range(compute_config.plan_ngpus, gen_ngpus):
         assert attr_merged_meta_map[rank] == attr_merged_meta_map[rank % compute_config.plan_ngpus], \
             f"Rank {rank} and rank {rank % compute_config.plan_ngpus} " \
             f"should have the same attribute map, " \
@@ -1179,6 +1284,7 @@ def _load_parallel_module_class(
     gen_savedir: Union[str, Path] = './.nnscaler',
     instance_name: Optional[str] = None,
     rank: Optional[int] = None,
+    compute_config: Optional[ComputeConfig] = None,
 ) -> Type[ParallelModule]:
     """
     Load the generated parallel module class, with train_step and infer_step assigned as member function..
@@ -1193,15 +1299,55 @@ def _load_parallel_module_class(
         rank (Optional[int]): the rank of the module. If it is None, will get the rank from torch.distributed.get_rank().
             This option is only useful for debugging or writing pre/post-processing tools.
             when you need to load the generated module in a non-torchrun environment.
+        compute_config (Optional[ComputeConfig]): the compute config the module was generated with.
+            If it is None, will load it from the generated directory.
     Returns:
         Type[ParallelModule]: the generated module class
     """
     rank = torch.distributed.get_rank() if rank is None else rank
-    namespace, _ = _prepare_namespace(gen_savedir, module_class, instance_name)
-    gen_imported = importlib.import_module(
-        f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
-    )
+    namespace, outdir = _prepare_namespace(gen_savedir, module_class, instance_name)
+    module_name = f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
+    if (outdir / _GENCODE_FILE_TEMPLATE.format(rank)).exists():
+        gen_imported = importlib.import_module(module_name)
+    else:
+        # The code is shared by all scale units: rank `r` runs the file of plan device
+        # `r % plan_ngpus`. It is loaded under the rank's own module name so that every
+        # rank gets a distinct class (several ranks may be loaded in one process, e.g. in tests).
+        gen_imported = sys.modules.get(module_name)
+        if gen_imported is None:
+            if compute_config is None:
+                compute_config = ComputeConfig.safe_load_from_file(
+                    outdir / ParallelModule.COMPUTE_CONFIG_FILE, return_none_on_error=False
+                )
+            shared_file = outdir / _GENCODE_FILE_TEMPLATE.format(rank % compute_config.plan_ngpus)
+            if not shared_file.is_file():
+                raise FileNotFoundError(f"Generated code for rank {rank} is not found in {outdir}")
+            spec = importlib.util.spec_from_file_location(module_name, shared_file)
+            gen_imported = importlib.util.module_from_spec(spec)
+            # Mock the module name in sys.modules
+            # So every rank gets a distinct module in sys.modules,
+            # even if they share the same file.
+            sys.modules[module_name] = gen_imported
+            try:
+                spec.loader.exec_module(gen_imported)
+            except BaseException:
+                # like the import machinery, don't leave a half-initialized module behind
+                sys.modules.pop(module_name, None)
+                raise
+        # A shared file leaves `rank` as None.
+        # A file that bakes in another rank belongs to an incomplete per-rank layout
+        # (e.g. some files were removed by hand), and its hard-coded communication ranks
+        # would be wrong for this rank.
+        baked_rank = gen_imported.GenModel.rank
+        if baked_rank is not None and baked_rank != rank:
+            sys.modules.pop(module_name, None)
+            raise RuntimeError(
+                f"Generated code in {outdir} is incomplete: rank {rank} would run the code generated "
+                f"for rank {baked_rank}. Please regenerate it with reuse='override'."
+            )
+
     parallel_module_class = gen_imported.GenModel
+    parallel_module_class.rank = rank
     # rewrite class name and module name
     parallel_module_class.__name__ = module_class.__name__
     parallel_module_class.__qualname__ = module_class.__qualname__
@@ -1252,6 +1398,8 @@ def parallelize(
     if the input is a module object.
     * The module object will be copied to cpu to handle possible insufficient gpu memory.
     * The training flag will be the same as the original module
+    * The generated module's parameters and buffers are constructed directly on the current CUDA
+      device, even when build_module_buckets is false. Tracing retains its configured device.
 
     This function can be used to convert both module object and module class to parallel module or parallel module class.
     Among key-value arguments,
@@ -1481,6 +1629,7 @@ def parallelize(
             module_class,
             gen_savedir=gen_savedir,
             instance_name=instance_name,
+            compute_config=compute_config,
         )
         parallel_module_class._shard_init_fn = None
         parallel_module_class._init_module_fn = None
@@ -1502,7 +1651,8 @@ def parallelize(
             )
             if compute_config.param_init_strategy != ParamInitStrategy.FILE and module_dtype is not None:
                 module_or_module_class.to(dtype=module_dtype)
-            parallel_module = parallel_module_class(init_module_params, build_module_buckets, **init_kwargs)
+            with torch.device('cuda'):
+                parallel_module = parallel_module_class(init_module_params, build_module_buckets, **init_kwargs)
             parallel_module.train(module_or_module_class.training)  # set training state to the same as original module
             return parallel_module
 
@@ -1694,7 +1844,13 @@ _NON_PARALLEL_MODULE_ATTR_NAME = '_nnscaler_non_parallel_module_'
 _SYNC_GRAD_REQUIRED_ATTR = '_nnscaler_sync_grad_required'
 
 
-def _mark_sync_grad_required(module: torch.nn.Module, inputs, output) -> None:
+def _mark_sync_grad_required(module: torch.nn.Module, *_) -> None:
+    """Record that ``module`` ran a training step and its grads await sync.
+
+    Used as a forward hook on a mixed root module, and called directly by
+    ``mixin_module`` for a root whose custom ``train_step`` never runs the
+    root forward.
+    """
     if module.training:
         setattr(module, _SYNC_GRAD_REQUIRED_ATTR, True)
 
@@ -1790,10 +1946,6 @@ def build_optimizer(
     if isinstance(module, CubeModule) and not isinstance(module, ParallelModule):
         raise RuntimeError("Old style CubeModule is not supported")
 
-    # only the root module can be end2end module.
-    if any(m != module and isinstance(m, ParallelModule) and  m.compute_config.use_end2end for m in module.modules()):
-        raise RuntimeError("End2End module cannot be nested in another module")
-
     is_hybrid = getattr(optimizer_fn, 'is_hybrid', False)
     if is_hybrid and param_clss_fn is None:
         raise ValueError("param_clss_fn must be provided when using hybrid optimizer")
@@ -1816,13 +1968,23 @@ def build_optimizer(
                 non_parallel_parameters_dict[param] = None
     non_parallel_parameters = list(non_parallel_parameters_dict.keys())
 
+    # The locations index the merged optimizer state, which follows `module.parameters()` order
+    # but holds only trainable non-parallel parameters,
+    # and gives each ParallelModule all of its original parameters however many it holds locally.
+    # Local indices would differ across ranks (e.g. on inactive plan ranks)
+    # and frozen parameters would shift later states out of range.
     non_parallel_parameter_locs: Dict[torch.nn.Parameter, int] = {}
-    for idx, p in enumerate(module.parameters()):
-        # the order of parameters in module.parameters() is the same
-        # with the order of parameters in optimizer.param_groups[0]['params']
-        # NOTE: the parameter dedup is done in `module.parameters()`
-        if p in non_parallel_parameters_dict:
-            non_parallel_parameter_locs[p] = idx
+    idx = 0
+    for m in module.modules():
+        if isinstance(m, ParallelModule):
+            idx += len(m.origin_module_metadata.origin_param_names)
+            continue
+        for p in m.parameters(recurse=False):
+            # `non_parallel_parameters_dict` only holds trainable parameters,
+            # so frozen parameters take no location and do not advance `idx`.
+            if p in non_parallel_parameters_dict and p not in non_parallel_parameter_locs:
+                non_parallel_parameter_locs[p] = idx
+                idx += 1
 
     param_original_names = {}
     for n, p in module.named_parameters():
@@ -1923,53 +2085,41 @@ def build_optimizer(
     }
 
     def _local_parameters(module: torch.nn.Module):
-        pm_suffix = "_PARALLEL_MODULE_PARAM_SUFFIX"
-        def _p_gen(m: torch.nn.Module) -> list[tuple[str, torch.nn.Parameter]]:
+        offset = 0
+        seen = set()
+        for name, m in module.named_modules():
             if isinstance(m, ParallelModule):
-                return [
-                    (pm_suffix, p)  # (pm_suffix, p) to meet _named_members requirement
-                    for p in (
-                        m.parameters_for_optimizer() if m.compute_config.use_zero
-                        else m.parameters() # `ParallelModule.merge_partial_states` supports parameters_for_optimizer() only in zero mode
-                    )
-                    if p is not None and p.requires_grad
-                ]
-            if not non_parallel_module_use_zero:
-                return [
-                    (name, p)
-                    for name, p in m._parameters.items()
-                    if p is not None and p.requires_grad
-                ]
-            # will handle non-parallel parameters with reducer later
-            return []
-
-        gen = module._named_members(_p_gen)
-
-        for idx, (name, param) in enumerate(gen):
-            if name.endswith(pm_suffix):  # is a parameter of ParallelModule
-                # -1 for removing the dot
-                # please note when the whole module is a ParallelModule,
-                # the name will be empty after removing the suffix
-                name = name[:-len(pm_suffix) - 1]
-                if name not in opt_module_locs:
-                    opt_module_locs[name] = ModuleParameterLocation(idx, 1)
-                else:
-                    opt_module_locs[name].count += 1
-            yield param
-
-        if not opt_module_locs:
-            raise RuntimeError(
-                "No parameter found from ParallelModule for optimizer. Please make sure the module contains parameters and they require grad."
-            )
+                params = m.parameters_for_optimizer() if m.compute_config.use_zero else m.parameters()
+            elif not non_parallel_module_use_zero:
+                params = m._parameters.values()
+            else:
+                continue  # non-parallel parameters are handled by the reducer below
+            start = offset
+            for param in params:
+                if param is not None and param.requires_grad and param not in seen:
+                    seen.add(param)
+                    offset += 1
+                    yield param
+            if isinstance(m, ParallelModule):
+                # A zero-length location still consumes the module's original parameters
+                # in a merged checkpoint, but consumes no local optimizer slots.
+                opt_module_locs[name] = ModuleParameterLocation(start, offset - start)
 
         if non_parallel_module_use_zero:
-            for param in non_parallel_module_reducer.parameters_for_optimizer():
-                yield param
-            opt_module_locs[_NON_PARALLEL_MODULE_ATTR_NAME] = ModuleParameterLocation(
-                idx + 1,
-                len(non_parallel_module_reducer.parameters_for_optimizer())
-            )
+            npp_params = non_parallel_module_reducer.parameters_for_optimizer()
+            yield from npp_params
+            opt_module_locs[_NON_PARALLEL_MODULE_ATTR_NAME] = ModuleParameterLocation(offset, len(npp_params))
             opt_module_configs[_NON_PARALLEL_MODULE_ATTR_NAME] = non_parallel_module_reducer_config
+            offset += len(npp_params)
+
+        # A rank where every ParallelModule is inactive and no other parameter is trainable
+        # would otherwise fail inside the optimizer with an opaque empty-parameter-list error.
+        if offset == 0:
+            raise RuntimeError(
+                f"No trainable parameter found for optimizer on rank {torch.distributed.get_rank()}. "
+                "Please make sure the module contains parameters that require grad on every rank; "
+                "a rank where all ParallelModules are inactive needs at least one other trainable parameter."
+            )
 
     if is_hybrid:
         optimizer = optimizer_fn(_local_parameters(module),
@@ -2388,13 +2538,12 @@ def merge_state_dicts(
         optimizer_state_dicts = _sort_state_dicts(optimizer_state_dicts)
         opt_extra_states, opt_state_dicts, ret_opt_state_dict = _get_optimizer_state_dict_info(optimizer_state_dicts)
         # the new optimizer state dict for ParallelModules
-        # key: the parallel module location in the optimizer state
+        # key: the module prefix (multiple empty local shards can have the same location)
         # value: A tuple of
         #    0. the new state values for the parallel module
         #    (index is the parameter index in parallel module)
-        #    1. the module prefix
-        #    2. the original parameter names (OriginModuleMetadata.origin_param_names)
-        opt_new_pm_states: Dict[ModuleParameterLocation, Tuple[Dict[int, Any], str, List[str]]] = {}
+        #    1. the original parameter names (OriginModuleMetadata.origin_param_names)
+        opt_new_pm_states: Dict[str, Tuple[Dict[int, Any], List[str]]] = {}
     else:
         opt_extra_states, opt_state_dicts, ret_opt_state_dict, opt_new_pm_states = None, None, None, None
 
@@ -2442,21 +2591,18 @@ def merge_state_dicts(
 
         # merge back opt state dict
         if opt_state_dicts is not None:
-            opt_module_locs = [opt_extra_states[i].parallel_module_locs[module_prefix] for i in range(len(opt_extra_states))]
+            opt_new_pm_states[module_prefix] = (merged_opt_state_dict['state'], extra_states[0].origin_param_names)
 
-            # We can't assume all ranks have the same opt_module_locs (offset and count)
-            # when we use pipeline parallelism, different ranks may have different opt_module_locs
-            # fortunately, we can use the location information from any rank to do the merging in following
-            # here we always use the location information from rank 0
-            # for i in range(1, len(opt_module_locs)):
-            #     assert opt_module_locs[i] == opt_module_locs[0]
-            opt_new_pm_states[opt_module_locs[0]] = (merged_opt_state_dict['state'], module_prefix, extra_states[0].origin_param_names)
-
-    if opt_new_pm_states:
+    # `opt_new_pm_states` can be empty even with optimizer states to merge,
+    # when no parallel module saves tensors but other layers are trainable.
+    if optimizer_state_dicts is not None:
         pm_orig_param_names: Dict[str, List[str]] = {}
+        # all original parameter names of every parallel module, including those that save no tensors
+        pm_all_orig_param_names: Dict[str, List[str]] = {}
         for k, extra_states in pm_extra_states.items():
             module_prefix = '.'.join(k)
             pm_orig_param_names[module_prefix] = ParallelModule.get_origin_parameter_names([e.param_area_map for e in extra_states])
+            pm_all_orig_param_names[module_prefix] = extra_states[0].origin_param_names
 
         # add non-parallel parameters state dict to opt_new_pm_states
         if _NON_PARALLEL_MODULE_ATTR_NAME in opt_state_dicts:
@@ -2475,11 +2621,8 @@ def merge_state_dicts(
                 ],
             )
 
-            opt_new_pm_states[
-                opt_extra_states[0].parallel_module_locs[_NON_PARALLEL_MODULE_ATTR_NAME]
-            ] = (
+            opt_new_pm_states[_NON_PARALLEL_MODULE_ATTR_NAME] = (
                 npp_merged_opt_state_dict['state'],
-                _NON_PARALLEL_MODULE_ATTR_NAME,
                 opt_extra_states[0].non_parallel_extra_state.origin_param_names,
             )
 
@@ -2493,16 +2636,17 @@ def merge_state_dicts(
         # as said previously, the merge will be based on rank0's data
         orig_states: Dict[int, Any] = optimizer_state_dicts[0]['state']
         ret_states: Dict[int, Any] = {}  # see `_get_optimizer_state_dict_info` for the value structure.
-        sorted_pm_locs = sorted(opt_new_pm_states.keys(), key=lambda x: x.offset)
+        # At a shared offset, preserve the optimizer's module traversal order.
+        sorted_pm_locs = sorted(opt_extra_states[0].parallel_module_locs.items(), key=lambda item: item[1].offset)
         assert len(optimizer_state_dicts[0]['param_groups']) == 1
         orig_effective_state_len = len(optimizer_state_dicts[0]['param_groups'][0]['params'])
         orig_cur_index = 0        # index of orig_states
         ret_states_cur_index = 0  # index of ret_state_dict
         sorted_pm_locs_cur_index = 0 # index of sorted_pm_locs
-        while orig_cur_index < orig_effective_state_len:
+        while orig_cur_index < orig_effective_state_len or sorted_pm_locs_cur_index < len(sorted_pm_locs):
             if (
                 sorted_pm_locs_cur_index >= len(sorted_pm_locs)  # after all parallel module parameters
-                or orig_cur_index < sorted_pm_locs[sorted_pm_locs_cur_index].offset  # not in the range of current parallel module
+                or orig_cur_index < sorted_pm_locs[sorted_pm_locs_cur_index][1].offset
             ):
                 # non parallel module paramters
                 if orig_cur_index in orig_states:
@@ -2511,8 +2655,13 @@ def merge_state_dicts(
                 ret_states_cur_index += 1
             else:
                 # parallel module parameters
-                pm_loc = sorted_pm_locs[sorted_pm_locs_cur_index]
-                state, module_prefix, orignal_param_names = opt_new_pm_states[pm_loc]
+                module_prefix, pm_loc = sorted_pm_locs[sorted_pm_locs_cur_index]
+                if module_prefix in opt_new_pm_states:
+                    state, orignal_param_names = opt_new_pm_states[module_prefix]
+                else:
+                    # A module that saves no tensors (no parameters, or only unused ones) has no states to merge,
+                    # but still occupies its original parameters in the merged layout, as loading expects.
+                    state, orignal_param_names = {}, pm_all_orig_param_names[module_prefix]
                 named_state = {}  #  the state dict with named keys
                 for i, v in state.items():
                     named_state[pm_orig_param_names[module_prefix][i]] = v
@@ -3077,6 +3226,13 @@ def _broadcast_gen_files(
     # get file list
     if curr_rank != 0:
         files = sent_obj[0]
+        # Code files of an earlier generation that are not regenerated this time (e.g. the
+        # per-rank files replaced by a shared layout) stay on the other nodes, where nothing
+        # cleans the directory, and `_load_parallel_module_class` would pick them up.
+        if any(f.endswith('.py') for f in files):
+            for stale in outdir.glob(f'{_GENCODE_FILE_PREFIX}[0-9]*.py'):
+                if stale.name not in files:
+                    stale.unlink(missing_ok=True)
 
     logger.info(f'File list broadcasted ({len(files)} in total).')
 
@@ -3266,13 +3422,15 @@ def load_deduped_state_dict(
                     local_name2ranks[key].append(rank)
 
         # create process groups for broadcasting
+        broadcast_groups = []
         for key, ranks in local_name2ranks.items():
             if len(ranks) <= 1:
                 continue
             # should have sorted.
             ranks.sort()
             logger.debug(f'At rank {cur_rank}, create groups for ranks: {ranks}.')
-            DeviceGroup().get_group(ranks)
+            broadcast_groups.append(ranks)
+        DeviceGroup().get_groups(broadcast_groups)
 
         torch.distributed.barrier()
 
@@ -3353,7 +3511,8 @@ def load_deduped_state_dict(
         # but insert to 0 feels better
         # the dedup size for non-parallel module is 1
         if non_parallel_module_locs:
-            opt_broadcast_groups.insert(0, (list(non_parallel_module_locs), 1))
+            # sorted, so that the list follows the same parameter order on every rank
+            opt_broadcast_groups.insert(0, (sorted(non_parallel_module_locs), 1))
 
         for bg in opt_broadcast_groups:
             _broadcast_opt_state(optimizer_state_dict, *bg)
@@ -3364,21 +3523,37 @@ def load_deduped_state_dict(
 
 
 def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List[int], dedup_group_size: int):
+    """
+    Broadcast optimizer states inside each stride group.
+
+    `state_indexes` are local optimizer indices, in the same parameter order on every rank of the group.
+    The local indices of a parameter can differ across ranks
+    (e.g. non-parallel parameters after a module that is inactive on some ranks),
+    so states are matched by their position in `state_indexes`.
+    """
+    # Group creation is world-wide when the stride groups are not cached yet
+    # (e.g. ZeRO cross groups at plan ranks where a module is inactive),
+    # so every rank must take part before skipping empty shards.
+    broadcast_group = setup_stride_broadcast_group(dedup_group_size)
     if not state_indexes:
+        # A module that is inactive on this rank has no local optimizer states,
+        # but the trailing barrier is world-wide,
+        # so skipping it would pair later barriers with the wrong peers and hang.
+        torch.distributed.barrier()
         return
 
     rank = torch.distributed.get_rank()
-    broadcast_group = setup_stride_broadcast_group(dedup_group_size)
     src_rank, curr_parallel_group, curr_parallel_group_ranks = broadcast_group.src_rank, broadcast_group.group, broadcast_group.ranks
 
     logger.info(f'Rank-{rank} is broadcasting optimizer states to ranks {curr_parallel_group_ranks}, broadcast source: {src_rank}...')
 
-    # broadcast param groups and state keys/shapes/dtypes via broadcast_object_list
+    # broadcast state keys/shapes/dtypes via broadcast_object_list,
+    # keyed by the position in `state_indexes`
     if rank == src_rank:
         state_info = {}
-        for idx in state_indexes:
+        for pos, idx in enumerate(state_indexes):
             if idx in optimizer_state_dict['state']:
-                state_info[idx] = {
+                state_info[pos] = {
                     key: (value.shape, value.dtype)
                     for key, value in optimizer_state_dict['state'][idx].items()
                 }
@@ -3390,14 +3565,20 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
             src=src_rank,
             group=curr_parallel_group,
     )
-    state_indexes = list(sent[0])
+    if sent[0] and max(sent[0]) >= len(state_indexes):
+        raise RuntimeError(
+            f'Rank {rank} has {len(state_indexes)} optimizer states to load, '
+            f'but the broadcast source rank {src_rank} has more.'
+        )
     if rank != src_rank:
-        for k, v in sent[0].items():
-            optimizer_state_dict['state'][k] = {
+        for pos, v in sent[0].items():
+            optimizer_state_dict['state'][state_indexes[pos]] = {
                 key: torch.zeros(value[0], dtype=value[1], device=torch.cuda.current_device())
                 for key, value in v.items()
             }
-    else:
+    # from now on, only the local indices of the states that the source rank has
+    state_indexes = [state_indexes[pos] for pos in sent[0]]
+    if rank == src_rank:
         for idx in state_indexes:
            for key, value in optimizer_state_dict['state'][idx].items():
                optimizer_state_dict['state'][idx][key] = optimizer_state_dict['state'][idx][key].cuda()

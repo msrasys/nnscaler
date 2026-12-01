@@ -4,10 +4,10 @@
 from typing import Tuple, List, Dict
 from torch import Tensor
 
-from nnscaler.graph.parser.register import register_op
+from nnscaler.graph.parser.register import register_op, EmitContext
 from nnscaler.ir.operator import IRFwOperation
 from .core.ring_attn_implementation import RingFlashAttnFunc
-from .core.utils import gen_head_anno 
+from .core.utils import gen_head_anno, fake_attention_fn
 from flash_attn import flash_attn_func
 
 from nnscaler.runtime.device import DeviceGroup
@@ -69,13 +69,10 @@ def wrap_ring_attn_func(q: Tensor, k: Tensor, v: Tensor,
     return output
 
 
-def emit_ring(node: IRFwOperation, args: List[str], kwargs: Dict[str, str], runtime_devid: int, plan_ndevs: int, runtime_ndevs: int) -> str:
+def emit_ring(node: IRFwOperation, args: List[str], kwargs: Dict[str, str], ctx: EmitContext) -> str:
     """Special rule to generate ring_attn node"""
 
     signature = node.signature
-
-    offset = (runtime_devid // plan_ndevs) * plan_ndevs
-    scale_unit_dev_ids = [local_rank + offset for local_rank in range(plan_ndevs)]
 
     kw_pairs = list()
     for key, val in kwargs.items():
@@ -95,7 +92,7 @@ def emit_ring(node: IRFwOperation, args: List[str], kwargs: Dict[str, str], runt
             kw_pairs.append("process_group=None")
         elif partition_dims[0] == 1: # partition on sequence dim
             # the synchronization should occur across scaleunits
-            kw_pairs.append(f"process_group={scale_unit_dev_ids}")
+            kw_pairs.append(f"process_group={ctx.scale_unit_ranks}")
         elif partition_dims[0] == 2:
             # partition on num_head dim
             kw_pairs.append("process_group=None")
@@ -111,4 +108,4 @@ def flash_attention_anno(query_states, key_states, value_states, *args, **kwargs
     return f'b l {q_anno} hd^, b l {kv_anno} hd^, b l {kv_anno} vd^ -> b l {q_anno} vd^'
 
 
-register_op(flash_attention_anno, emit_fn=emit_ring)(wrap_ring_attn_func)
+register_op(flash_attention_anno, emit_fn=emit_ring, fake_fn=fake_attention_fn(wrap_ring_attn_func))(wrap_ring_attn_func)

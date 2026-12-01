@@ -9,11 +9,11 @@ from torch import Tensor
 
 from flash_attn import flash_attn_varlen_func
 from nnscaler.graph.function.dimops import IRDimops
-from nnscaler.graph.parser.register import register_op
+from nnscaler.graph.parser.register import register_op, EmitContext
 from nnscaler.ir import IRTensor
 from nnscaler.runtime.device import DeviceGroup
 
-from .core.utils import call_flash_attn_cute_varlen_func, gen_head_anno, get_arg_by_name
+from .core.utils import call_flash_attn_cute_varlen_func, gen_head_anno, get_arg_by_name, fake_attention_fn
 from .core.zigzag_allgather_attn_varlen_implementation import (
     zigzag_allgather_attn_varlen_func,
 )
@@ -118,14 +118,9 @@ def emit_ring(
     node: IRDimops,
     args: List[str],
     kwargs: Dict[str, str],
-    runtime_devid: int,
-    plan_ndevs: int,
-    runtime_ndevs: int,
+    ctx: EmitContext,
 ) -> str:
     signature = node.signature
-
-    offset = (runtime_devid // plan_ndevs) * plan_ndevs
-    remainder = runtime_devid % plan_ndevs
 
     kw_pairs = []
     for key, val in kwargs.items():
@@ -140,11 +135,8 @@ def emit_ring(
     else:
         if partition_dims[0][0] == 0:
             num = partition_dims[0][1]
-            scale_unit_dev_ids = [
-                local_rank + offset
-                for local_rank in range(remainder // num * num, (remainder // num + 1) * num)
-            ]
-            kw_pairs.append(f"process_group={scale_unit_dev_ids}")
+            start = ctx.plan_devid // num * num
+            kw_pairs.append(f"process_group={ctx.ranks(range(start, start + num))}")
         elif partition_dims[0][0] == 1:
             kw_pairs.append("process_group=None")
         else:
@@ -196,4 +188,4 @@ def input_gen_fn(node: IRDimops):
     return tuple(inputs)
 
 
-register_op(flash_attention_anno, emit_fn=emit_ring, input_gen_fn=input_gen_fn)(wrap_zigzag_allgather_attn_varlen_func)
+register_op(flash_attention_anno, emit_fn=emit_ring, input_gen_fn=input_gen_fn, fake_fn=fake_attention_fn(wrap_zigzag_allgather_attn_varlen_func))(wrap_zigzag_allgather_attn_varlen_func)

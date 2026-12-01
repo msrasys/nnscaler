@@ -14,7 +14,9 @@ from nnscaler.ir.cten import IRCell, IRTensor
 from nnscaler.ir.tensor import IRFullTensor, IRSubTensor
 from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
-from nnscaler.ir.adapter.prim import CollectivePrim
+from nnscaler.ir.adapter.prim import (
+    CollectivePrim, MovePrim, ObjectMovePrim, RDScatterPrim, RDGatherPrim,
+)
 
 from nnscaler.graph.graph import IRSegment
 from nnscaler.graph.parser.register import CustomizedOps
@@ -26,7 +28,7 @@ from nnscaler.execplan.execplan import ExeReuseCell
 from nnscaler.codegen.syntax.symtable import SymbolTable
 from nnscaler.codegen.syntax.blocks import ClassBlock, ForBlock, FunctionBlock, Block
 
-from nnscaler.codegen.emit import FuncEmission
+from nnscaler.codegen.emit import FuncEmission, IRValue
 from nnscaler.codegen.module.autograd import AutogradAdapterCodeGen
 from nnscaler.codegen.lifecycle import LifeCycle
 
@@ -57,7 +59,7 @@ class ModuleCodeGen(FuncEmission):
         E.g. (lines are split into `List[str]`)
         ```python
         self.init_group(ranks=[0, 1, 2, 3])
-        self.weight_63 = torch.nn.Parameter(torch.empty((2048, 8192), dtype=torch.float32))
+        self.weight_63 = torch.nn.Parameter(torch.empty((2048, 8192), dtype=torch.float32, device='cuda'))
         self.add_full_map('weight_63', 3, (slice(0, 2048, None), slice(0, 8192, None)), 1)
         ```
 
@@ -86,12 +88,18 @@ class ModuleCodeGen(FuncEmission):
         ```
     """
 
+    # name of the argument carrying the scale unit index into generated
+    # `torch.autograd.Function` adapters, which have no `self`.
+    AUTOGRAD_SCALE_UNIT_INDEX_ARG = 'scale_unit_index'
+
     def __init__(
         self,
         execplan: ExecutionPlan,
         runtime_ndevs: Optional[int] = None,
         *,
-        scale_ndevs: Optional[int] = None
+        scale_ndevs: Optional[int] = None,
+        plan_ndevs: Optional[int] = None,
+        share_scale_unit_code: bool = False,
     ) -> None:
         """
         Create Module code generator
@@ -100,28 +108,43 @@ class ModuleCodeGen(FuncEmission):
             execplan (ExecutionPlan): execution plan
             runtime_ndevs (Optional[int]): the number of devices in runtime
             scale_ndevs (Optional[int]): Deprecated. Use `runtime_ndevs` instead
+            plan_ndevs (Optional[int]): Devices per replica, including ranks unused by this module.
+            share_scale_unit_code (bool): generate the parallel module code once per plan device
+                and share it across scale units: ranks of communication groups are shifted at
+                runtime by `self.scale_unit_index`, the class leaves `rank` to be assigned at load
+                time, and `gen()` is called with plan devices only.
+                It is rejected when the graph uses a customized `emit_fn` with the legacy signature,
+                because such a function hard-codes runtime ranks; use
+                `IRGraph.legacy_emit_signatures()` to check beforehand. Only parallel modules
+                support it (`CubeModule` has no scale unit index), so it is off by default and
+                `parallelize` turns it on.
         """
         super().__init__()
         self.execplan: ExecutionPlan = execplan
         self.devices: Tuple[int] = tuple(sorted(execplan.graph.device))
-        if self.devices != tuple(range(len(self.devices))):
-            raise ValueError(f'device must be consecutive')
+        nactive = len(self.devices)
+        self.plan_ndevs = nactive if plan_ndevs is None else plan_ndevs
+        if not 0 < nactive <= self.plan_ndevs or self.devices != tuple(range(nactive)):
+            raise ValueError(
+                f'Graph devices {self.devices} must be a non-empty prefix of range({self.plan_ndevs})'
+            )
 
         if scale_ndevs is not None:
             _logger.warning("scale_ndevs is deprecated, please use runtime_ndevs instead")
             if runtime_ndevs is not None:
                 raise ValueError("You cannot use runtime_ndevs and scale_ndevs at the same time")
-        self.runtime_ndevs: int = runtime_ndevs or scale_ndevs or len(self.devices)
+        self.runtime_ndevs: int = runtime_ndevs or scale_ndevs or self.plan_ndevs
         # we will scale the graph as data parallelism
-        # when we have more devices than the number of devices used in the graph
+        # when we have more devices than the size of one full plan
         # we need to do two things:
         # 1. update execplan with dp reducers (via add_scale_reducers)
         # 2. update node devices when emitting code (via scale)
         # TODO: Move the logic of scaling to a separate class (Maybe as a PlanPass?)
         #   It is too bad to put the scaling logic in the codegen
-        if self.runtime_ndevs % len(self.devices) != 0:
-            raise ValueError(f'runtime_ndevs must be a multiple of {len(self.devices)}')
-        self.enable_dp = self.runtime_ndevs > len(self.devices)
+        if self.runtime_ndevs % self.plan_ndevs != 0:
+            raise ValueError(f'runtime_ndevs must be a multiple of {self.plan_ndevs}')
+        self.enable_dp = self.runtime_ndevs > self.plan_ndevs
+        self.share_scale_unit_code: bool = share_scale_unit_code
 
         self.init_code: List[str] = [
             '########## Generated Model Code ###########',
@@ -176,6 +199,20 @@ class ModuleCodeGen(FuncEmission):
         self.comm_groups: List[Tuple[int]] = self.get_comm_groups()
         self.add_scale_reducers()
 
+        if self.share_scale_unit_code:
+            legacy_signatures = self.execplan.graph.legacy_emit_signatures()
+            if legacy_signatures:
+                raise ValueError(
+                    f"Code cannot be shared across scale units: operators {legacy_signatures} are "
+                    f"registered with an emit_fn of the legacy signature "
+                    f"(node, args, kwargs, runtime_devid, plan_ndevs, runtime_ndevs), which hard-codes runtime ranks."
+                )
+
+    @property
+    def _autograd_extra_args(self) -> Optional[List[str]]:
+        """Leading arguments of custom autograd adapter calls (see `scale`)."""
+        return ['self.scale_unit_index'] if self.share_scale_unit_code else None
+
     def add_scale_reducers(self):
         """
         Insert reducers to for scale scenario
@@ -202,12 +239,13 @@ class ModuleCodeGen(FuncEmission):
             rest_params_replicated = []
             rest_params_partitioned = []
 
-            def collect_rest_params(segment):
+            def collect_rest_params(segment: IRSegment):
                 """Resursively collect parameters. Note parameters can be in sub-segments,
                 which is invisible to its top-level segment."""
                 for param in segment.attributes():
                     if not param.is_param(): continue
                     for ctensor in segment.ctensors(param):
+                        if ctensor.grad is None: continue  # consumer is in `torch.no_grad()` scope
                         if device not in ctensor.device: continue
                         if ctensor not in all_params:
                             # a same parameter can be consumed multiple times by different operators
@@ -256,22 +294,25 @@ class ModuleCodeGen(FuncEmission):
                     zero_comm_groups.append(zero_crossgroup)
             return zero_comm_groups
 
-        nreplica = self.runtime_ndevs // len(self.devices)
+        nreplica = self.runtime_ndevs // self.plan_ndevs
         # scale communication groups
         graph = self.execplan.graph
         comm_groups = []
         # communication groups for parameters that are in reducers
         reducers: List[IRWeightReducer] = graph.select(ntype=IRWeightReducer)
         for reducer in reducers:
-            ranks = more_itertools.flatten(list(range(device, self.runtime_ndevs, len(self.devices))) \
+            ranks = more_itertools.flatten(list(range(device, self.runtime_ndevs, self.plan_ndevs)) \
                                            for device in reducer.device)
             ranks = tuple(sorted(ranks))
             comm_groups.append(ranks)
             # add comm groups for group ZeRO
             comm_groups.extend(_add_comm_for_group_zero(ranks))
-        # communication groups for parameters that are outside reducers
-        for device in self.devices:
-            ranks = list(range(device, self.runtime_ndevs, len(self.devices)))
+        # communication groups for parameters that are outside reducers.
+        # Cover every plan rank, including those where this module is inactive:
+        # checkpoint loading broadcasts optimizer states in these groups (e.g. ZeRO cross groups) on all ranks,
+        # and creating a group that no generated code declares is a world-wide collective.
+        for device in range(self.plan_ndevs):
+            ranks = list(range(device, self.runtime_ndevs, self.plan_ndevs))
             if len(ranks) > 1:
                 comm_groups.append(ranks)
                 # add comm groups for group ZeRO
@@ -281,19 +322,56 @@ class ModuleCodeGen(FuncEmission):
         for adapter in adapters:
             for prim in adapter.prims:
                 if isinstance(prim, CollectivePrim):
-                    ranks = np.array(tuple(sorted(prim.kwargs['ranks'])), dtype=int)
+                    groups = [prim.kwargs['ranks']]
+                elif isinstance(prim, (MovePrim, ObjectMovePrim)):
+                    groups = [[prim.kwargs['src'], prim.kwargs['dst']]]
+                elif isinstance(prim, RDScatterPrim):
+                    groups = [[prim.kwargs['src'], dst] for dst in prim.kwargs['dsts']]
+                elif isinstance(prim, RDGatherPrim):
+                    groups = [[src, prim.kwargs['dst']] for src in prim.kwargs['srcs']]
+                else:
+                    continue
+                for ranks in groups:
+                    ranks = np.array(tuple(sorted(ranks)), dtype=int)
                     for i in range(nreplica):
-                        shifted_ranks = tuple(ranks + i * len(self.devices))
+                        shifted_ranks = tuple(ranks + i * self.plan_ndevs)
                         shifted_ranks = tuple(int(rank) for rank in shifted_ranks)
                         if shifted_ranks not in comm_groups:
                             comm_groups.append(shifted_ranks)
         return comm_groups
 
     def scale(self, node: IRCell, device: int) -> IRCell:
+        """
+        Turn a plan-level node into the node executed by runtime device `device`.
+
+        The plan is replicated over scale units, so the communication ranks of an adapter
+        are the plan ranks shifted by the offset of the scale unit. With `share_scale_unit_code`,
+        `device` is a plan device and the shift is emitted as an expression of the scale unit
+        index evaluated at runtime, so that one file serves all scale units.
+        """
         if not self.enable_dp:
             return node
-        shift = (device // len(self.devices)) * len(self.devices)
+        plan_ndevs = self.plan_ndevs
+        shift = None if self.share_scale_unit_code else (device // plan_ndevs) * plan_ndevs
         if isinstance(node, IRAdapter):
+            # custom differentiable adapters are emitted as `torch.autograd.Function` classes
+            # without `self`, so they get the scale unit index as a forward argument instead.
+            index_expr = (
+                self.AUTOGRAD_SCALE_UNIT_INDEX_ARG if node.is_custom_autograd
+                else 'self.scale_unit_index'
+            )
+            offset_expr = f'{index_expr} * {plan_ndevs}'
+
+            def shift_rank(rank: int):
+                if shift is not None:
+                    return rank + shift
+                return IRValue(f'{int(rank)} + {offset_expr}')
+
+            def shift_ranks(ranks: List[int]):
+                if shift is not None:
+                    return [rank + shift for rank in ranks]
+                return IRValue(f'[r + {offset_expr} for r in {[int(rank) for rank in ranks]!r}]')
+
             adapter = copy.copy(node)
             adapter._id = node.cid
             adapter.kwargs.update(node.kwargs)
@@ -301,19 +379,15 @@ class ModuleCodeGen(FuncEmission):
             for prim in adapter.prims:
                 p = copy.copy(prim)
                 p.kwargs = dict(**prim.kwargs)
-                if 'ranks' in prim.kwargs:
-                    p.kwargs['ranks'] = [rank + shift for rank in prim.kwargs['ranks']]
-                if 'src' in prim.kwargs:
-                    p.kwargs['src'] = prim.kwargs['src'] + shift
-                if 'srcs' in prim.kwargs:
-                    p.kwargs['srcs'] = [src + shift for src in prim.kwargs['srcs']]
-                if 'dst' in prim.kwargs:
-                    p.kwargs['dst'] = prim.kwargs['dst'] + shift
-                if 'dsts' in prim.kwargs:
-                    p.kwargs['dsts'] = [dst + shift for dst in prim.kwargs['dsts']]
+                for key in ('ranks', 'srcs', 'dsts'):
+                    if key in prim.kwargs:
+                        p.kwargs[key] = shift_ranks(prim.kwargs[key])
+                for key in ('src', 'dst'):
+                    if key in prim.kwargs:
+                        p.kwargs[key] = shift_rank(prim.kwargs[key])
                 prims.append(p)
             adapter.prims = prims
-            if node.isfw() and node.differentiable and node.custom:
+            if node.isfw() and node.is_custom_autograd:
                 badapter = self.scale(node.mirror, device)
                 IRCell.make_pair(adapter, badapter)
             return adapter
@@ -323,7 +397,7 @@ class ModuleCodeGen(FuncEmission):
             ranks = list(node.device)
             scale_ranks = []
             for rank in ranks:
-                scale_ranks += list(range(rank, self.runtime_ndevs, len(self.devices)))
+                scale_ranks += list(range(rank, self.runtime_ndevs, self.plan_ndevs))
             reducer.device = sorted(scale_ranks)
             return reducer
         if isinstance(node, IRSegment) and node.isfw():
@@ -445,7 +519,15 @@ class ModuleCodeGen(FuncEmission):
         node_args: List[List[str]] = list()
         gen_nodes: List[IRCell] = list()
 
-        device_map = device % len(self.devices)
+        if self.share_scale_unit_code and not as_parallel_module:
+            raise ValueError("Only parallel modules can share code across scale units, "
+                             "construct ModuleCodeGen with share_scale_unit_code=False for CubeModule")
+        if self.share_scale_unit_code and device >= self.plan_ndevs:
+            raise ValueError(
+                f"Shared scale unit code is generated for plan devices only, "
+                f"but got device {device} >= {self.plan_ndevs}"
+            )
+        device_map = device % self.plan_ndevs
         sequence = self.execplan.seq(device_map)
         unrolled_seqs = []
         for node in sequence:
@@ -463,8 +545,11 @@ class ModuleCodeGen(FuncEmission):
         autograd_adapter_gen = AutogradAdapterCodeGen()
         for seg in fsegments:
             for adapter in seg.select(ntype=IRAdapter):
-                if adapter.differentiable and adapter.custom:
-                    gencode += autograd_adapter_gen.gen(adapter) + ['', '']
+                if adapter.is_custom_autograd:
+                    gencode += autograd_adapter_gen.gen(
+                        adapter,
+                        [self.AUTOGRAD_SCALE_UNIT_INDEX_ARG] if self.share_scale_unit_code else [],
+                    ) + ['', '']
                     adapter.signature = autograd_adapter_gen.name(adapter) + '.apply'
 
         # initialize communication groups
@@ -476,11 +561,14 @@ class ModuleCodeGen(FuncEmission):
         # and the current implementation is clearer and more robust.
         # key: parameter tensor, value: (segment index, node index)
         param_first_used_pos: Dict[IRFullTensor, Tuple[int, int]] = {}
+        param_num_segments: Dict[IRFullTensor, int] = {}
         for i, n in enumerate(sequence):
             if isinstance(n, IRSegment) and n.isfw():
                 for k, v in self._get_param_first_used_pos(n).items():
                     if k not in param_first_used_pos:
                         param_first_used_pos[k] = (i, v)
+                    # Repeated uses within one backward call share one AccumulateGrad hook.
+                    param_num_segments[k] = param_num_segments.get(k, 0) + 1
 
         attr_meta_map = {}
         # emit code
@@ -491,9 +579,12 @@ class ModuleCodeGen(FuncEmission):
             elif isinstance(node, IRFwOperation):
                 raise RuntimeError(f"Unexcepted global-level op call: {node}")
             elif isinstance(node, IRAdapter):
-                codes = self.emit_adapter(node, prefix_attr='self.', async_op=CompileFlag.async_comm)
+                codes = self.emit_adapter(
+                    node, prefix_attr='self.', async_op=CompileFlag.async_comm,
+                    autograd_extra_args=self._autograd_extra_args,
+                )
             elif isinstance(node, IRWeightReducer):
-                self.init_reducer(node, device, param_first_used_pos, as_parallel_module)
+                self.init_reducer(node, device, param_first_used_pos, param_num_segments, as_parallel_module)
                 codes = self.emit_reducer(node)
             elif isinstance(node, IRBpOperation):
                 continue
@@ -547,7 +638,12 @@ class ModuleCodeGen(FuncEmission):
             cb.insert_body(f'cuda_sync_required = {self.execplan.cuda_sync_required}')
 
             if as_parallel_module:
-                cb.insert_body(f'rank = {device}')  # save rank in class level
+                if self.share_scale_unit_code:
+                    # the loader (`nnscaler.parallel._load_parallel_module_class`) assigns the
+                    # rank, because this file serves every rank `r` with `r % plan_ngpus == device`
+                    cb.insert_body(f'rank = None  # shared by ranks {device} + k * {self.plan_ndevs}, assigned when loaded')
+                else:
+                    cb.insert_body(f'rank = {device}')  # save rank in class level
                 cb.insert_body(f'world_size = {self.runtime_ndevs}')  # save world size in class level
                 # async_op, max_bucket_size_bytes and zero_use_reduce_scatter
                 # parameters are for testing purpose
@@ -610,10 +706,15 @@ class ModuleCodeGen(FuncEmission):
                     cb.insert_body(fb.code)
 
             if as_parallel_module:
-                if not segment_idxs:
-                    raise RuntimeError("The graph has no segment, forward code cannot be generated.")
                 cb.insert_body('')
-                if not end2end_mode:
+                if device_map not in self.devices:
+                    cb.insert_body('is_inactive_rank = True')
+                    with FunctionBlock(func_name='_forward_impl', args=['self', '*args', '**kwargs']) as fb:
+                        fb.insert_body("raise RuntimeError('This ParallelModule rank is inactive')")
+                    cb.insert_body(fb.code)
+                elif not segment_idxs:
+                    raise RuntimeError("The graph has no segment, forward code cannot be generated.")
+                elif not end2end_mode:
                     if len(segment_idxs) > 1:
                         raise RuntimeError("The graph has more than one segment, forward code cannot be generated.")
                     segment_idx = segment_idxs[0]
@@ -711,23 +812,20 @@ class ModuleCodeGen(FuncEmission):
 
     def emit_comm_groups(self):
         """
-        Creating communication group requires all the devices
-        enter the same call.
+        Collect groups that all runtime devices initialize through init_groups.
 
         The fields storing intermediate codes that are populated by this method:
         - `model_init_statements`
         """
-        sign = 'self.init_group(ranks={ranks})'
-        # create single rank communication group
-        self.model_init_statements.append('# single rank communication groups')
-        with ForBlock(var='rank', iters=f'range({self.runtime_ndevs})') as fb:
-            fb.insert_body(sign.format(ranks='[rank]'))
-        self.model_init_statements.extend(fb.code)
-        # create communication group
+        # One statement per group keeps the generated line length bounded for large runtime_ndevs.
         self.model_init_statements.append('# communication groups')
+        self.model_init_statements.append('comm_groups = []')
+        with ForBlock('rank', f'range({self.runtime_ndevs})') as fb:
+            fb.insert_body('comm_groups.append([rank])')
+        self.model_init_statements.extend(fb.code)
         for ranks in self.comm_groups:
-            code = sign.format(ranks=list(ranks))
-            self.model_init_statements.append(code)
+            self.model_init_statements.append(f'comm_groups.append({list(ranks)})')
+        self.model_init_statements.append('self.init_groups(ranks=comm_groups)')
         self.model_init_statements.append(' ')
 
     def init_attributes(self, node: IRCell) -> dict[str, dict[str, Any]]:
@@ -748,8 +846,14 @@ class ModuleCodeGen(FuncEmission):
         return attr_meta_map
 
     def _init_attributes(self, node: IRCell, attr_meta_map: Dict[str, Any]):
-        psign = "self.register_parameter('{name}', torch.nn.Parameter(torch.empty({shape}, dtype={dtype})))"
-        bsign = "self.register_buffer('{name}', torch.empty({shape}, dtype={dtype}), persistent={persistent})"
+        psign = (
+            "self.register_parameter('{name}', "
+            "torch.nn.Parameter(torch.empty({shape}, dtype={dtype}, device='cuda')))"
+        )
+        bsign = (
+            "self.register_buffer('{name}', "
+            "torch.empty({shape}, dtype={dtype}, device='cuda'), persistent={persistent})"
+        )
         map_sign = "self.add_full_map('{attr}', {tid}, {is_param}, '{orig_name}', {shape}, {slicers}, {val_chunks})"
         if not isinstance(node, IRSegment):
             for itensor in node.inputs():
@@ -813,7 +917,8 @@ class ModuleCodeGen(FuncEmission):
     def init_reducer(self,
         node: IRWeightReducer,
         device: int,
-        param_first_used_pos: Dict[IRFullTensor, int],
+        param_first_used_pos: Dict[IRFullTensor, Tuple[int, int]],
+        param_num_segments: Dict[IRFullTensor, int],
         as_parallel_module: bool = True,
     ) -> None:
         """
@@ -846,7 +951,7 @@ class ModuleCodeGen(FuncEmission):
             "nreplicas={nreplicas})"
         )
         reducer_add = 'self.add_reducer({reducer})'
-        add_param = '{reducer}.add_param({weight})'
+        add_param = '{reducer}.add_param({weight}{num_segments})'
         # create reducer in declare region
         weights = node.inputs()
         reducer_name = f'self.wreducer{node._id}'
@@ -863,12 +968,13 @@ class ModuleCodeGen(FuncEmission):
         self.model_init_statements.append(init_code)
         # sort weights by first used time (which is gradient all-reduce time in reverse order)
         # so that weights with similar gradient all-reduce time are bucketed together
-        weights = [
-            self.tensor_name(t, prefix_attr='self.')
-            for t in sorted(weights, key=lambda t: param_first_used_pos[t.parent])
-        ]
+        weights = sorted(weights, key=lambda t: param_first_used_pos[t.parent])
         for weight in weights:
-            add_param_code = add_param.format(reducer=reducer_name, weight=weight)
+            num_segments = param_num_segments[weight.parent]
+            add_param_code = add_param.format(
+                reducer=reducer_name, weight=self.tensor_name(weight, prefix_attr='self.'),
+                num_segments=f', num_segments={num_segments}' if num_segments > 1 else '',
+            )
             self.model_init_statements.append(add_param_code)
         add_code = reducer_add.format(reducer=reducer_name)
         self.model_init_statements.append(add_code)
@@ -1008,7 +1114,10 @@ class ModuleCodeGen(FuncEmission):
                                     f'we set clone_level=1 to avoid in-place modification issue.')
                     node.kwargs['clone_level'] = 1
 
-                code = self.emit_fnode(node, runtime_devid=runtime_devid, plan_ndevs=len(self.devices), runtime_ndevs=self.runtime_ndevs, prefix_attr='self.')
+                code = self.emit_fnode(
+                    node, runtime_devid=runtime_devid, plan_ndevs=self.plan_ndevs, runtime_ndevs=self.runtime_ndevs,
+                    prefix_attr='self.', share_scale_unit_code=self.share_scale_unit_code,
+                )
 
                 if not param_inputs or CompileFlag.use_zero <= 1:
                     node_code += code
@@ -1054,7 +1163,8 @@ class ModuleCodeGen(FuncEmission):
             elif isinstance(node, IRAdapter):
                 # for adapters inside an IRSegment, we don't apply async communication to it
                 # as it is mostly in critical path.
-                code = self.emit_adapter(node, async_op=False)
+                code = self.emit_adapter(
+                    node, async_op=False, autograd_extra_args=self._autograd_extra_args)
                 node_code += code
             else:
                 raise RuntimeError(f"unexpected type {type(node)} in IRSegment")
@@ -1207,7 +1317,7 @@ class ModuleCodeGen(FuncEmission):
 
     def _get_param_first_used_pos(self, segment: IRSegment) -> Dict[IRFullTensor, int]:
         """
-        Get the first used node index of each parameter in the segment.
+        Get the first gradient-producing use's node index for each parameter.
         """
         # get all the parameters in the segment
         first_used_pos: Dict[IRFullTensor, int] = {}
@@ -1215,7 +1325,10 @@ class ModuleCodeGen(FuncEmission):
         for i, node in enumerate(segment.nodes()):
             # parameters are used as inputs of the node
             for tin in IRSegment.get_objects_from_complex(node.inputs()):
-                if isinstance(tin, IRSubTensor) and tin.is_param() and tin.parent not in first_used_pos:
+                if (
+                    isinstance(tin, IRSubTensor) and tin.is_param()
+                    and tin.grad is not None and tin.parent not in first_used_pos
+                ):
                     first_used_pos[tin.parent] = i
 
         return first_used_pos

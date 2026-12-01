@@ -16,6 +16,7 @@ from nnscaler.ir.adapter.prim import CommPrim
 from nnscaler.graph.segment import IRSegment
 
 from nnscaler.codegen.frontend_mapping import Sign2EmitRule
+from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
 
 from nnscaler.flags import CompileFlag
 
@@ -199,7 +200,8 @@ class FuncEmission(CodeEmission):
         outputs = self.return_name(node.outputs())
         return [f'{outputs} = next({self.tensor_name(node.input(0))})']
 
-    def emit_fnode(self, node: IRFwOperation, runtime_devid: int, plan_ndevs: int, runtime_ndevs: int, prefix_attr: str = None) -> List[str]:
+    def emit_fnode(self, node: IRFwOperation, runtime_devid: int, plan_ndevs: int, runtime_ndevs: int,
+                   prefix_attr: str = None, *, share_scale_unit_code: bool = False) -> List[str]:
         """Emit forward node code
 
         The result will look like (the lines are split into `List[str]`)
@@ -217,6 +219,10 @@ class FuncEmission(CodeEmission):
             plan_ndevs (int): the number of devices in the scale unit
             runtime_ndevs (int): the number of devices at the runtime, which is a multiple of `plan_ndevs`
             prefix_attr (str): prefix to the tensor name
+            share_scale_unit_code (bool): whether the generated code is shared by all scale units.
+                If True, `runtime_devid` is the device id inside the scale unit, and the emit rule
+                gets an `EmitContext` without a concrete scale unit index. Legacy emit rules
+                (taking runtime_devid, plan_ndevs, runtime_ndevs) cannot be used in this mode.
 
         Returns:
             List[str]: the lines of the statements of the final Python code
@@ -236,7 +242,22 @@ class FuncEmission(CodeEmission):
         kwargs = self.kwargs_dict(**node.kwargs)
 
         emit_rule = self._emit_rules.map(signature)
-        body = emit_rule(node, inputs, kwargs, runtime_devid, plan_ndevs, runtime_ndevs)
+        if accepts_emit_context(emit_rule):
+            ctx = EmitContext(
+                plan_devid=runtime_devid % plan_ndevs,
+                plan_ngpus=plan_ndevs,
+                runtime_ngpus=runtime_ndevs,
+                scale_unit_index=None if share_scale_unit_code else runtime_devid // plan_ndevs,
+            )
+            body = emit_rule(node, inputs, kwargs, ctx)
+        elif share_scale_unit_code:
+            raise RuntimeError(
+                f"The emit function of {signature} uses the legacy signature "
+                f"(node, args, kwargs, runtime_devid, plan_ndevs, runtime_ndevs), "
+                f"which cannot generate code shared by all scale units."
+            )
+        else:
+            body = emit_rule(node, inputs, kwargs, runtime_devid, plan_ndevs, runtime_ndevs)
 
         def _to_tuple_str(names: List[str]) -> str:
             if len(names) == 1:
@@ -324,7 +345,7 @@ class FuncEmission(CodeEmission):
         return codes
 
     def emit_adapter(self, node: IRAdapter, prefix_attr: Optional[str] = None,
-                     async_op: bool = False) -> List[str]:
+                     async_op: bool = False, autograd_extra_args: Optional[List[str]] = None) -> List[str]:
         """
         Emit the statment of the adapter call
 
@@ -336,36 +357,41 @@ class FuncEmission(CodeEmission):
             node (IRAdapter)
             prefix_attr (str | None): prefix to the tensor name
             async_op (bool): whether to enable async communication
+            autograd_extra_args (List[str] | None): extra leading arguments of the `.apply(...)` call
+                of an autograd adapter (see `AutogradAdapterCodeGen.gen`).
         """
         codes = []
         assert len(node.device) == 1, f"Expected adapter to be dispatched:\n{node.extra_repr()}"
-        prims = [node] if node.differentiable and node.custom else [prim for prim in node.prims]
+        # an autograd adapter (a custom differentiable one, whose `signature` has been set to
+        # `AdapterXX.apply` of its generated `torch.autograd.Function`) is emitted as that single
+        # call; any other adapter is emitted as the sequence of its primitives.
+        is_autograd_adapter = node.is_custom_autograd
+        prims = [node] if is_autograd_adapter else [prim for prim in node.prims]
 
-        if async_op:
-            # note async_op can only be applied when primitives satisfy:
-            #   1) non-collective primitives perform before collective primitives.
-            #   2) collectives running on same nccl stream (i.e., same device group)
-            non_colls = [p for p in prims if not isinstance(p, CommPrim)]
-            colls = [p for p in prims if isinstance(p, CommPrim)]
-            # check condition 1)
-            if len(non_colls) > 1:
-                if max(prims.index(p) for p in non_colls) + 1 != len(non_colls):
-                    async_op = False
-                    _logger.warning("Non-collective primitives are not performed before collective primitives, async_op is disabled.")
-            # check condition 2)
-            devices = [set(p.device) for p in colls]
-            if len(colls) > 1 and not all(devs == devices[0] for devs in devices[1:]):
-                async_op = False
-                _logger.warning("Collective primitives are not running on the same device group, async_op is disabled.")
-
+        # Outputs of asynchronous communication still carry pending work, keyed
+        # by the returned tensor object. Any consumer inside this adapter must
+        # wait first: a local transform such as chunk would otherwise read the
+        # buffer before the data arrives and return a new tensor that no longer
+        # maps to the registered handle, so later waits would be silent no-ops.
+        pending = set()
         for prim in prims:
+            if async_op:
+                for inp in prim.inputs():
+                    if inp.tid not in pending:
+                        continue
+                    name = self.tensor_name(inp, prefix_attr=prefix_attr)
+                    codes.append(f'{name} = nnscaler.runtime.executor.AsyncCommHandler().wait({name})')
+                    pending.remove(inp.tid)
             if len(prim.inputs()) == 1:
                 itensors = self.tensor_name(prim.inputs()[0], prefix_attr=prefix_attr)
             else:
                 itensors = self.tuple_name(prim.inputs(), prefix_attr=prefix_attr)
+            if is_autograd_adapter and autograd_extra_args:
+                itensors = ', '.join(autograd_extra_args + [itensors])
             prim_kwargs = dict(prim.kwargs)
             if async_op and isinstance(prim, CommPrim):
                 prim_kwargs['async_op'] = True
+                pending.update(out.tid for out in prim.outputs() if isinstance(out, IRTensor))
             kwargs = self.kwargs_name(**prim_kwargs)
             outputs = self.return_name(prim.outputs())
             if CompileFlag.line_timer:
@@ -391,6 +417,10 @@ class FuncEmission(CodeEmission):
     def emit_release(self, tensors: Iterable[IRTensor]) -> str:
         tnames : Generator = (self.tensor_name(t) for t in tensors)
         return 'del ' + ', '.join(tnames)
+
+    def emit_release_storage(self, tensors: Iterable[IRTensor]) -> str:
+        tnames : Generator = (self.tensor_name(t) for t in tensors)
+        return f'nnscaler.runtime.executor.release_storage({", ".join(tnames)})'
 
     def get_backward_callsite_io_tensors(
         self, bwop: IRCell
