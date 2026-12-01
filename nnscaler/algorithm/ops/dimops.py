@@ -52,11 +52,13 @@ class DimSplitEinops(GenericDistAlgo):
             raise TypeError(f"Expect IRDimops")
         super().__init__(node)
 
-    def get_identifier_reduce(self, idx: int, dim: int, num: int) -> Tuple[str, DimAnno.ReduceType]:
+    def get_identifier_reduce(self, idx: int, dim: int, num: int) -> Tuple[Optional[str], DimAnno.ReduceType]:
         """
         Get the partitioned identifier and reduction type.
-        If the partitioned number is 1, return the first hidden identitifer
-        Otherwise, return the first hidden identifier whose length > 1
+        If the partitioned number is 1, return the first hidden identifier.
+        Otherwise, return the first hidden identifier whose length > 1.
+        Return `(None, DimAnno.ReduceType.Freeze)` if the tensor or dimension is annotated as `?`
+        (unknown length, not partitionable) or has no identifier.
 
         Args:
             idx (int): input/output index. Take the idx-th input tensor or (idx-ninputs)-th output
@@ -65,20 +67,21 @@ class DimSplitEinops(GenericDistAlgo):
 
         Returns:
             identifier (Optional[str]): annotated dimension identifier
-            reduction (Optional[DimAnno.ReduceType])
+            reduction (DimAnno.ReduceType)
         """
         node: IRDimops = self.node
         eshapes = node.anno.inputs() + node.anno.outputs()
-        if dim >= len(eshapes[idx].dims):
+        if eshapes[idx].ignore:
             # a whole tensor annotated as '?' (e.g. the input of `x.new_zeros`, read for its dtype)
-            return None, None
+            return None, DimAnno.ReduceType.Freeze
         hidx = None
         for hidx, adim in enumerate(eshapes[idx].dims[dim].identifiers):
             if num == 1: break
             dimlen = node.anno.getlen(adim)
             if adim == '1^' or dimlen == 1: continue
             break
-        if hidx is None: return (None, None)
+        if hidx is None or adim == '?':
+            return None, DimAnno.ReduceType.Freeze
         reduce = eshapes[idx].dims[dim].reduces[hidx]
         return adim, reduce
 
@@ -227,7 +230,7 @@ class DimSplitEinops(GenericDistAlgo):
         # otherwise use default rule
         assert isinstance(dim, int), f"Error: expect dim to be int for default rules"
         adim, reduce = self.get_identifier_reduce(idx, dim, num)
-        if reduce == DimAnno.ReduceType.Freeze:
+        if adim is None or reduce == DimAnno.ReduceType.Freeze:
             return None
         itransform, otransform = [], []
         # input

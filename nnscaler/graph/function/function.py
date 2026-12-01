@@ -34,6 +34,8 @@ Rules:
 """
 
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
+import functools
+import inspect
 import re
 import string
 import copy
@@ -107,6 +109,49 @@ def any_ir_object_satisfy(obj: Union[Any, IRObject], condition: Callable[[IRObje
 
 def ir_object_contains_dynamic(obj: IRObject):
     return any_ir_object_satisfy(obj, lambda a: not a.is_constant)
+
+
+def _keep_unregistered_if_dynamic(*param_names: str):
+    """Decorator: keep an op unregistered if any named argument deciding its annotation is dynamic.
+
+    The annotation is created from the traced values of such arguments,
+    e.g. `torch.amax(x, dim=n)` with a dynamic int n reduces dim n at runtime,
+    so the annotation (and the partitions allowed by it) would only hold for the traced n.
+    An unregistered op is tracked conservatively from its (dynamic) inputs, and is not partitioned.
+    """
+    def decorator(fn: Callable):
+        sig = inspect.signature(fn)
+        var_kw_names = [
+            pname for pname, p in sig.parameters.items()
+            if p.kind == inspect.Parameter.VAR_KEYWORD
+        ]
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            for name in param_names:
+                if name in bound.arguments:
+                    val = bound.arguments[name]
+                else:
+                    val = next(
+                        (bound.arguments[kw][name] for kw in var_kw_names if name in bound.arguments.get(kw, {})),
+                        None,
+                    )
+                if _dynamic_arg_objects(val):
+                    op_sig = kwargs.get('signature')
+                    op_kwargs = {k: v for k, v in kwargs.items() if k != 'signature'}
+                    op_name = op_sig.split('.')[-1] if isinstance(op_sig, str) and '.' in op_sig else fn.__name__.lower()
+                    _logger.warning(
+                        f'{op_sig or fn.__name__} is not partitioned, '
+                        f'as its argument deciding the dims is dynamic: {name}={val}'
+                    )
+                    return IRFwOperation(op_name, op_sig, list(args), 1, **op_kwargs)
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    return decorator
 
 
 def Identity(tensor: IRObject, signature = None):
@@ -1561,6 +1606,7 @@ def AddCMul(input, tensor1, tensor2, *, value=1, out=None, signature = None):
     return _elementwise_ternary(AddCMul, 'addcmul', [input, tensor1, tensor2], signature, value=value)
 
 
+@_keep_unregistered_if_dynamic('dims', 'arg_dims')
 def Flip(input, dims, *arg_dims, signature = None):
     """
     torch.flip(input, dims) / torch.Tensor.flip(*dims)
@@ -1571,7 +1617,7 @@ def Flip(input, dims, *arg_dims, signature = None):
     dims_val = _unwrap_value(dims)
     # `x.flip(0, 1)` and `x.flip(1)` give the dims one by one, while torch.flip takes a tuple.
     # A whole IRObject (e.g. a graph input) is kept as given, so the generated code refers to it,
-    # and a dynamic one keeps the op unregistered (see `keep_unregistered_if_dynamic_structure`).
+    # and a dynamic one keeps the op unregistered (see `_keep_unregistered_if_dynamic`).
     if isinstance(dims, IRObject):
         dim_vals = dims_val
     elif isinstance(dims_val, (list, tuple)):
@@ -1587,6 +1633,7 @@ def Flip(input, dims, *arg_dims, signature = None):
     return IRDimops(Flip, 'flip', signature, [anno], [input], dims=dims)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CumProd(input, dim, *, dtype=None, out=None, signature = None):
     dim_val = _unwrap_value(dim) % len(input.shape)
     edim_in = ShapeAnno.create_shape_str(input.shape)
@@ -1595,6 +1642,7 @@ def CumProd(input, dim, *, dtype=None, out=None, signature = None):
     return IRDimops(CumProd, 'cumprod', signature, [anno], [input], dim=dim, dtype=dtype)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature = None):
     """torch.sort: the sorted dim cannot be partitioned, the other dims are kept."""
     dim_val = _unwrap_value(dim) % len(input.shape)
@@ -1604,6 +1652,7 @@ def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature =
     return IRDimops(Sort, 'sort', signature, [anno], [input], dim=dim, descending=descending, stable=stable)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CumMax(input, dim, *, out=None, signature = None):
     """torch.cummax: values and indices, with the scanned dim not partitionable."""
     dim_val = _unwrap_value(dim) % len(input.shape)
@@ -1613,6 +1662,7 @@ def CumMax(input, dim, *, out=None, signature = None):
     return IRDimops(CumMax, 'cummax', signature, [anno], [input], dim=dim)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Glu(input, dim=-1, signature = None):
     """torch.nn.functional.glu: the gated dim is halved, and cannot be partitioned (the halves are paired)."""
     signature = 'torch.nn.functional.glu'
@@ -1656,6 +1706,7 @@ def OneHot(tensor, num_classes=-1, signature = None):
     return op
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Unbind(input, dim=0, signature = None):
     """torch.unbind: one output for each slice of `dim`, which keeps the other dims."""
     dim_val = _unwrap_value(dim) % len(input.shape)
@@ -1677,29 +1728,6 @@ def Unbind(input, dim=0, signature = None):
     edim_ou = edim_in[:dim_val] + edim_in[dim_val + 1:]
     anno = OpAnno.create_op_str([edim_in], [edim_ou] * input.shape[dim_val])
     return IRDimops(Unbind, 'unbind', signature, [anno], [input], dim=dim)
-
-
-# Arguments that decide the structure of an annotation (which dims are reduced, moved or frozen).
-# `reduction` of a loss (e.g. 'none' or 'mean') decides whether the batch dims are kept in the output.
-_STRUCTURE_KWARGS = (
-    'dim', 'dims', 'dim0', 'dim1', 'start_dim', 'end_dim', 'keepdim', 'axis', 'source', 'destination', 'reduction',
-)
-
-
-def keep_unregistered_if_dynamic_structure(op: Any) -> Any:
-    """Keep a built-in op as an unregistered op if an argument deciding its annotation is dynamic.
-
-    The annotation is created from the traced values of such arguments,
-    e.g. `torch.amax(x, dim=n)` with a dynamic int n reduces dim n at runtime,
-    so the annotation (and the partitions allowed by it) would only hold for the traced n.
-    An unregistered op is tracked conservatively from its (dynamic) inputs, and is not partitioned.
-    """
-    if not isinstance(op, IRDimops) or op._create_fn[0].__module__ != __name__:
-        return op
-    if not any(name in op.kwargs and ir_object_contains_dynamic(op.kwargs[name]) for name in _STRUCTURE_KWARGS):
-        return op
-    _logger.warning(f'{op.signature} is not partitioned, as its argument deciding the dims is dynamic: {op.kwargs}')
-    return IRFwOperation(op.name, op.signature, op.inputs(), len(op.outputs()), **op.kwargs)
 
 
 def _keep_unregistered(name: str, signature: str, inputs: List[Any], **kwargs) -> IRFwOperation:
@@ -1733,14 +1761,17 @@ def _reduce_frozen(create_fn: Callable, name: str, input, dim, keepdim, signatur
     return IRDimops(create_fn, name, signature, [anno], [input], dim=dim, keepdim=keepdim, **kwargs)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def AMax(input, dim=(), keepdim=False, *, out=None, signature = None):
     return _reduce_frozen(AMax, 'amax', input, dim, keepdim, signature)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def AMin(input, dim=(), keepdim=False, *, out=None, signature = None):
     return _reduce_frozen(AMin, 'amin', input, dim, keepdim, signature)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def LogSumExp(input, dim, keepdim=False, *, out=None, signature = None):
     return _reduce_frozen(LogSumExp, 'logsumexp', input, dim, keepdim, signature)
 
@@ -1971,6 +2002,7 @@ def ClampMin(input, min, *, out=None, signature = None):
     return Clamp(input, min=min, out=out, signature='torch.clamp')
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Softmax(input, dim=None, _stacklevel=3, dtype=None, signature = None):
     """
     torch.nn.functional.softmax(input, dim=None, _stacklevel=3, dtype=None)
@@ -1986,6 +2018,7 @@ def Softmax(input, dim=None, _stacklevel=3, dtype=None, signature = None):
                     dim=dim, _stacklevel=_stacklevel, dtype=dtype)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def LogSoftmax(input, dim=None, _stacklevel=3, dtype=None, signature=None):
     """
     torch.nn.functional.log_softmax(input, dim=None, _stacklevel=3, dtype=None)
@@ -2159,6 +2192,7 @@ def _set_output_dim_tracks(op: IRDimops, out_shape: List[int], tracks: Dict[int,
     return op
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Topk(input, k, dim=None, largest=True, sorted=True, *, out=None, signature = None):
     """
     torch.topk(input, k, dim=None, largest=True, sorted=True, *, out=None)
@@ -2183,6 +2217,7 @@ def Topk(input, k, dim=None, largest=True, sorted=True, *, out=None, signature =
     return op
 
 
+@_keep_unregistered_if_dynamic('as_tuple')
 def Nonzero(input, *, out=None, as_tuple=False, signature = None):
     """
     torch.nonzero(input, *, out=None, as_tuple=False)
@@ -2266,6 +2301,7 @@ def LayerNorm(input, normalized_shape, weight=None, bias=None, eps=1e-05, signat
     return CubeLayerNorm(input, weight, bias, normalized_shape, eps, signature=signature)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signature=None):
     assert _unwrap_value(dtype) is None, "Currently Norm only support dtype=None"
     einput = ShapeAnno.create_shape_str(input.shape)
@@ -2298,6 +2334,7 @@ def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signatur
         return IRDimops(Norm, 'norm', signature, [anno], [input], **kwargs)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def Sum(input, dim=None, keepdim=False, *, dtype=None, signature = None):
     """
     torch.sum(input, *, dtype=None) -> Tensor
@@ -2333,11 +2370,12 @@ def Sum(input, dim=None, keepdim=False, *, dtype=None, signature = None):
         # A constant int dim is passed as a tuple, and constant dims are not normalized,
         # which keeps the kwargs (and the generated code) of static models unchanged.
         # A dim containing (constant) IRObjects is passed as given, so the generated code refers to them.
-        # (A dynamic dim keeps the op unregistered, see `keep_unregistered_if_dynamic_structure`.)
+        # (A dynamic dim keeps the op unregistered, see `_keep_unregistered_if_dynamic`.)
         out_dim = dim if IR.contains_object(dim) else ((dim,) if isinstance(dim, int) else dim)
         return IRDimops(Sum, 'sum', signature, [anno], [input], dim=out_dim, keepdim=keepdim)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
     """
     torch.any(input) -> Tensor
@@ -2359,6 +2397,7 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
         return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=dim, keepdim=keepdim)
 
 
+@_keep_unregistered_if_dynamic('dim', 'keepdim')
 def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
     """
     torch.mean(input, *, dtype=None)
@@ -2387,13 +2426,14 @@ def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
         # Constant dims are passed normalized (non-negative tuple),
         # which keeps the kwargs (and the generated code) of static models unchanged.
         # A dim containing (constant) IRObjects is passed as given, so the generated code refers to them.
-        # (A dynamic dim keeps the op unregistered, see `keep_unregistered_if_dynamic_structure`.)
+        # (A dynamic dim keeps the op unregistered, see `_keep_unregistered_if_dynamic`.)
         out_dim = dim if IR.contains_object(dim) else dims
         return IRDimops(Mean, 'mean', signature, [anno], [input], dim=out_dim, keepdim=keepdim)
     else:
         return IRDimops(Mean, 'mean', signature, [anno], [input])
 
 
+@_keep_unregistered_if_dynamic('dim0', 'dim1')
 def Transpose(input, dim0, dim1, signature = None):
     """
     out = torch.transpose(tensor, dim0, dim1)
@@ -2407,6 +2447,7 @@ def Transpose(input, dim0, dim1, signature = None):
                     dim0=dim0, dim1=dim1)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Split(tensor, split_size_or_sections, dim = 0, signature = None):
     """
     torch.functional.split(tensor, split_size_or_sections, dim=0) -> List[Tensor]
@@ -2950,6 +2991,7 @@ def Reshape(input, shape: Tuple[int], *arg_shape, signature = None):
     return _reshape_op(Reshape, 'reshape', 'shape', input, shape, arg_shape)
 
 
+@_keep_unregistered_if_dynamic('dims', 'arg_dims')
 def Permute(input, dims: Tuple[int], *arg_dims, signature = None):
     """
     torch.Tensor.permute(input, *dims)
@@ -2967,6 +3009,7 @@ def Permute(input, dims: Tuple[int], *arg_dims, signature = None):
     return IRDimops(Permute, 'permute', signature, [anno], [input], dims=complete_dims)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Squeeze(input, dim=None, signature = None):
     """
     out = torch.squeeze(tensor)
@@ -3016,6 +3059,7 @@ def Squeeze(input, dim=None, signature = None):
     return IRDimops(Squeeze, 'squeeze', signature, [anno], [input], dim=out_dim)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Unsqueeze(input, dim, signature = None):
     """
     out = torch.unsqueeze(tensor, dim)
@@ -3069,6 +3113,7 @@ def Tril(input, diagonal=0, *, out=None, signature=None):
                     diagonal=diagonal)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CumSum(tensor, dim, signature = None):
     """
     out = torch.cumsum(tensor, dim)
@@ -3213,6 +3258,7 @@ def Conv3D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
                     stride=stride, padding=padding_arg, dilation=dilation, groups=groups)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CubeCat(*tensors, dim=0, signature = None):
     """
     torch.cat(tensors, dim=0, *, out=None)
@@ -3247,6 +3293,7 @@ def CubeCat(*tensors, dim=0, signature = None):
     return op
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Cat(tensors, dim=0, out=None, signature=None):
     """
     torch.cat(tensors, dim=0, *, out=None)
@@ -3255,6 +3302,7 @@ def Cat(tensors, dim=0, out=None, signature=None):
     return CubeCat(*tensors, dim=dim, signature=signature)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CubeStack(*tensors, dim=0, signature=None):
     # REMARK: IRFwOperation doesn't support taking a list of IRTensors.
     # Therefore, the argument interface is adapted to take unpacked tensors
@@ -3279,6 +3327,7 @@ def CubeStack(*tensors, dim=0, signature=None):
     return IRDimops(CubeStack, 'stack', signature, [anno], tensors, dim=dim)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Stack(tensors, dim=0, out=None, signature = None):
     """
     torch.stack(tensors, dim=0, *, out=None)
@@ -3320,6 +3369,7 @@ def _check_fixed_num_outputs(op_name: str, count_args: List[Any], dim_val: int):
     )
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     """
     torch.chunk(input, chunks, dim=0)
@@ -3356,6 +3406,7 @@ def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     return ret
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Select(input, dim, index, signature = None):
     """
     torch.select(self:Tensor, dim:int, index:int) -> Tensor
@@ -3369,6 +3420,7 @@ def Select(input, dim, index, signature = None):
     return IRDimops(Select, 'select', signature, [anno], [input], dim=dim, index=index)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def CubeIndexSelect(input: torch.Tensor, index: torch.Tensor, dim: int, signature = None):
     signature = 'nnscaler.runtime.function.index_select'
     dim_val = _unwrap_value(dim)
@@ -3382,6 +3434,7 @@ def CubeIndexSelect(input: torch.Tensor, index: torch.Tensor, dim: int, signatur
     return IRDimops(CubeIndexSelect, 'index_select', signature, [anno], [input, index], dim=dim)
 
 
+@_keep_unregistered_if_dynamic('dim')
 def IndexSelect(input: torch.Tensor, dim: int, index: torch.Tensor, *, out=None, signature = None):
     assert out is None
     return CubeIndexSelect(input, index, dim, signature=signature)
@@ -3640,6 +3693,7 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
     return op
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Slice(tensor: torch.Tensor, dim, start, end, step, signature = None):
     """
     aten::slice(input:Tensor, dim:int, start:Optional[int], end:Optional[int], step:int) -> Tensor
@@ -3680,6 +3734,7 @@ def Slice(tensor: torch.Tensor, dim, start, end, step, signature = None):
     return op
 
 
+@_keep_unregistered_if_dynamic('dim')
 def SelectScatter(self: torch.Tensor, input: torch.Tensor, dim: int, index: int, signature = None):
     """
     torch.select_scatter(self:Tensor, input:Tensor, dim:int, index:int) -> Tensor
@@ -3782,6 +3837,7 @@ def Embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0,
     return CubeEmbedding(input, weight, padding_idx, signature=signature)
 
 
+@_keep_unregistered_if_dynamic('start_dim', 'end_dim')
 def Flatten(input, start_dim=0, end_dim=-1, signature = None):
     """
     torch.flatten(input, start_dim=0, end_dim=-1) -> Tensor
@@ -3803,6 +3859,7 @@ def Flatten(input, start_dim=0, end_dim=-1, signature = None):
                     start_dim=out_start, end_dim=out_end)
 
 
+@_keep_unregistered_if_dynamic('dims')
 def Roll(input, shifts: Union[int, Tuple[int]], dims=None, signature = None):
     shifts_val = _unwrap_value(shifts)
     if not isinstance(shifts, IRObject) and isinstance(shifts_val, int):
@@ -3855,6 +3912,7 @@ def AdaptiveAvgPool1d(input, output_size, signature = None):
     return op
 
 
+@_keep_unregistered_if_dynamic('reduction')
 def CrossEntropy(input, target, weight=None,
                  size_average=None, ignore_index=- 100, reduce=None,
                  reduction='mean', label_smoothing=0.0, signature = None):
@@ -3967,6 +4025,7 @@ def CompareNE(input, other, *, out=None, signature = None):
     return _comparison(CompareNE, operator.eq, 'ne', signature, input, other)
 
 
+@_keep_unregistered_if_dynamic('other_or_dim', 'dim', 'keepdim')
 def Max(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, **kwargs):
     """
     torch.max(input)
@@ -4366,6 +4425,7 @@ def FInfo(dtype: torch.dtype, signature = None) -> torch.finfo:
     return torch.finfo(dtype_val)
 
 
+@_keep_unregistered_if_dynamic('reduction')
 def NLLLoss(input, target, weight=None, size_average=None,
             ignore_index=-100, reduce=None, reduction='mean',
             signature=None):
@@ -4404,6 +4464,7 @@ def NLLLoss(input, target, weight=None, size_average=None,
         reduce=reduce, reduction=reduction)
 
 
+@_keep_unregistered_if_dynamic('reduction')
 def L1Loss(input, target, size_average=None, reduce=None, reduction='mean', signature=None):
     """
     torch.nn.functional.l1_loss(input, target, size_average=None, reduce=None, reduction='mean')
@@ -4531,6 +4592,7 @@ def ScaledDotProductAttention(query, key, value, attn_mask=None, dropout_p=0.0,
                         dropout_p=dropout_p, is_causal=is_causal, **kwargs)
 
 
+@_keep_unregistered_if_dynamic('other_or_dim', 'dim', 'keepdim')
 def Min(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, **kwargs):
     """
     torch.min(input)
@@ -5102,13 +5164,11 @@ def Diag(input, diagonal=0, *, out=None, signature=None):
     return _set_output_dim_tracks(op, out_shape, {dim: out_track for dim in range(len(out_shape))})
 
 
+@_keep_unregistered_if_dynamic('dim')
 def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, signature=None):
     """
     torch.gather(input, dim, index, *, sparse_grad=False, out=None) -> Tensor
     """
-    if isinstance(dim, IRObject) and not dim.is_constant:
-        # the annotation would only hold for the traced dim (see `keep_unregistered_if_dynamic_structure`)
-        return _keep_unregistered('gather', signature, [input, dim, index], sparse_grad=sparse_grad)
     dim_value = _unwrap_value(dim)
     if not (-len(input.shape) <= dim_value < len(input.shape)):
         raise ValueError(f"Dimension {dim_value} is out of bounds for input with {len(input.shape)} dimensions.")

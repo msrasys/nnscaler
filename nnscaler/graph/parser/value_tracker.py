@@ -39,19 +39,19 @@ def _shape_source_tracks(obj: Any, own_track: ValueTrack = None) -> list[ValueTr
     3. An object holding tensors or other objects (e.g. the tuple returned by an unregistered `torch.unbind`)
        gives the tracks of what it holds instead of its own track,
        which only tells that the container itself cannot be folded.
-    4. An object with bools gives its own track only if it is dynamic by its origin:
-       a graph input (e.g. a `full` flag), or computed from dynamic values (e.g. `n > 2`).
-       A bool that is only not foldable (e.g. `self.training`) gives nothing.
-    5. Other values (e.g. a dtype or a string) give nothing.
+    4. An object with bools or strings gives its own track only if it is dynamic by its origin:
+       a graph input (e.g. a `full` flag or a loss `reduction`), or computed from dynamic values (e.g. `n > 2`).
+       A value that is only not foldable (e.g. `self.training`) gives nothing.
+    5. Other values (e.g. a dtype) give nothing.
     Otherwise a fully static model gets dynamic dims through such objects,
     e.g. `x.unbind(1)[0]` or a registered op with a `training` argument.
     """
     tracks: list[ValueTrack] = []
     has_number = False
-    has_bool = False
+    has_flag = False
 
     def _walk(v):
-        nonlocal has_number, has_bool
+        nonlocal has_number, has_flag
         if isinstance(v, IRTensor):
             tracks.extend(v.dim_tracks)
         elif isinstance(v, IRObject):
@@ -64,14 +64,14 @@ def _shape_source_tracks(obj: Any, own_track: ValueTrack = None) -> list[ValueTr
                 _walk(item)
         elif isinstance(v, slice):
             _walk([v.start, v.stop, v.step])
-        elif isinstance(v, bool):
-            has_bool = True
+        elif isinstance(v, (bool, str)):
+            has_flag = True
         elif isinstance(v, (int, float)):
             has_number = True
 
     _walk(obj)
     if own_track is not None and (has_number or (
-        has_bool and (own_track.is_dynamic_input or bool(own_track.deps))
+        has_flag and (own_track.is_dynamic_input or bool(own_track.deps))
     )):
         tracks.append(own_track)
     return tracks

@@ -820,7 +820,7 @@ class IRDimops(IRFwOperation):
             Default False.
         @param kwargs: the kwarg non-tensor parameters
         """
-        self.data_dependent_shape: bool = data_dependent_shape
+        self._data_dependent_shape: bool = data_dependent_shape
         assert all(isinstance(anno, str) for anno in annos), "Expect annos to be List[str]"
         self._annos_candidates: List[str] = tuple(annos)
         self._anno: OpAnno = None
@@ -864,6 +864,10 @@ class IRDimops(IRFwOperation):
     def transform_rules(self) -> Tuple[TransformRule]:
         return self._trans_rules
 
+    @property
+    def data_dependent_shape(self) -> bool:
+        return self._data_dependent_shape
+
     def ianno(self, index: int) -> ShapeAnno:
         """!
         Get index-th input tensor shape annotation
@@ -886,11 +890,12 @@ class IRDimops(IRFwOperation):
         assert index < len(self.outputs()), "index out of boudary"
         return self._oannos[index]
 
-    def infer_shape(self) -> dict[int, tuple[int, ...]]:
+    def infer_shape(self) -> dict[int, tuple[Optional[int], ...]]:
         """
         Shape inference using the matched annotation and tensor.
 
-        @return sucess: True if successfully inferred shape
+        @return shapes: mapping from output index to inferred shape tuple;
+            a `None` entry marks a dimension of unknown length (`?`).
         """
         shapes = {}
         for oidx in range(len(self.outputs())):

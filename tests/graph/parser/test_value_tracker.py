@@ -1430,14 +1430,16 @@ def test_view_with_exact_divisions():
 @replace_all_device_with('cpu')
 def test_dynamic_structure_arguments():
     class MyModule(torch.nn.Module):
-        def forward(self, x: torch.Tensor, n: int, idx: torch.Tensor):
+        def forward(self, x: torch.Tensor, n: int, idx: torch.Tensor, r: str):
             # which dim is reduced is decided at runtime
             a = torch.amax(x, dim=n)
             # the classes come from the max of the whole tensor
             b = torch.nn.functional.one_hot(idx)
-            return a, b
+            # a dynamic string reduction decides whether the batch dim is kept
+            c = torch.nn.functional.cross_entropy(x[:, 0], idx, reduction=r)
+            return a, b, c
 
-    dummy_input = {'x': torch.randn(4, 6, 8), 'n': 1, 'idx': torch.tensor([0, 2, 1, 3])}
+    dummy_input = {'x': torch.randn(4, 6, 8), 'n': 1, 'idx': torch.tensor([0, 2, 1, 3]), 'r': 'none'}
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
     amax = [n for n in ir_graph.nodes() if n.signature == 'torch.amax'][0]
@@ -1446,6 +1448,9 @@ def test_dynamic_structure_arguments():
     assert not any(dt.is_constant for dt in amax.output(0).dim_tracks)
     one_hot = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
     assert not one_hot.algorithm('dim').satisfy(idx=0, dim=0, num=2)
+    ce = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.cross_entropy'][0]
+    assert not isinstance(ce, IRDimops)
+    assert not ce.output(0).dim_tracks[0].is_constant
 
 
 @replace_all_device_with('cpu')

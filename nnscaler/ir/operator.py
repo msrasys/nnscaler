@@ -46,10 +46,11 @@ class IRFwOperation(IRCell):
         for idx, output in enumerate(outputs):
             self.set_output(idx, output)
 
-    def infer_shape(self) -> dict[int, tuple[int, ...]]:
+    def infer_shape(self) -> dict[int, tuple[Optional[int], ...]]:
         """
-        Infer output value shape for each output
-        Will not update graph or shape of `self._outputs`
+        Infer output value shape for each output.
+        A `None` entry indicates an unknown dimension length (e.g. annotated with `?`).
+        Will not update graph or shape of `self._outputs`.
         """
         # by default, no shape inference
         return {}

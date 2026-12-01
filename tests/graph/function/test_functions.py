@@ -432,8 +432,7 @@ def test_irobject_args_constant_folding_false():
     assert str(F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)).anno) \
         == 'a b f^ e^, a b c^ e^, a b c^ d -> a b f^ d'
     # a dynamic reduction of a loss decides whether the batch dim is kept, so the op is kept unregistered
-    loss = F.keep_unregistered_if_dynamic_structure(
-        F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none')))
+    loss = F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none'))
     assert not isinstance(loss, IRDimops)
     # a dynamic return_indices can give the indices at runtime
     assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
@@ -465,20 +464,23 @@ def test_Max():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b^ c -> a c, a c'
     op = F.Max(IRTensor([2, 3, 4]), IRTensor([4]))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c, c -> a b c'
-    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True)
+    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2), True)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Max(IRTensor([2, 3, 4]), 2,IRObject(value=True, is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), 2, IRObject(value=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Max(IRTensor([2, 3, 4]), 2,IRObject(value=False, is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), 2, IRObject(value=False))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=True, is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=IRObject(value=True), is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=IRObject(value=True)))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=None, is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=None))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False))
+    op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
+    # dynamic dim or keepdim keeps the op unregistered
+    assert not isinstance(F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True), IRDimops)
+    assert not isinstance(F.Max(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)), IRDimops)
 
 
 def test_Squeeze():
@@ -651,20 +653,23 @@ def test_Min():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c, c -> a b c'
     op = F.Min(IRTensor([4]), IRTensor([2, 3, 4]))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'c, a b c -> a b c'
-    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True)
+    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2), True)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Min(IRTensor([2, 3, 4]), 2,IRObject(value=True, is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), 2, IRObject(value=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Min(IRTensor([2, 3, 4]), 2,IRObject(value=False, is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), 2, IRObject(value=False))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=True, is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=True))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=None, is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=None))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False),IRObject(value=IRObject(value=True), is_constant=False))
+    op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=IRObject(value=True)))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
+    # dynamic dim or keepdim keeps the op unregistered
+    assert not isinstance(F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True), IRDimops)
+    assert not isinstance(F.Min(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)), IRDimops)
 
 
 def test_FullLike():
