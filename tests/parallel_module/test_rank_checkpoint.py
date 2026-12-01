@@ -107,7 +107,14 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
         assert not target_opt.state
 
 
-def test_gather_region():
+# The general path copies the short runs of these small tensors by positions by default;
+# a minimum run of 1 copies them as slices, and a block of 1 splits the positions into many batches.
+@pytest.mark.parametrize('min_slice_run, block_numel', [
+    (checkpoint._MIN_SLICE_RUN, checkpoint._GATHER_BLOCK_NUMEL), (1, checkpoint._GATHER_BLOCK_NUMEL), (checkpoint._MIN_SLICE_RUN, 1),
+])
+def test_gather_region(monkeypatch, min_slice_run, block_numel):
+    monkeypatch.setattr(checkpoint, '_MIN_SLICE_RUN', min_slice_run)
+    monkeypatch.setattr(checkpoint, '_GATHER_BLOCK_NUMEL', block_numel)
     full = torch.arange(6 * 8, dtype=torch.float32).view(6, 8)
     box = (slice(0, 6), slice(0, 8))
     # Column shards (box shaped), row shards flattened in ZeRO-3 style, and a scalar.

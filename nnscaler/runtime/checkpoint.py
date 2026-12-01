@@ -105,6 +105,14 @@ def _flat_positions(index: Tuple[slice, ...], box_shape: List[int]) -> torch.Ten
     return positions
 
 
+# Runs at least this long are copied as slices in the general path of `_gather_region`;
+# shorter ones are copied by element positions, since a slice copy has a fixed cost of a few microseconds.
+_MIN_SLICE_RUN = 512
+# Shorter runs are copied in batches of about this many elements,
+# as their positions cost about 40 bytes of temporaries per element.
+_GATHER_BLOCK_NUMEL = 1 << 22
+
+
 def _gather_region(
     target: Tuple[slice, ...], shards: List[_Shard], flat: Optional[Tuple[int, int]] = None,
 ) -> torch.Tensor:
@@ -151,13 +159,12 @@ def _gather_region(
                 out[lo - flat[0]:hi - flat[0]] = data[lo + shift - src_flat[0]:hi + shift - src_flat[0]]
                 covered[lo - flat[0]:hi - flat[0]] = True
             continue
-        # General case: positions of the intersection elements in both flattened boxes.
+        # General case: the intersection is not one contiguous run in the flattened boxes.
         if dst_index:
-            # Keep only the leading-dim rows touched by both flattened ranges, so the position
-            # grids scale with the requested chunk rather than with the whole intersection.
-            # A flattened range covers whole rows except at its two ends, so the grids exceed
-            # the chunk by at most two rows (each `prod(shape[1:])` elements). The mask below
-            # still trims those partial end rows to the exact ranges.
+            # Keep only the leading-dim rows touched by both flattened ranges,
+            # so the runs below scale with the requested chunk rather than with the whole intersection.
+            # A flattened range covers whole rows except at its two ends;
+            # clipping each run below trims those partial end rows to the exact ranges.
             shift = src_index[0].start - dst_index[0].start  # source row = target row + shift
             row_t, row_s = math.prod(target_shape[1:]), math.prod(box_shape[1:])
             lo = max(dst_index[0].start, flat[0] // row_t, src_flat[0] // row_s - shift)
@@ -168,18 +175,36 @@ def _gather_region(
             src_index = (slice(lo + shift, hi + shift),) + src_index[1:]
         # The dims after `k`, the last dim the intersection does not span fully in both boxes,
         # are contiguous in both flattened spaces. So the intersection is made of runs,
-        # one per index of the dims before `k`, each copied as a slice clipped to both ranges.
-        k = first_or(reversed(range(len(inter))), lambda d: not inter[d].stop - inter[d].start == target_shape[d] == box_shape[d], default=0)
+        # one per index of the dims before `k`, clipped to both ranges.
+        # Long runs are copied as slices, short ones by element positions (see `_MIN_SLICE_RUN`).
+        k = first_or(
+            reversed(range(len(inter))),
+            lambda d: not inter[d].stop - inter[d].start == target_shape[d] == box_shape[d],
+            default=0,
+        )
         run = math.prod(i.stop - i.start for i in dst_index[k:])
         # The first element of each run: every index of the dims before `k`,
         # and only the start index of `k` and the dims after it.
-        dst_starts = _flat_positions(dst_index[:k] + tuple(slice(i.start, i.start + 1) for i in dst_index[k:]), target_shape)
-        src_starts = _flat_positions(src_index[:k] + tuple(slice(i.start, i.start + 1) for i in src_index[k:]), box_shape)
-        for t, s in zip(dst_starts.reshape(-1).tolist(), src_starts.reshape(-1).tolist()):
-            lo, hi = max(t, flat[0], src_flat[0] - s + t), min(t + run, flat[1], src_flat[1] - s + t)
-            if lo < hi:
-                out[lo - flat[0]:hi - flat[0]] = data[lo - t + s - src_flat[0]:hi - t + s - src_flat[0]]
-                covered[lo - flat[0]:hi - flat[0]] = True
+        dst_starts = _flat_positions(dst_index[:k] + tuple(slice(i.start, i.start + 1) for i in dst_index[k:]), target_shape).reshape(-1)
+        src_starts = _flat_positions(src_index[:k] + tuple(slice(i.start, i.start + 1) for i in src_index[k:]), box_shape).reshape(-1)
+        if run >= _MIN_SLICE_RUN:
+            for t, s in zip(dst_starts.tolist(), src_starts.tolist()):
+                lo, hi = max(t, flat[0], src_flat[0] - s + t), min(t + run, flat[1], src_flat[1] - s + t)
+                if lo < hi:
+                    out[lo - flat[0]:hi - flat[0]] = data[lo - t + s - src_flat[0]:hi - t + s - src_flat[0]]
+                    covered[lo - flat[0]:hi - flat[0]] = True
+            continue
+        # Short runs: expand a batch of runs into element positions and keep those inside both ranges.
+        offsets = torch.arange(run, device='cpu')
+        step = max(1, _GATHER_BLOCK_NUMEL // run)
+        for b in range(0, dst_starts.numel(), step):
+            target_positions = (dst_starts[b:b + step, None] + offsets).reshape(-1)
+            source_positions = (src_starts[b:b + step, None] + offsets).reshape(-1)
+            mask = (target_positions >= flat[0]) & (target_positions < flat[1]) \
+                & (source_positions >= src_flat[0]) & (source_positions < src_flat[1])
+            positions = target_positions[mask] - flat[0]
+            out[positions] = data[(source_positions[mask] - src_flat[0]).to(data.device)].to('cpu')
+            covered[positions] = True
 
     if not covered.all():
         raise ValueError(
