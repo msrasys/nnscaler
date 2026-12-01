@@ -183,23 +183,234 @@ def test_disabled_shuffle_does_not_reorder_rows():
     IRAdapterGener.check_zigzag_order(graph)
 
 
-@pytest.mark.parametrize('unshuffle', ['replicated', 'swapped'])
+@pytest.mark.parametrize('unshuffle', ['replicated', 'swapped', 'misaligned'])
 def test_unshuffle_must_be_partitioned_like_the_shuffle(unshuffle):
     # A replicated unshuffle gets process_group=None and returns its input unchanged; an unshuffle
-    # whose devices read other chunks than the shuffle wrote does not invert it either.
+    # whose devices read other chunks than the shuffle wrote or straddle groups does not invert it.
     source, shuffled, restored = [IRFullTensor([8, 4]) for _ in range(3)]
     nodes = []
     _partitioned(nodes, _PREFIX + 'wrap_maybe_shuffle', source, shuffled)
     for rank in range(2):
+        dev = rank
         if unshuffle == 'replicated':
             indices = ((0, 8), (0, 4))
-        else:
+        elif unshuffle == 'swapped':
             indices = (((1 - rank) * 4, (2 - rank) * 4), (0, 4))
+        else:
+            indices = ((rank * 4, (rank + 1) * 4), (0, 4))
+            dev = rank + 1
         node = IRFwOperation('wrap_maybe_unshuffle', _PREFIX + 'wrap_maybe_unshuffle',
                              [shuffled.select(indices, (0, 1))], 1)
         node.set_output(0, restored.select(indices, (0, 1)))
-        node.device = (rank,)
+        node.device = (dev,)
         nodes.append(node)
     graph = IRGraph(nodes, [source.tosub()], [restored.tosub()], 'zigzag')
     with pytest.raises(ValueError, match='not partitioned like the shuffle'):
         IRAdapterGener.check_zigzag_order(graph)
+
+
+def test_zigzag_unshuffle_across_pipeline_stages_accepted():
+    # Stage 0 shuffles on aligned CP group (0, 1); Stage 1 unshuffles on aligned CP group (2, 3)
+    source, shuffled, restored = [IRFullTensor([8, 4]) for _ in range(3)]
+    nodes = []
+    _partitioned(nodes, _PREFIX + 'wrap_maybe_shuffle', source, shuffled)
+    for rank in range(2):
+        indices = ((rank * 4, (rank + 1) * 4), (0, 4))
+        node = IRFwOperation('wrap_maybe_unshuffle', _PREFIX + 'wrap_maybe_unshuffle',
+                             [shuffled.select(indices, (0, 1))], 1)
+        node.set_output(0, restored.select(indices, (0, 1)))
+        node.device = (2 + rank,)
+        nodes.append(node)
+    graph = IRGraph(nodes, [source.tosub()], [restored.tosub()], 'zigzag')
+    IRAdapterGener.check_zigzag_order(graph)
+
+
+@pytest.mark.parametrize('unshuffle', [False, True])
+@pytest.mark.parametrize('shuffle_target', [False, True])
+def test_zigzag_scalar_loss_against_target(unshuffle, shuffle_target):
+    # Even when a final .sum() reduces the sequence dimension so the module output is a scalar,
+    # subtracting an unshuffled target from zigzag-ordered rows computes the wrong loss.
+    from nnscaler.graph.function.function import Sub, Sum
+
+    source, shuffled, target, diff, loss = [IRFullTensor([8, 4]) for _ in range(4)] + [IRFullTensor([1])]
+    nodes = []
+    _partitioned(nodes, _PREFIX + 'wrap_maybe_shuffle', source, shuffled)
+    lhs = shuffled
+    if unshuffle:
+        restored = IRFullTensor([8, 4])
+        _partitioned(nodes, _PREFIX + 'wrap_maybe_unshuffle', shuffled, restored)
+        lhs = restored
+    rhs = target
+    if shuffle_target:
+        shuffled_target = IRFullTensor([8, 4])
+        _partitioned(nodes, _PREFIX + 'wrap_maybe_shuffle', target, shuffled_target)
+        rhs = shuffled_target
+
+    for rank in range(2):
+        indices = ((rank * 4, (rank + 1) * 4), (0, 4))
+        sub_op = Sub(lhs.select(indices, (0, 1)), rhs.select(indices, (0, 1)))
+        sub_op.set_output(0, diff.select(indices, (0, 1)))
+        sub_op.device = (rank,)
+        sum_op = Sum(diff.select(indices, (0, 1)))
+        sum_op.set_output(0, loss.select(((0, 1),), (rank, 2)))
+        sum_op.device = (rank,)
+        nodes.extend([sub_op, sum_op])
+
+    graph = IRGraph(nodes, [source.tosub(), target.tosub()], [loss.tosub()], 'zigzag_loss')
+    if unshuffle != shuffle_target:
+        IRAdapterGener.check_zigzag_order(graph)
+    else:
+        with pytest.raises(ValueError, match='zigzag order'):
+            IRAdapterGener.check_zigzag_order(graph)
+
+
+@pytest.mark.parametrize('op_kind', ['cumsum', 'slice'])
+def test_zigzag_order_sensitive_op_before_scalar_reduction_rejected(op_kind):
+    from nnscaler.graph.function.function import CumSum, FullSlice, Sum
+
+    source, shuffled = IRFullTensor([8, 4]), IRFullTensor([8, 4])
+    loss = IRFullTensor([1])
+    nodes = []
+    _partitioned(nodes, _PREFIX + 'wrap_maybe_shuffle', source, shuffled)
+    if op_kind == 'cumsum':
+        seq_out = IRFullTensor([8, 4])
+        seq_op = CumSum(shuffled.tosub(), dim=0)
+    else:
+        seq_out = IRFullTensor([4, 4])
+        seq_op = FullSlice(shuffled.tosub(), slice(0, 4, 1), slice(0, 4, 1))
+    seq_op.set_output(0, seq_out.tosub())
+    seq_op.device = (0,)
+    sum_op = Sum(seq_out.tosub())
+    sum_op.set_output(0, loss.tosub())
+    sum_op.device = (0,)
+    graph = IRGraph(nodes + [seq_op, sum_op], [source.tosub()], [loss.tosub()], 'zigzag_seq')
+    with pytest.raises(ValueError, match='zigzag order'):
+        IRAdapterGener.check_zigzag_order(graph)
+
+
+class _WeightShapeReadModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.up = torch.nn.Linear(4, 8, bias=False)
+
+    def forward(self, x):
+        return (self.up(x) * self.up.weight.size(0)).sum()
+
+
+class _RowTPShapeReadModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.l0 = torch.nn.Linear(8, 4, bias=False)
+
+    def forward(self, x):
+        h = self.l0(x)
+        return h.sum() / h.size(0)
+
+
+class _PPStageShapeReadModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.l0 = torch.nn.Linear(4, 8, bias=False)
+        self.l1 = torch.nn.Linear(8, 4, bias=False)
+
+    def forward(self, x):
+        h = self.l0(x)
+        return (self.l1(h) * h.size(-1)).sum()
+
+
+def test_weight_shape_read_keeps_weight_sharded(tmp_path):
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import _replica, _tp, auto_multiref
+
+    def policy(graph, cfg):
+        auto_multiref(graph)
+        for node in graph.select(ntype=(IRFwOperation, IRDataOperation)):
+            if node.name == 'multiref':
+                continue
+            if node.name == 'linear':
+                _tp(graph, node, [0, 1], idx=1, dim=0)
+            else:
+                _replica(graph, node, [0, 1])
+        return graph
+
+    parallelize(
+        _WeightShapeReadModel(), {'x': torch.randn(3, 4)}, policy,
+        ComputeConfig(2, 2, trace_strategy='cpu', constant_folding=False),
+        gen_savedir=tmp_path, load_module=False, broadcast_strategy='none',
+    )
+    for file in tmp_path.rglob('gencode*.py'):
+        code = file.read_text()
+        assert 'torch.empty((4, 4)' in code
+        assert 'split_allgather(up_weight' not in code
+        assert 'nnscaler.runtime.function.full_size(' in code
+        assert 'scale=(2, 1)' in code
+
+
+def test_row_tp_partial_sum_shape_read_avoids_extra_allreduce(tmp_path):
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import _replica, _tp, auto_multiref
+
+    def policy(graph, cfg):
+        auto_multiref(graph)
+        for node in graph.select(ntype=(IRFwOperation, IRDataOperation)):
+            if node.name == 'multiref':
+                continue
+            if node.name == 'linear':
+                _tp(graph, node, [0, 1], idx=1, dim=1)
+            else:
+                _replica(graph, node, [0, 1])
+        return graph
+
+    parallelize(
+        _RowTPShapeReadModel(), {'x': torch.randn(3, 8)}, policy,
+        ComputeConfig(2, 2, trace_strategy='cpu', constant_folding=False),
+        gen_savedir=tmp_path, load_module=False, broadcast_strategy='none',
+    )
+    for file in tmp_path.rglob('gencode*.py'):
+        code = file.read_text()
+        assert 'nnscaler.runtime.adapter.all_reduce(' not in code
+        assert 'nnscaler.runtime.function.full_size(' in code
+        assert 'scale=(1, 1)' in code
+
+
+def test_pp_cross_stage_shape_read_avoids_allgather(tmp_path):
+    from nnscaler.graph.schedule.predefined import PredefinedSched
+    from nnscaler.graph.segment import IRSegment
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import _replica, _tp, auto_multiref
+
+    def policy(graph, cfg):
+        auto_multiref(graph)
+        l0, l1 = graph.select(name='linear')
+        graph.staging([l0, l1])
+        segs = [n for n in graph.nodes() if isinstance(n, IRSegment) and n.isfw()]
+        for node in graph.select(ntype=IRDataOperation):
+            _replica(graph, node, [0, 1])
+        for seg, devs in zip(segs, ([0, 1], [2, 3])):
+            for node in seg.nodes():
+                if not isinstance(node, IRFwOperation) or node.name == 'multiref':
+                    continue
+                if node is l0:
+                    _tp(graph, node, devs, idx=1, dim=0)
+                elif node is l1 or node.name == 'identity':
+                    _tp(graph, node, devs, idx=1 if node is l1 else 0, dim=1)
+                else:
+                    _replica(graph, node, devs)
+        PredefinedSched.sched_1f1b(graph, 2, len(segs))
+        return graph
+
+    parallelize(
+        _PPStageShapeReadModel(), {'x': torch.randn(4, 4)}, policy,
+        ComputeConfig(4, 4, use_end2end=True, trace_strategy='cpu', constant_folding=False),
+        gen_savedir=tmp_path, load_module=False, broadcast_strategy='none',
+    )
+    files = sorted(tmp_path.rglob('gencode*.py'))
+    assert len(files) == 4
+    for file in files:
+        code = file.read_text()
+        assert 'all_gather(' not in code
+        assert 'allgather_' not in code
+    stage1_code = next(f for f in files if f.name == 'gencode2.py').read_text()
+    assert 'nnscaler.runtime.function.full_size(' in stage1_code
+    assert 'scale=(1, 2)' in stage1_code
+
