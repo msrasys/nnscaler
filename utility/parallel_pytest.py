@@ -116,8 +116,7 @@ def main():
         import pytest_cov
 
         print(f'Coverage {coverage.__version__}, pytest-cov {pytest_cov.__version__}', flush=True)
-        coverage_dir = log_dir / 'coverage'
-        coverage_dir.mkdir(exist_ok=True)
+        coverage_dir = Path(tempfile.mkdtemp(prefix='coverage-', dir=log_dir))
 
     collector = Collector()
     collection_log = log_dir / 'collection.log'
@@ -137,19 +136,46 @@ def main():
     stopping = threading.Event()
 
     def kill_process_group(process):
-        # pytest, torchrun and its ranks share one session; SIGTERM lets them clean up first
+        # pytest, torchrun and its ranks share one session;
+        # SIGTERM lets them clean up first.
+        # Keep checking the process group even after pytest exits,
+        # so lingering children holding GPU resources still receive SIGKILL.
+        pgid = process.pid
         try:
-            os.killpg(process.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            process.wait()
+            return
+        deadline = time.monotonic() + 5
+        while True:
+            if process.poll() is None:
+                try:
+                    process.wait(timeout=min(0.1, max(0.0, deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    pass
+            if process.poll() is not None:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    return
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+            elif time.monotonic() >= deadline:
+                break
+        try:
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
+        process.wait()
+        kill_deadline = time.monotonic() + 2
+        while time.monotonic() < kill_deadline:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                os.killpg(pgid, 0)
             except ProcessLookupError:
-                pass
-            process.wait()
+                return
+            time.sleep(0.05)
 
     def run_attempt(index, nodeids, attempt):
         name = f'batch-{index:04d}' + (f'-retry-{attempt}' if attempt else '')
