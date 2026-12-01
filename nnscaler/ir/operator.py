@@ -49,8 +49,14 @@ class IRFwOperation(IRCell):
     def infer_shape(self) -> dict[int, tuple[Optional[int], ...]]:
         """
         Infer output value shape for each output.
-        A `None` entry indicates an unknown dimension length (e.g. annotated with `?`).
         Will not update graph or shape of `self._outputs`.
+
+        Returns:
+            Mapping from output index to its inferred shape tuple:
+            - An output index absent from the dict means its shape is not inferred
+              (e.g. non-tensor output or whole-tensor `?`), and `verify_shape` skips it.
+            - A `None` entry in a shape tuple means that dimension's length is unknown (`?`),
+              preserving dimension positions so `verify_shape` still checks rank and known dims.
         """
         # by default, no shape inference
         return {}

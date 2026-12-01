@@ -431,9 +431,9 @@ def test_irobject_args_constant_folding_false():
     assert str(F.Chunk(T(2, 4), O(2), dim=1).anno) == 'a ?^ -> a ?^, a ?^'
     assert str(F.ScaledDotProductAttention(T(1, 2, 4, 8), T(1, 2, 4, 8), T(1, 2, 4, 8), is_causal=O(False)).anno) \
         == 'a b f^ e^, a b c^ e^, a b c^ d -> a b f^ d'
-    # a dynamic reduction of a loss decides whether the batch dim is kept, so the op is kept unregistered
+    # a dynamic reduction of a loss decides whether the batch dim is kept, so its annotation becomes ? -> ?
     loss = F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none'))
-    assert not isinstance(loss, IRDimops)
+    assert str(loss.anno) == '?^, ?^ -> ?^'
     # a dynamic return_indices can give the indices at runtime
     assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
     # new_* keep their options, and a dynamic dtype (None at runtime takes the dtype of the input) is kept
@@ -478,9 +478,9 @@ def test_Max():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
     op = F.Max(IRTensor([2, 3, 4]), IRObject(value=2))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
-    # dynamic dim or keepdim keeps the op unregistered
-    assert not isinstance(F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True), IRDimops)
-    assert not isinstance(F.Max(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)), IRDimops)
+    # dynamic dim or keepdim replaces the annotation with ? -> ?, ?
+    assert str(F.Max(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True).anno) == '?^ -> ?^, ?^'
+    assert str(F.Max(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)).anno) == '?^ -> ?^, ?^'
 
 
 def test_Squeeze():
@@ -667,9 +667,9 @@ def test_Min():
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b, a b'
     op = F.Min(IRTensor([2, 3, 4]), IRObject(value=2), IRObject(value=IRObject(value=True)))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a b c^ -> a b 1, a b 1'
-    # dynamic dim or keepdim keeps the op unregistered
-    assert not isinstance(F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True), IRDimops)
-    assert not isinstance(F.Min(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)), IRDimops)
+    # dynamic dim or keepdim replaces the annotation with ? -> ?, ?
+    assert str(F.Min(IRTensor([2, 3, 4]), IRObject(value=2, is_constant=False), True).anno) == '?^ -> ?^, ?^'
+    assert str(F.Min(IRTensor([2, 3, 4]), 2, IRObject(value=True, is_constant=False)).anno) == '?^ -> ?^, ?^'
 
 
 def test_FullLike():

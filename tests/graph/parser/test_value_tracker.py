@@ -1443,13 +1443,15 @@ def test_dynamic_structure_arguments():
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(MyModule(), dummy_input, attr_savedir=tempdir, constant_folding=False)
     amax = [n for n in ir_graph.nodes() if n.signature == 'torch.amax'][0]
-    # kept as an unregistered op, with dynamic outputs
-    assert not isinstance(amax, IRDimops)
+    # annotation replaced with ? -> ?, not partitionable, with dynamic outputs
+    assert str(amax.anno) == '?^ -> ?^'
+    assert not amax.algorithm('dim').satisfy(idx=0, dim=0, num=2)
     assert not any(dt.is_constant for dt in amax.output(0).dim_tracks)
     one_hot = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
     assert not one_hot.algorithm('dim').satisfy(idx=0, dim=0, num=2)
     ce = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.cross_entropy'][0]
-    assert not isinstance(ce, IRDimops)
+    assert str(ce.anno) == '?^, ?^ -> ?^'
+    assert not ce.algorithm('dim').satisfy(idx=0, dim=0, num=2)
     assert not ce.output(0).dim_tracks[0].is_constant
 
 
@@ -1484,7 +1486,9 @@ def test_dynamic_dim_arguments_of_size_and_gather():
         zeros, _ = ir_graph.outputs()
         assert not zeros.dim_tracks[0].is_constant
         gather = [n for n in ir_graph.nodes() if n.signature == 'torch.gather'][0]
-        assert not isinstance(gather, IRDimops)
+        assert str(gather.anno) == '?^, ?^, ?^ -> ?^'
+        assert not gather.algorithm('dim').satisfy(idx=0, dim=0, num=2)
+        assert not any(dt.is_constant for dt in gather.output(0).dim_tracks)
 
 
 @replace_all_device_with('cpu')

@@ -719,6 +719,9 @@ class ValueTrack:
         self.is_constant = self.is_constant and other.is_constant
         self.is_dynamic_input = self.is_dynamic_input or other.is_dynamic_input
         if self.sym_expr is None:
+            # Keep the first expression when both exist;
+            # equal runtime lengths can have syntactically different expressions (e.g. `a - 1` and `b - 1`),
+            # and we do not solve symbolic equations across them yet.
             self.sym_expr = other.sym_expr
         return self
 
