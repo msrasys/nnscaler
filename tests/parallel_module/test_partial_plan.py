@@ -85,8 +85,16 @@ def _first_three_ranks(graph, cfg):
     return _plan_on_first_ranks(graph, cfg, 3, _replicate)
 
 
-def _gencode(gen_savedir, rank):
-    return next(Path(gen_savedir).rglob(f'gencode{rank}.py')).read_text()
+def _gencode(gen_savedir, rank, plan_ngpus):
+    # one file per plan rank is shared by all scale units
+    return next(Path(gen_savedir).rglob(f'gencode{rank % plan_ngpus}.py')).read_text()
+
+
+def _runtime_ranks(code, pattern, rank, plan_ngpus):
+    """Evaluate the communication ranks captured by `pattern` for runtime `rank`."""
+    expr = re.search(pattern, code).group(1)
+    scale_unit = type('ScaleUnit', (), {'scale_unit_index': rank // plan_ngpus})()
+    return eval(expr, {'self': scale_unit})
 
 
 @replace_all_device_with('cpu')
@@ -95,12 +103,12 @@ def test_codegen_inactive_plan_ranks(tmp_path):
     parallelize(Mlp(), {'x': torch.ones(2, 3)}, _tp_on_first_two_ranks,
                 ComputeConfig(3, 6), gen_savedir=tmp_path, load_module=False)
     for rank in (2, 5):
-        assert 'is_inactive_rank = True' in _gencode(tmp_path, rank)
+        assert 'is_inactive_rank = True' in _gencode(tmp_path, rank, 3)
     # Replica offsets follow the full plan size (3), not the number of active ranks (2).
     for rank, tp_ranks, dp_ranks in [(0, [0, 1], [0, 3]), (3, [3, 4], [0, 3]), (4, [3, 4], [1, 4])]:
-        code = _gencode(tmp_path, rank)
+        code = _gencode(tmp_path, rank, 3)
         assert 'is_inactive_rank' not in code
-        assert re.search(rf'allreduce_identity\(\w+, ranks={re.escape(str(tp_ranks))}\)', code)
+        assert _runtime_ranks(code, r'allreduce_identity\(\w+, ranks=(\[[^\]]*\[[^\]]*\]\])\)', rank, 3) == tp_ranks
         assert f'Reducer(ranks={dp_ranks}' in code
 
 
@@ -111,8 +119,8 @@ def test_codegen_active_ranks_not_dividing_runtime(tmp_path):
     parallelize(Encoder(), {'x': torch.ones(2, 3)}, _first_three_ranks,
                 ComputeConfig(4, 4), gen_savedir=tmp_path, load_module=False)
     for rank in range(3):
-        assert 'is_inactive_rank' not in _gencode(tmp_path, rank)
-    assert 'is_inactive_rank = True' in _gencode(tmp_path, 3)
+        assert 'is_inactive_rank' not in _gencode(tmp_path, rank, 4)
+    assert 'is_inactive_rank = True' in _gencode(tmp_path, 3, 4)
 
 
 @replace_all_device_with('cpu')
@@ -122,7 +130,7 @@ def test_codegen_declares_optimizer_groups_of_inactive_ranks(tmp_path):
     parallelize(Encoder(), {'x': torch.ones(2, 3)}, _first_rank_only,
                 ComputeConfig(2, 8, use_zero=1, zero_ngroups=2), gen_savedir=tmp_path, load_module=False)
     for rank in range(8):
-        code = _gencode(tmp_path, rank)
+        code = _gencode(tmp_path, rank, 2)
         for stride_group in ([0, 4], [1, 5], [2, 6], [3, 7]):
             assert f'comm_groups.append({stride_group})' in code
 
