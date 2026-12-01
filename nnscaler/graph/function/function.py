@@ -1191,7 +1191,7 @@ def _expr_of_track(track: ValueTrack, length: int) -> Any:
         return length
     if track.sym_expr is not None:
         return track.sym_expr
-    return ('track', track.value_id)
+    return f'#{track.value_id}'
 
 
 def _is_partitioned_dim(tensor: IRTensor, dim: int) -> bool:
@@ -1250,7 +1250,7 @@ def _sym_op(op: str, lhs: Any, rhs: Any) -> Any:
 
 def _set_sym_expr(track: ValueTrack, expr: Any) -> ValueTrack:
     """Record `expr` on a dynamic track (a constant needs no expression)."""
-    if isinstance(expr, tuple) and not track.is_constant:
+    if isinstance(expr, (str, tuple)) and not track.is_constant:
         track.sym_expr = expr
     return track
 
@@ -2583,8 +2583,8 @@ class _SymLen:
         """
         if isinstance(expr, int):
             return _SymLen(expr)
-        if expr[0] == 'track':
-            return _SymLen(1, {expr[1]: 1})
+        if isinstance(expr, str) and expr.startswith('#'):
+            return _SymLen(1, {int(expr[1:]): 1})
         lhs, rhs = _SymLen.of_expr(expr[1]), _SymLen.of_expr(expr[2])
         if expr[0] == 'mul':
             return lhs * rhs
@@ -2598,7 +2598,7 @@ class _SymLen:
         """The `ValueTrack.sym_expr` of this length, None if it has a symbol not related to a track."""
         def _expr_of_sym(k):
             if isinstance(k, int):
-                return ('track', k)
+                return f'#{k}'
             # a sub-expression from `of_expr`, otherwise a symbol of `_reshape_anno` not related to a track
             return k if k[0] in _SYM_OPS else None
 
@@ -2659,8 +2659,8 @@ def _exact_floordiv_syms(in_syms: List['_SymLen'], ou_syms: List['_SymLen']) -> 
     for sym in ou_syms:
         for k in sym.syms:
             if isinstance(k, tuple) and k[0] == 'floordiv' and isinstance(k[2], int) and k[2] > 0 \
-                    and isinstance(k[1], tuple) and k[1][0] == 'track':
-                vid = k[1][1]
+                    and isinstance(k[1], str) and k[1].startswith('#'):
+                vid = int(k[1][1:])
                 if vid in divisions and divisions[vid] != (k[2], k):
                     conflicts.add(vid)
                 divisions[vid] = (k[2], k)
@@ -2952,7 +2952,7 @@ def _reshape_anno(
             if sym.coef == 1 and len(sym.syms) == 1 and next(iter(sym.syms.values())) == 1 \
                     and next(iter(sym.syms)) in in_tracks_by_id:
                 ou_tracks[j] = in_tracks_by_id[next(iter(sym.syms))]
-            elif isinstance(sym.to_expr(), tuple):
+            elif isinstance(sym.to_expr(), (str, tuple)):
                 ou_tracks[j] = ValueTrack(is_constant=False, sym_expr=sym.to_expr())
     anno = OpAnno.create_op_str([in_anno], [ou_anno])
     return anno, rules, ou_tracks, ou_shape

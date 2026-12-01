@@ -158,9 +158,10 @@ class ValueTracker:
         which only makes view / reshape more conservative.
         """
         def _remap(e):
+            if isinstance(e, str) and e.startswith('#'):
+                vid = int(e[1:])
+                return f'#{self._vtm[vid].value_id if vid in self._vtm else vid}'
             if isinstance(e, tuple):
-                if e[0] == 'track':
-                    return ('track', self._vtm[e[1]].value_id if e[1] in self._vtm else e[1])
                 return (e[0], _remap(e[1]), _remap(e[2]))
             return e
 

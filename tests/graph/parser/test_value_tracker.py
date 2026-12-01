@@ -1228,7 +1228,7 @@ def test_sym_expr_of_derived_dims():
         ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 8), [0, 1])},
                                  attr_savedir=tempdir, constant_folding=False)
     x_in = ir_graph.inputs()[0]
-    b, s = (('track', dt.value_id) for dt in x_in.dim_tracks[:2])
+    b, s = (f'#{dt.value_id}' for dt in x_in.dim_tracks[:2])
     cat, pad, shift_l, shift_r, conv, zeros = ir_graph.outputs()
     assert cat.dim_tracks[1].sym_expr == ('add', s, s)
     assert pad.dim_tracks[1].sym_expr == ('add', s, 3)

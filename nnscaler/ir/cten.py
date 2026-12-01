@@ -657,9 +657,9 @@ class ValueTrack:
     # even when it is found equivalent to a constant (see ValueTracker).
     is_dynamic_input: bool = False
     # How the value is computed from other values, if known:
-    # an int, `('track', value_id)` for the value of another track,
+    # an int, `f'#{value_id}'` for the value of another track,
     # or `(op, lhs, rhs)` with op in 'add', 'sub', 'mul' and 'floordiv' on such expressions,
-    # e.g. a dim merged from (b, s, 4) by a view is `('mul', ('mul', ('track', b), ('track', s)), 4)`.
+    # e.g. a dim merged from (b, s, 4) by a view is `('mul', ('mul', f'#{b}', f'#{s}'), 4)`.
     # The tracks referred to have no expression themselves (they are inlined).
     # Only dependencies tell that a value is derived from others, but not how,
     # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
@@ -668,9 +668,9 @@ class ValueTrack:
     @staticmethod
     def expr_refers_to(expr: Any, value_ids: set[int]) -> bool:
         """Whether a `sym_expr` refers to any of the tracks."""
+        if isinstance(expr, str) and expr.startswith('#'):
+            return int(expr[1:]) in value_ids
         if isinstance(expr, tuple):
-            if expr[0] == 'track':
-                return expr[1] in value_ids
             return ValueTrack.expr_refers_to(expr[1], value_ids) or ValueTrack.expr_refers_to(expr[2], value_ids)
         return False
 

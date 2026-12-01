@@ -1519,7 +1519,7 @@ def test_new_registered_ops():
 
 
 def test_sym_op_folding():
-    s = ('track', 1)
+    s = '#1'
     assert F._sym_op('add', F._sym_op('sub', s, 1), 1) == s
     assert F._sym_op('floordiv', F._sym_op('floordiv', s, 2), 3) == ('floordiv', s, 6)
     # (s // -2) // -3 is not s // 6
