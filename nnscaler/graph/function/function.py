@@ -332,6 +332,8 @@ def _get_creator_anno_rules(size: Tuple[int], partitionable: bool) -> str:
     """
     Create annotation and transformation rules for creator
     """
+    if len(size) == 0:
+        return ' -> 1', []
     eshape = [str(dimlen) + ('' if partitionable else '^') for dimlen in size]
     anno = OpAnno.create_op_str([], [eshape])
     rules = []
@@ -486,10 +488,6 @@ def creation_function_size_check(op_name, size, *arg_size) -> Tuple[Union[int, I
     elif isinstance(size_val, (tuple, list)):
         if len(arg_size) > 0:
             raise ValueError(f"get illegal input size={size}, arg_size={arg_size} in {op_name}")
-        # convert scalar to shape (1,) tensor, nnscaler don't support empty shape [] now.
-        if len(size_val) == 0:
-            _logger.warning(f"detect tensor creation function {op_name} create a scalar, force it to create a shape [1] tensor instead")
-            size = (1,)
     else:
         raise ValueError(f"get unknown input type size={size} in {op_name}")
     return size
@@ -498,8 +496,14 @@ def creation_function_size_check(op_name, size, *arg_size) -> Tuple[Union[int, I
 def creation_function_dim_track(resolved_size: Union[IRObject, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
     if isinstance(resolved_size, IRObject):
         assert isinstance(resolved_size.value, (tuple, list))
+        if len(resolved_size.value) == 0:
+            # Scalar tensor is represented as shape (1,) in IRFullTensor.
+            return [ValueTrack.new([resolved_size])]
         return [ValueTrack.new([resolved_size]) for _ in resolved_size.value]
 
+    if len(resolved_size) == 0:
+        # Scalar tensor is represented as shape (1,) in IRFullTensor.
+        return [ValueTrack.new([])]
     dim_tracks = []
     for dim in resolved_size:
         if isinstance(dim, IRObject):
@@ -645,54 +649,13 @@ def Full(size, fill_value, *, out=None, dtype=None, layout=None,
 # Without them, `x.new_zeros(b, s, h)` is an unknown op with a dynamic input,
 # so all its output dims are conservatively dynamic, including the constant h,
 # and a following `view(b, s, 2, 8)` cannot be partitioned on h.
-def _is_scalar_size(size, arg_size) -> bool:
-    """Whether a creation size is empty, e.g. `x.new_zeros(())` for a scalar accumulator.
-
-    The creation ops create a shape (1,) tensor instead (see `creation_function_size_check`),
-    so such calls are kept as unregistered ops with their scalar results.
-    """
-    size_val = _unwrap_value(size)
-    return not arg_size and isinstance(size_val, (tuple, list)) and len(size_val) == 0
-
-
-def _plain_new(name: str, input, args: tuple, dtype, **kwargs) -> IRFwOperation:
-    # the device is handled by nnscaler
-    if dtype is not None:
-        kwargs['dtype'] = dtype
-    return _plain_op(name, f'torch.Tensor.{name}', [input, *args], **kwargs)
-
-
-def _new_creation(create_fn: Callable, name: str, input: IRTensor, size, arg_size: tuple,
-                  dtype, layout, device, **kwargs) -> IRDimops:
-    """`torch.Tensor.new_*` without a dtype, which takes the dtype of `input` at runtime.
-
-    The dtype at runtime can differ from the traced one (e.g. under autocast),
-    so it is not taken from the traced input like with a creation op,
-    which would make e.g. an fp32 buffer for fp16 values.
-    A dynamic dtype (e.g. a graph input) is passed as given,
-    as it can be None (the dtype of `input`) or not at runtime.
-    `input` is only read for its dtype (annotated as '?'), and the output dims are not partitioned.
-    """
-    creation_function_args_check(f'torch.Tensor.{name}', dtype=dtype, layout=layout, device=device)
-    if dtype is not None:
-        kwargs['dtype'] = dtype
-    size = creation_function_size_check(f'torch.Tensor.{name}', size, *arg_size)
-    anno, _ = _get_creator_anno_rules(_unwrap_value(size), False)
-    anno = OpAnno.create_op_str([['?']], [anno.split('->')[1].split()])
-    op = IRDimops(create_fn, name, f'torch.Tensor.{name}', [anno], [input], size=size, **kwargs)
-    return creation_function_set_dim_tracks(op, size)
-
-
 def NewZeros(input, size, *arg_size, dtype=None, layout=None, device=None, requires_grad=False,
              pin_memory=False, signature=None):
     """
     torch.Tensor.new_zeros(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
-    if _is_scalar_size(size, arg_size):
-        return _plain_new('new_zeros', input, (size,), dtype, requires_grad=requires_grad)
-    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
-        return _new_creation(NewZeros, 'new_zeros', input, size, arg_size, dtype, layout, device,
-                             requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None:
+        dtype = input.dtype
     return Zeros(size, *arg_size, dtype=dtype, layout=layout, device=device,
                  requires_grad=requires_grad, signature=signature)
 
@@ -702,11 +665,8 @@ def NewOnes(input, size, *arg_size, dtype=None, layout=None, device=None, requir
     """
     torch.Tensor.new_ones(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
-    if _is_scalar_size(size, arg_size):
-        return _plain_new('new_ones', input, (size,), dtype, requires_grad=requires_grad)
-    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
-        return _new_creation(NewOnes, 'new_ones', input, size, arg_size, dtype, layout, device,
-                             requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None:
+        dtype = input.dtype
     return Ones(size, *arg_size, dtype=dtype, layout=layout, device=device,
                 requires_grad=requires_grad, signature=signature)
 
@@ -716,11 +676,8 @@ def NewEmpty(input, size, *arg_size, dtype=None, layout=None, device=None, requi
     """
     torch.Tensor.new_empty(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
-    if _is_scalar_size(size, arg_size):
-        return _plain_new('new_empty', input, (size,), dtype, requires_grad=requires_grad, pin_memory=pin_memory)
-    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
-        return _new_creation(NewEmpty, 'new_empty', input, size, arg_size, dtype, layout, device,
-                             requires_grad=requires_grad, pin_memory=pin_memory)
+    if _unwrap_value(dtype) is None:
+        dtype = input.dtype
     return Empty(size, *arg_size, dtype=dtype, layout=layout, device=device,
                  requires_grad=requires_grad, pin_memory=pin_memory, signature=signature)
 
@@ -730,11 +687,8 @@ def NewFull(input, size, fill_value, *, dtype=None, layout=None, device=None, re
     """
     torch.Tensor.new_full(size, fill_value, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
-    if _is_scalar_size(size, ()):
-        return _plain_new('new_full', input, (size, fill_value), dtype, requires_grad=requires_grad)
-    if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
-        return _new_creation(NewFull, 'new_full', input, size, (), dtype, layout, device,
-                             fill_value=fill_value, requires_grad=requires_grad)
+    if _unwrap_value(dtype) is None:
+        dtype = input.dtype
     return Full(size, fill_value, dtype=dtype, layout=layout, device=device,
                 requires_grad=requires_grad, signature=signature)
 

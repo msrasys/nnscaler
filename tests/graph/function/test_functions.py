@@ -436,14 +436,13 @@ def test_irobject_args_constant_folding_false():
     assert str(loss.anno) == '?^, ?^ -> ?^'
     # a dynamic return_indices can give the indices at runtime
     assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
-    # new_* keep their options, and a dynamic dtype (None at runtime takes the dtype of the input) is kept
-    assert F.NewZeros(T(2, 4), (), requires_grad=True).kwargs == {'requires_grad': True}
+    # new_* keep their options, default dtype=None to input.dtype, and preserve scalar size=()
+    scalar_zeros = F.NewZeros(T(2, 4), (), requires_grad=True)
+    assert scalar_zeros.kwargs['size'] == () and scalar_zeros.kwargs['requires_grad'] is True
+    assert str(scalar_zeros.anno) == ' -> 1^'
     assert F.NewEmpty(T(2, 4), (2, 3), pin_memory=True).kwargs['pin_memory'] is True
-    dtype = O(None)
-    new_zeros = F.NewZeros(T(2, 4), (2, 3), dtype=dtype)
-    assert new_zeros.signature == 'torch.Tensor.new_zeros' and new_zeros.kwargs['dtype'].tid == dtype.tid
-    # the input is a whole tensor annotated as '?', whose dims are not partitionable
-    assert not new_zeros.algorithm('dim').satisfy(idx=0, dim=1, num=2)
+    new_zeros = F.NewZeros(T(2, 4, dtype=torch.float16), (2, 3))
+    assert new_zeros.signature == 'nnscaler.runtime.function.zeros' and new_zeros.kwargs['dtype'] == torch.float16
 
     # Non-IRDimops ops with IRObject arguments.
     sz = F.Size(T(2, 4), dim=O(1), signature='torch.Tensor.size')
@@ -759,6 +758,36 @@ def test_type():
     assert op.outputs()[0].value == "torch.int64"
     op = F.Type(IRTensor([3, 5], dtype=torch.int64),dtype=torch.int64)
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '* -> *' and op.kwargs['dtype'] == torch.int64
+
+
+def test_scalar_creation():
+    t = IRTensor([2, 4], dtype=torch.float16)
+    for size in ((), []):
+        ops = [
+            F.Empty(size),
+            F.Zeros(size),
+            F.Ones(size),
+            F.Rand(size),
+            F.Randn(size),
+            F.Full(size, 3.0),
+            F.NewEmpty(t, size),
+            F.NewZeros(t, size),
+            F.NewOnes(t, size),
+            F.NewFull(t, size, 3.0),
+        ]
+        for op in ops:
+            assert op.kwargs['size'] == size
+            assert str(op.anno) == ' -> 1^'
+            assert len(op.output(0).dim_tracks) == 1 and op.output(0).dim_tracks[0].is_constant
+            assert op.transform_space() == []
+
+    # Dynamic empty-tuple IRObject keeps size as given and marks the scalar dim track as dependent on it.
+    dyn_empty = IRObject(value=(), is_constant=False)
+    op = F.Zeros(dyn_empty)
+    assert op.kwargs['size'].tid == dyn_empty.tid
+    assert str(op.anno) == ' -> 1^'
+    assert len(op.output(0).dim_tracks) == 1
+    assert op.output(0).dim_tracks[0].deps == [dyn_empty.value_track.value_id]
     op = F.Type(IRTensor([3, 5], dtype=torch.int64),"torch.int64")
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == '* -> *' and op.kwargs['dtype'] == 'torch.int64'
     op = F.Type(IRTensor([3, 5], dtype=torch.int64), signature='torch.type')

@@ -963,10 +963,10 @@ def test_new_creation_ops():
         ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 16), [0, 1])},
                                  attr_savedir=tempdir, constant_folding=False)
     x_in = ir_graph.inputs()[0]
-    zeros = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.new_zeros'][0]
-    # the created tensor has the dims of x, and takes the dtype of x at runtime (e.g. under autocast)
-    assert zeros.input(0).parent.tid == x_in.parent.tid
-    assert 'dtype' not in zeros.kwargs
+    zeros = [n for n in ir_graph.nodes() if n.signature == 'nnscaler.runtime.function.zeros'][0]
+    # static dtype=None uses x's traced dtype and lowers to zeros (no input dependency on x)
+    assert len(zeros.inputs()) == 0
+    assert zeros.kwargs['dtype'] == x_in.dtype
     assert zeros.output(0).dim_tracks[0] is x_in.dim_tracks[0]
     assert zeros.output(0).dim_tracks[1] is x_in.dim_tracks[1]
     assert zeros.output(0).dim_tracks[2].is_constant
@@ -1193,9 +1193,11 @@ def test_whole_dim_slices_and_scalar_creation():
             # the whole dynamic dim is taken, so it keeps its track and stays partitionable
             a = x[:, 0:] * 2
             b = x[:, :x.size(1)] * 2
-            # a scalar accumulator is not turned into a shape (1,) tensor
+            # scalar creation ops keep empty size () instead of forcing shape (1,)
             acc = x.new_zeros(())
-            return a, b, acc + x.sum()
+            bias = torch.full((), 1.0)
+            zero = torch.zeros([])
+            return a, b, acc + bias + zero + x.sum()
 
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(2, 6, 8), [0, 1])},
@@ -1206,7 +1208,14 @@ def test_whole_dim_slices_and_scalar_creation():
     for n in slices:
         assert n.output(0).dim_tracks[1] is x_in.dim_tracks[1]
         assert n.algorithm('dim').satisfy(idx=0, dim=1, num=2)
-    assert any(n.signature == 'torch.Tensor.new_zeros' for n in ir_graph.nodes())
+    zeros_nodes = [n for n in ir_graph.nodes() if n.signature == 'nnscaler.runtime.function.zeros']
+    assert len(zeros_nodes) == 2
+    assert {tuple(n.kwargs['size']) for n in zeros_nodes} == {()}
+    assert all(str(n.anno) == ' -> 1^' and n.output(0).dim_tracks[0].is_constant
+               and not n.algorithm('dim').satisfy(idx=0, dim=0, num=2) for n in zeros_nodes)
+    full_nodes = [n for n in ir_graph.nodes() if n.signature == 'nnscaler.runtime.function.full']
+    assert len(full_nodes) == 1 and full_nodes[0].kwargs['size'] == ()
+    assert str(full_nodes[0].anno) == ' -> 1^' and full_nodes[0].output(0).dim_tracks[0].is_constant
 
 
 @replace_all_device_with('cpu')
