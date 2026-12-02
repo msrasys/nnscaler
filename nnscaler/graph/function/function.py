@@ -26,7 +26,7 @@ Rules:
    with shards as inputs and the arguments rewritten for them.
    The dims of a shard share the tracks of the full tensor,
    so a track (including its `sym_expr`) describes the full dim, not a partitioned dim of the shard.
-   Use `_expr_of_dim` and `_SymLen.of_dim` for the expression of an input dim,
+   Use `SymExpr.dim` and `_SymLen.of_dim` for the expression of an input dim,
    which take a partitioned dim as unknown.
    The outputs of a sub-op are replaced by the shards of the outputs,
    so the tracks set on its outputs are dropped,
@@ -36,6 +36,13 @@ Rules:
     a non-tensor `IRObject` output is kept as-is and renamed in place (`x.name = node.name`),
     so returning an input `IRObject` puts the same object/tid in both inputs and outputs and breaks SSA.
     Always create a new `IRObject`, passing `value_track=src.value_track` when the track should be preserved.
+11. Difference between a number (e.g. `4`) and `?` on an output dim in `OpAnno`:
+    - A number declares a constant dim (`deps = []`) unless the op explicitly attaches a track/deps
+      via `_set_output_dim_tracks` or `creation_function_set_dim_tracks` (e.g. `Zeros`/`Eye`/`NewTensor`).
+      Without an explicit track/deps, annotating a dynamic dim with its traced number turns it constant.
+    - `?` marks the dim as unknown (never partitionable, `infer_shape` returns `None`),
+      and `ValueTracker` automatically marks it dynamic depending on all dynamic inputs
+      (unless the op already attached an explicit track/deps).
 """
 
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
@@ -51,7 +58,7 @@ import math
 import logging
 from collections.abc import Iterable
 
-from nnscaler.ir.cten import IRTensor, IRObject, IR, ValueTrack
+from nnscaler.ir.cten import IRTensor, IRObject, IR, ValueTrack, SymExpr
 from nnscaler.ir.tensor import IRSubTensor, IRFullTensor
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.ir.operator import IRFwOperation
@@ -871,20 +878,17 @@ def _handle_broadcast_multi(ins_list: List[IRTensor]) -> Tuple[Tuple[List[str]],
         # inputs with the same track have the same length (e.g. `x + x * 2`)
         dyn_vids = {ins_list[idx].dim_tracks[dim - ins_ofst[idx]].value_id for idx in dyn_idxs}
         all_same = all(x[dim] == ins_shape[0][dim] for x in ins_shape)
-        if all_same and ins_shape[0][dim] == 1 and dyn_idxs and (len(dyn_vids) > 1 or len(dyn_idxs) < len(not_none_annos)):
+        if all_same and ins_shape[0][dim] == 1 and dyn_idxs:
             # All lengths are 1 when tracing, but a dynamic one can be larger at runtime,
-            # so the dims are not equal: a static 1 always broadcasts to the dynamic dim.
-            # With a single dynamic length, the output has it;
-            # with several, any of them may broadcast to another, so the output length is unknown.
+            # so static 1s broadcast to the dynamic dim(s).
             for idx, anno in enumerate(dim_annos):
                 if anno is not None and idx not in dyn_idxs:
                     ins_anno[idx][dim-ins_ofst[idx]] = '1'
             if len(dyn_vids) == 1:
-                # all dynamic inputs share one identifier with the output
-                for idx in dyn_idxs:
-                    ins_anno[idx][dim-ins_ofst[idx]] = not_none_anno
+                # All dynamic inputs share the same track (already annotated with `not_none_anno`).
                 out_anno.append(not_none_anno)
             else:
+                # Multiple distinct dynamic dims traced as 1 may broadcast to each other at runtime.
                 for idx in dyn_idxs:
                     ins_anno[idx][dim-ins_ofst[idx]] = '1'
                 out_anno.append('?')
@@ -967,16 +971,17 @@ def Expand(input, size, *arg_size, signature = None):
         entry = size_entries[out_idx]
         is_dynamic_arg = whole_dynamic if is_whole_size_ir else (isinstance(entry, IRObject) and not entry.is_constant)
         # 1. A whole-tuple IRObject size cannot have its entries rewritten, so freeze all dims.
-        # 2. A singleton dim may broadcast at runtime, so freeze it
-        #    unless its argument is a constant -1.
+        # 2. A singleton dim (dim == 1) cannot be partitioned and may broadcast at runtime, so freeze it.
         # 3. Otherwise the dim is partitionable:
         #    partitioning requires the input dim to be split without broadcast,
         #    so -1 is equivalent to the original argument in the partitioned op.
-        if is_whole_size_ir or (dim == 1 and (expand_dim != -1 or is_dynamic_arg)):
+        if is_whole_size_ir or dim == 1:
             edim_in[idx] += '^'
-            if expand_dim == -1:
+            if expand_dim == -1 and not is_dynamic_arg:
                 edim_ou[out_idx] = edim_in[idx]
             else:
+                # A dynamic -1 (traced as -1) can be a positive length at runtime and broadcast,
+                # so annotate as '?' instead of sharing `edim_in[idx]` (which could be constant).
                 edim_ou[out_idx] = '?' if is_dynamic_arg else str(expand_dim)
                 sized_out_dims.add(out_idx)
         else:
@@ -988,25 +993,20 @@ def Expand(input, size, *arg_size, signature = None):
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
 
     op = IRDimops(Expand, 'expand', signature, [anno], [input], rules, size=new_size)
-    # Propagate explicit IRObject target dim tracks onto the placeholder output,
-    # using the same convention as CubeArange / creation ops.
-    # Partitionable dims are left out: the annotation already ties them to the input dims.
-    sized_ir_dims = [
-        idx for idx in sorted(sized_out_dims)
-        if isinstance(size_entries[idx], IRObject) and size_entries[idx].value != -1
+    # Leading newly-added dims (`idx < exp_len - ori_len`) cannot be -1 in PyTorch expand,
+    # so `idx - (exp_len - ori_len)` is always in bounds when `d == -1`.
+    out_shape = [
+        input.shape[idx - (exp_len - ori_len)] if d == -1 else d
+        for idx, d in enumerate(size)
     ]
-    if sized_ir_dims:
-        out_shape = tuple(
-            input.shape[idx - (exp_len - ori_len)] if d == -1 else d
-            for idx, d in enumerate(size)
-        )
-        output = IRFullTensor(out_shape)
-        out_tracks = list(output.dim_tracks)
-        for idx in sized_ir_dims:
-            out_tracks[idx] = size_entries[idx].value_track
-        output.dim_tracks = out_tracks
-        op.set_output(0, output)
-    return op
+    # Attach explicit IRObject target dim tracks for dims decided by `size` (leading/broadcast dims).
+    # Exclude -1 (including dynamic -1, whose value is not a length and is tracked via '?');
+    # partitionable and static -1 dims are already linked to `input.dim_tracks` through shared identifiers.
+    return _set_output_dim_tracks(op, out_shape, {
+        idx: size_entries[idx].value_track
+        for idx in sized_out_dims
+        if isinstance(size_entries[idx], IRObject) and size_entries[idx].value != -1
+    })
 
 
 def ExpandAs(input, other, signature = None):
@@ -1052,17 +1052,14 @@ def Clone(input, *, memory_format=None, signature = None):
     return IRDimops(Clone, 'clone', signature, annos, [input])
 
 
-def BitwiseOr(input, other, *, out=None, signature=None):
-    """
-    torch.bitwise_or(input, other, *, out=None) → Tensor
-    """
-    assert out is None
-    if (not isinstance(input, IRObject)) and (not isinstance(other, IRObject)):
-        return input | other
-    assert isinstance(input, IRTensor) and isinstance(other, IRTensor)
-    lshape, rshape, oshape = _handle_broadcast(input, other)
-    annos = [OpAnno.create_op_str([lshape, rshape], [oshape])]
-    return IRDimops(BitwiseOr, 'bitwise_or', signature, annos, [input, other])
+def _elementwise_binary(create_fn: Callable, name: str, input, other, signature, **kwargs):
+    """An elementwise op on two tensors (broadcast) or a tensor and a scalar."""
+    if isinstance(input, IRTensor) and isinstance(other, IRTensor):
+        lshape, rshape, oshape = _handle_broadcast(input, other)
+        annos = [OpAnno.create_op_str([lshape, rshape], [oshape])]
+    else:
+        annos = ['*, ? -> *', '?, * -> *']
+    return IRDimops(create_fn, name, signature, annos, [input, other], **kwargs)
 
 
 def _bitwise_binary(create_fn: Callable, name: str, fn: Callable, input, other, signature):
@@ -1078,6 +1075,14 @@ def _bitwise_binary(create_fn: Callable, name: str, fn: Callable, input, other, 
     if (not isinstance(input, IRTensor)) and (not isinstance(other, IRTensor)):
         return IRPyFunc(signature, [input, other], [_compute_binary_op(input, other, fn, name)])
     return _elementwise_binary(create_fn, name, input, other, signature)
+
+
+def BitwiseOr(input, other, *, out=None, signature=None):
+    """
+    torch.bitwise_or(input, other, *, out=None) → Tensor
+    """
+    assert out is None
+    return _bitwise_binary(BitwiseOr, 'bitwise_or', operator.or_, input, other, signature)
 
 
 def BitwiseAnd(input, other, *, out=None, signature=None):
@@ -1138,79 +1143,11 @@ def _unwrap_value(obj: Union[IRObject, Any]):
         return obj
 
 
-_SYM_OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
-
-
-def _expr_of_track(track: ValueTrack, length: int) -> Any:
-    """The expression of a value with `track` for `ValueTrack.sym_expr`.
-
-    A constant is its value, and the expression of a track with one is inlined,
-    so that expressions only refer to tracks without expressions.
-    """
-    if track.is_constant:
-        return length
-    if track.sym_expr is not None:
-        return track.sym_expr
-    return f'#{track.value_id}'
-
-
-def _is_partitioned_dim(tensor: IRTensor, dim: int) -> bool:
-    """Whether a dim of an input is only a part of the full dim, given when creating a sub-op (see rule 9)."""
-    return isinstance(tensor, IRSubTensor) and tensor.shape[dim] != tensor.parent.shape[dim]
-
-
-def _expr_of_dim(tensor: IRTensor, dim: int) -> Any:
-    """The expression of a dim of an input tensor for `ValueTrack.sym_expr`.
-
-    A partitioned dynamic dim is unknown (None):
-    its track describes the full dim (see rule 9), e.g. `2 * b` for a shard of length b.
-    A constant dim has its shard length directly.
-    """
-    dt = tensor.dim_tracks[dim]
-    if dt.is_constant:
-        return tensor.shape[dim]
-    if _is_partitioned_dim(tensor, dim):
-        return None
-    return _expr_of_track(dt, tensor.shape[dim])
-
-
-def _expr_of_value(v: Any) -> Any:
-    """The expression of an int or an IRObject of int, None for other values."""
-    if IR.is_object(v):
-        if isinstance(v.value, int) and not isinstance(v.value, bool):
-            return _expr_of_track(v.value_track, v.value)
-        return None
-    return v if isinstance(v, int) and not isinstance(v, bool) else None
-
-
-def _sym_op(op: str, lhs: Any, rhs: Any) -> Any:
-    """The expression `(op, lhs, rhs)`, or None if an operand is unknown.
-
-    Constants are folded, so that equal values tend to have equal expressions,
-    e.g. `(s - 1) + 1` is `s` (a conv with kernel size 3 and padding 1), and `s - 1` is `s + -1`.
-    """
-    if lhs is None or rhs is None:
-        return None
-    if isinstance(lhs, int) and isinstance(rhs, int):
-        return _SYM_OPS[op](lhs, rhs)
-    if op == 'sub' and isinstance(rhs, int):
-        op, rhs = 'add', -rhs
-    if op in ('add', 'mul') and isinstance(lhs, int):
-        lhs, rhs = rhs, lhs  # the constant goes to the right
-    if isinstance(rhs, int) and isinstance(lhs, tuple) and lhs[0] == op and isinstance(lhs[2], int) \
-            and (op != 'floordiv' or rhs > 0):
-        # (x + a) + b = x + (a + b), (x * a) * b = x * (a * b),
-        # and (x // a) // b = x // (a * b) for a positive b
-        folded = lhs[2] * rhs if op in ('mul', 'floordiv') else lhs[2] + rhs
-        return _sym_op(op, lhs[1], folded)
-    if (op == 'add' and rhs == 0) or (op in ('mul', 'floordiv') and rhs == 1):
-        return lhs
-    return (op, lhs, rhs)
-
-
 def _set_sym_expr(track: ValueTrack, expr: Any) -> ValueTrack:
-    """Record `expr` on a dynamic track (a constant needs no expression)."""
-    if isinstance(expr, (str, tuple)) and not track.is_constant:
+    """Record `expr` on a dynamic track (`None` means no known symbolic expression)."""
+    if expr is not None:
+        assert not track.is_constant, f'Cannot set sym_expr on a constant track: {track}'
+        assert isinstance(expr, (str, tuple)), f'Expected symbolic expr, got {expr!r}'
         track.sym_expr = expr
     return track
 
@@ -1241,8 +1178,8 @@ def _compute_unary_op(input, fn, name):
 
 def _compute_binary_op(input, other, fn, name):
     out_val = fn(_unwrap_value(input), _unwrap_value(other))
-    op = next((name for name, op_fn in _SYM_OPS.items() if op_fn is fn), None)
-    expr = _sym_op(op, _expr_of_value(input), _expr_of_value(other)) if op is not None else None
+    op = next((name for name, op_fn in SymExpr.OPS.items() if op_fn is fn), None)
+    expr = SymExpr.op(op, SymExpr.value(input), SymExpr.value(other)) if op is not None else None
     return _derived_object(name, out_val, (input, other), expr)
 
 
@@ -1522,16 +1459,6 @@ def HardShrink(input, lambd=0.5, signature = None):
     return IRDimops(HardShrink, 'hardshrink', signature, ['* -> *'], [input], lambd=lambd)
 
 
-def _elementwise_binary(create_fn: Callable, name: str, input, other, signature, **kwargs):
-    """An elementwise op on two tensors (broadcast) or a tensor and a scalar."""
-    if isinstance(input, IRTensor) and isinstance(other, IRTensor):
-        lshape, rshape, oshape = _handle_broadcast(input, other)
-        annos = [OpAnno.create_op_str([lshape, rshape], [oshape])]
-    else:
-        annos = ['*, ? -> *', '?, * -> *']
-    return IRDimops(create_fn, name, signature, annos, [input, other], **kwargs)
-
-
 def Maximum(input, other, *, out=None, signature = None):
     return _elementwise_binary(Maximum, 'maximum', input, other, signature)
 
@@ -1638,7 +1565,7 @@ def Glu(input, dim=-1, signature = None):
     if not dim_track.is_constant:
         out_shape = list(input.shape)
         out_shape[dim_val] = half
-        vt = _set_sym_expr(ValueTrack.new([dim_track]), _sym_op('floordiv', _expr_of_dim(input, dim_val), 2))
+        vt = _set_sym_expr(ValueTrack.new([dim_track]), SymExpr.op('floordiv', SymExpr.dim(input, dim_val), 2))
         _set_output_dim_tracks(op, out_shape, {dim_val: vt})
     return op
 
@@ -2125,8 +2052,8 @@ def _dynamic_spatial_dims(
             vt = ValueTrack.new([dt] + arg_deps)
             if affine is not None and not arg_deps:
                 m, a, d, b = affine[k]
-                expr = _sym_op('mul', _expr_of_dim(input, len(input.shape) - len(in_sizes) + k), m)
-                expr = _sym_op('add', _sym_op('floordiv', _sym_op('add', expr, a), d), b)
+                expr = SymExpr.op('mul', SymExpr.dim(input, len(input.shape) - len(in_sizes) + k), m)
+                expr = SymExpr.op('add', SymExpr.op('floordiv', SymExpr.op('add', expr, a), d), b)
                 _set_sym_expr(vt, expr)
             out_tracks.append(vt)
     return in_annos, out_annos, out_tracks
@@ -2472,13 +2399,14 @@ def Contiguous(input, memory_format = None, signature = None):
 
 
 class _SymLen:
-    """The length of a dim as a product: a constant coefficient times dynamic symbols.
+    """A length represented as `coef * prod(sym ** power)` for provable grouping in view / reshape.
 
-    A symbol is the value id of a dynamic track,
-    or a unique key for a dynamic length that is not related to any track
-    (e.g. an entry of a dynamic size object, or a product like `x.size(0) * 4`, which has its own track).
-    Two lengths are provably equal at runtime only if their products are equal,
-    while the traced lengths can be equal by chance.
+    Each symbol is an unknown dynamic length:
+    - a `value_id` (int): the length of a dynamic dim or an IRObject (shared by equal tracks);
+    - a `sym_expr` tuple (e.g. `('add', '#b', -1)`): a non-product sub-expression;
+    - a non-track tuple (e.g. `('size', k)`, `('neg1',)`, `('shard', dim)`):
+      an entry of a dynamic size object, an unresolved -1, or a partitioned dynamic dim.
+    A constant length has `syms == {}` and `coef == length`.
     """
     __slots__ = ('coef', 'syms')
 
@@ -2487,9 +2415,9 @@ class _SymLen:
         self.syms = {s: n for s, n in (syms or {}).items() if n}
 
     @staticmethod
-    def of_track(track: ValueTrack, length: int) -> '_SymLen':
+    def of_track(track: ValueTrack, value: int) -> '_SymLen':
         if track.is_constant:
-            return _SymLen(length)
+            return _SymLen(value)
         if track.sym_expr is not None:
             # e.g. a dim merged from (b, s) by a view is b * s (see `ValueTrack.sym_expr`)
             return _SymLen.of_expr(track.sym_expr)
@@ -2508,7 +2436,7 @@ class _SymLen:
         dt = tensor.dim_tracks[dim]
         if dt.is_constant:
             return _SymLen(tensor.shape[dim])
-        if _is_partitioned_dim(tensor, dim):
+        if tensor.is_partitioned_dim(dim):
             return _SymLen(1, {('shard', dim): 1})
         return _SymLen.of_track(dt, tensor.shape[dim])
 
@@ -2540,7 +2468,7 @@ class _SymLen:
             if isinstance(k, int):
                 return f'#{k}'
             # a sub-expression from `of_expr`, otherwise a symbol of `_reshape_anno` not related to a track
-            return k if k[0] in _SYM_OPS else None
+            return k if k[0] in SymExpr.OPS else None
 
         exprs = [_expr_of_sym(k) for k in self.syms]
         if any(e is None for e in exprs):
@@ -2548,8 +2476,8 @@ class _SymLen:
         expr = None
         for k, e in sorted(zip(self.syms, exprs), key=lambda ke: repr(ke[0])):
             for _ in range(self.syms[k]):
-                expr = e if expr is None else _sym_op('mul', expr, e)
-        return self.coef if expr is None else _sym_op('mul', expr, self.coef)
+                expr = e if expr is None else SymExpr.op('mul', expr, e)
+        return self.coef if expr is None else SymExpr.op('mul', expr, self.coef)
 
     @property
     def is_constant(self) -> bool:
@@ -3148,7 +3076,7 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
             else:
                 vt = ValueTrack.new([dt] + pad_deps[i])
                 if not pad_deps[i]:
-                    _set_sym_expr(vt, _sym_op('add', _expr_of_dim(input, pad_start + i), pad_l + pad_r))
+                    _set_sym_expr(vt, SymExpr.op('add', SymExpr.dim(input, pad_start + i), pad_l + pad_r))
                 output.set_dim_track(pad_start + i, vt)
         op.set_output(0, output)
     return op
@@ -3229,7 +3157,7 @@ def CubeCat(*tensors, dim=0, signature = None):
         output = IRFullTensor(tuple(out_shape))
         expr = 0
         for t in tensors:
-            expr = _sym_op('add', expr, _expr_of_dim(t, dim_val))
+            expr = SymExpr.op('add', expr, SymExpr.dim(t, dim_val))
         output.set_dim_track(dim_val, _set_sym_expr(ValueTrack.new(cat_tracks), expr))
         op.set_output(0, output)
     return op
@@ -3290,7 +3218,7 @@ def _is_computed_from(obj: Any, track: ValueTrack) -> bool:
     vt = obj.value_track
     if vt.value_id == track.value_id or track.value_id in (vt.deps or []):
         return True
-    return ValueTrack.expr_refers_to(vt.sym_expr, {track.value_id})
+    return SymExpr.refers_to(vt.sym_expr, {track.value_id})
 
 
 def _check_fixed_num_outputs(op_name: str, count_args: List[Any], dim_val: int):
@@ -3510,17 +3438,17 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                     # `x[:, a:]` and `x[:, a:-k]` (constant a >= 0, k > 0) give the dim minus constants,
                     # assuming the dim stays long enough at runtime, as when tracing.
                     expr = None
-                    dim_expr = _expr_of_dim(tensor, in_idx)
+                    dim_expr = SymExpr.dim(tensor, in_idx)
                     if not slice_deps and traced_slice.step in (None, 1):
                         a = traced_slice.start or 0
                         b = traced_slice.stop
                         if a >= 0 and (b is None or b < 0):
-                            expr = _sym_op('sub', dim_expr, a - (b or 0))
+                            expr = SymExpr.op('sub', dim_expr, a - (b or 0))
                     elif traced_slice.start in (None, 0) and traced_slice.step in (None, 1) \
                             and isinstance(slicer_val.stop, IRObject) and all(d is slicer_val.stop for d in slice_deps):
                         # `x[:, :n * k]` with `n = L // k` for the dim length L (e.g. cropping to whole frames):
                         # the stop is not larger than L, so it is the length.
-                        stop_expr = _expr_of_value(slicer_val.stop)
+                        stop_expr = SymExpr.value(slicer_val.stop)
                         if isinstance(stop_expr, tuple) and stop_expr[0] == 'mul' and isinstance(stop_expr[2], int) \
                                 and stop_expr[1] == ('floordiv', dim_expr, stop_expr[2]) and stop_expr[2] > 0:
                             expr = stop_expr

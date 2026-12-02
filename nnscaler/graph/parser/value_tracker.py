@@ -6,7 +6,7 @@ import logging
 from typing import Any, Optional
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
-from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack
+from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack, SymExpr
 from nnscaler.ir.operator import IRFwOperation
 
 
@@ -294,7 +294,7 @@ class ValueTracker:
                         .difference(self._removed_value_ids)
                     )
                 rep_one.is_constant = rep_one.is_constant and self._vtm[vid].is_constant
-                if rep_one.sym_expr is None and not ValueTrack.expr_refers_to(self._vtm[vid].sym_expr, equiv_ids):
+                if rep_one.sym_expr is None and not SymExpr.refers_to(self._vtm[vid].sym_expr, equiv_ids):
                     # An expression of a member referring to the class itself is not a definition of it,
                     # e.g. `conv(x) + x` makes x's dim s equal to the conv output dim with `(s - 1) + 1`.
                     rep_one.sym_expr = self._vtm[vid].sym_expr
@@ -310,6 +310,7 @@ class ValueTracker:
                 # otherwise `_update_constness` would make it dynamic again.
                 rep_one.is_constant = True
                 rep_one.deps = []
+                rep_one.sym_expr = None
 
         self._propagate_tracks(nodes)
 

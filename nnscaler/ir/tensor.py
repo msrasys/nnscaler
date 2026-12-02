@@ -730,6 +730,9 @@ class IRSubTensor(IRTensor):
     def dim_tracks(self) -> Tuple[ValueTrack, ...]:
         return self.parent.dim_tracks
 
+    def is_partitioned_dim(self, dim: int) -> bool:
+        return self.shape[dim] != self.parent.shape[dim]
+
     @IRTensor.shape.setter
     def shape(self, val: Tuple[int]):
         # TODO: remove this function

@@ -131,13 +131,12 @@ def test_Expand():
         assert size[1].value == 2
 
     op = F.Expand(inp, o(10), o(-1))
-    assert_anno(op,  'a b -> a b')
+    assert_anno(op,  'a b^ -> a b^')
     assert [s.value for s in op.kwargs['size']] == [10, -1]
 
     op = F.Expand(inp, o(10), IRObject(value=-1, is_constant=False))
-    assert_anno(op,  'a b^ -> a b^')
-    assert op.kwargs['size'][0].value == 10
-    assert op.kwargs['size'][1].value == -1
+    assert_anno(op,  'a b^ -> a ?')
+    assert [s.value for s in op.kwargs['size']] == [10, -1]
 
     op = F.Expand(inp, 10, 10, 2)
     assert_anno(op, 'b c^ -> 10 b 2')
@@ -1568,11 +1567,12 @@ def test_new_registered_ops():
 
 
 def test_sym_op_folding():
+    from nnscaler.ir.cten import SymExpr
     s = '#1'
-    assert F._sym_op('add', F._sym_op('sub', s, 1), 1) == s
-    assert F._sym_op('floordiv', F._sym_op('floordiv', s, 2), 3) == ('floordiv', s, 6)
+    assert SymExpr.op('add', SymExpr.op('sub', s, 1), 1) == s
+    assert SymExpr.op('floordiv', SymExpr.op('floordiv', s, 2), 3) == ('floordiv', s, 6)
     # (s // -2) // -3 is not s // 6
-    assert F._sym_op('floordiv', F._sym_op('floordiv', s, -2), -3) == ('floordiv', ('floordiv', s, -2), -3)
+    assert SymExpr.op('floordiv', SymExpr.op('floordiv', s, -2), -3) == ('floordiv', ('floordiv', s, -2), -3)
 
 
 def test_new_tensor_of_dynamic_scalar():
