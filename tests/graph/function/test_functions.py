@@ -611,16 +611,24 @@ def test_NewTensor():
 
 def test_Setitem():
     set_val = IRObject(value=4, is_constant=False)
-    # the result holds the dynamic value set
+    # plain container with static index returns a shallow-copied plain container (no nested IRObject)
+    res = F.SetItem([1, 2, 3], 0, set_val)
+    assert res == [set_val, 2, 3]
+    # IRObject container unwraps items to plain values (no nested IRObject) and tracks dynamic deps
     op = F.SetItem(IRObject(value=[1, 2, 3]), 0, set_val)
-    assert op.outputs()[0].value == [set_val, 2, 3]
+    assert op.outputs()[0].value == [4, 2, 3]
     assert not op.outputs()[0].is_constant
     op = F.SetItem(IRObject(value=[1, 2, 3]), 0, 4)
+    assert op.outputs()[0].value == [4, 2, 3]
     assert op.outputs()[0].is_constant
 
     op = F.SetItem(IRObject(value=[1, 2, 3], is_constant=False), 0, set_val)
-    assert op.outputs()[0].value == [set_val, 2, 3]
+    assert op.outputs()[0].value == [4, 2, 3]
     assert not op.outputs()[0].is_constant
+
+    # Ifexpr unwraps container values so it does not produce a nested IRObject
+    if_op = F.Ifexpr(IRObject(value=True, is_constant=False), (set_val, 2), (1, 2))
+    assert if_op.outputs()[0].value == (4, 2)
 
     op = F.SetItem(IRTensor([3, 4, 5]), IRObject(value=slice(0, 5, 1)), IRObject(value=1.))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^, ?, ? -> a^ b^ c^'

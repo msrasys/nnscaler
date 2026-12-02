@@ -177,7 +177,7 @@ def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IR
     signature = 'nnscaler.runtime.function.ifexpr'
     cond_val = cond.value if isinstance(cond, IRObject) else cond
     result = true_value if cond_val else false_value
-    result_val= result.value if isinstance(result, IRObject) else result
+    result_val = result.value if isinstance(result, IRTensor) else _unwrap_value(result)
 
     return IRPyFunc(signature,
         inputs=[cond, true_value, false_value],
@@ -470,55 +470,10 @@ def creation_function_size_check(op_name, size, *arg_size) -> Tuple[Union[int, I
     return size
 
 
-def _is_container_dynamic(obj: IRObject) -> bool:
-    """Whether the plain items of a dynamic object (e.g. the ints of a list) are dynamic.
-
-    They are if the object itself is dynamic: a graph input, computed from dynamic values,
-    or of unknown origin (`deps is None`, e.g. returned by an unregistered python function).
-    An object that is dynamic only because it holds dynamic IRObjects
-    (e.g. `s = list(x.shape); s[-1] = 4`, see `SetItem`) has empty dependencies,
-    and keeps its plain items constant, while the IRObject items have their own tracks.
-    """
-    vt = obj.value_track
-    return not obj.is_constant and (vt.is_dynamic_input or vt.deps is None or bool(vt.deps))
-
-
-def _container_object(name: str, value: Any, self_deps: List[IRObject], unwrap: bool = False) -> IRObject:
-    """Build an IRObject for a container or sliced/indexed value while preserving `_is_container_dynamic`.
-
-    It is dynamic if `self_deps` is non-empty (its own structure or plain items are dynamic)
-    or if `value` holds any dynamic IRObject items.
-    When `unwrap` is True (e.g. a dynamic slice/index like `x.shape[n:]` or `s[n] = 4`),
-    element positions can change at runtime, so held non-tensor IRObjects are unwrapped
-    and every entry is treated as dynamic through this object.
-    When dynamic only through its held items (`self_deps` is empty),
-    its `deps` is `[]`, so `_is_container_dynamic` stays False and plain items remain constant.
-    """
-    if unwrap:
-        value = _unwrap_value(value)
-    is_constant = not self_deps and not ir_object_contains_dynamic(value)
-    out = IRObject(name=name, value=value, is_constant=is_constant)
-    if not is_constant:
-        out.value_track.deps = []
-        for v in self_deps:
-            out.value_track.add_dep(v)
-        out.value_track.is_constant = False
-    return out
-
-
 def creation_function_dim_track(resolved_size: Union[IRObject, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
     if isinstance(resolved_size, IRObject):
         assert isinstance(resolved_size.value, (tuple, list))
-        self_dynamic = _is_container_dynamic(resolved_size)
-        dim_tracks = []
-        for dim in resolved_size.value:
-            if isinstance(dim, IRObject):
-                dim_tracks.append(dim.value_track)
-            elif resolved_size.is_constant or self_dynamic:
-                dim_tracks.append(ValueTrack.new([resolved_size]))
-            else:
-                dim_tracks.append(ValueTrack.new([]))
-        return dim_tracks
+        return [ValueTrack.new([resolved_size]) for _ in resolved_size.value]
 
     dim_tracks = []
     for dim in resolved_size:
@@ -788,7 +743,7 @@ def NewTensor(data, *, dtype=None, device=None,
     kwargs = {'data': val, 'requires_grad': requires_grad,
               'dtype': dtype, 'pin_memory': pin_memory}
     if IR.is_object(data) and isinstance(data.value, (list, tuple)) \
-            and _is_container_dynamic(data):
+            and not data.is_constant:
         # The shape of dynamic list data (e.g. a list of lengths given as a graph input) can change at runtime.
         # Otherwise e.g. a mask built from `torch.tensor(lens)` takes the traced batch size as constant.
         # A scalar always gives the same shape, whatever its value.
@@ -1001,7 +956,7 @@ def Expand(input, size, *arg_size, signature = None):
     edim_ou = ShapeAnno.create_shape_str(size)
     edim_in = copy.copy(edim_ou[-ori_len:])
     is_whole_size_ir = isinstance(complete_size, IRObject)
-    whole_self_dynamic = is_whole_size_ir and _is_container_dynamic(complete_size)
+    whole_dynamic = is_whole_size_ir and not complete_size.is_constant
     size_entries = list(complete_size.value) if is_whole_size_ir else list(complete_size)
     # Keep the size arguments as given, so the unpartitioned op has exactly the user's semantics.
     # For example, a dimension traced as 6 can be 1 at runtime and still needs to broadcast
@@ -1014,7 +969,7 @@ def Expand(input, size, *arg_size, signature = None):
     for idx, (dim, expand_dim) in enumerate(zip(input.shape, size[-ori_len:])):
         out_idx = exp_len - ori_len + idx
         entry = size_entries[out_idx]
-        is_dynamic_arg = (not entry.is_constant) if isinstance(entry, IRObject) else whole_self_dynamic
+        is_dynamic_arg = whole_dynamic if is_whole_size_ir else (isinstance(entry, IRObject) and not entry.is_constant)
         # 1. A whole-tuple IRObject size cannot have its entries rewritten, so freeze all dims.
         # 2. A singleton dim may broadcast at runtime, so freeze it
         #    unless its argument is a constant -1.
@@ -1032,7 +987,7 @@ def Expand(input, size, *arg_size, signature = None):
             rules.append(TransformRule([DimopSplit.D(idx)], [DimopSplit.D(out_idx)], _expand_modifier(out_idx)))
     for idx in range(exp_len - ori_len):
         entry = size_entries[idx]
-        is_dynamic_arg = (not entry.is_constant) if isinstance(entry, IRObject) else whole_self_dynamic
+        is_dynamic_arg = whole_dynamic if is_whole_size_ir else (isinstance(entry, IRObject) and not entry.is_constant)
         edim_ou[idx] = '?' if is_dynamic_arg else str(size[idx])
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
 
@@ -2499,15 +2454,15 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
     else:
         sections = [_unwrap_value(s) for s in unwrap_split_size]
         is_whole_ir = isinstance(split_size_or_sections, IRObject)
-        raw_sections = list(split_size_or_sections.value) if is_whole_ir else list(split_size_or_sections)
-        whole_deps = [split_size_or_sections] if is_whole_ir and _is_container_dynamic(split_size_or_sections) else []
-        for raw in raw_sections:
-            if isinstance(raw, IRObject) and not raw.is_constant:
-                out_tracks.append(raw.value_track)  # the output has the length of this section
-            elif whole_deps:
-                out_tracks.append(ValueTrack.new(whole_deps))
-            else:
-                out_tracks.append(None)
+        if is_whole_ir:
+            whole_deps = [split_size_or_sections] if not split_size_or_sections.is_constant else []
+            out_tracks.extend(ValueTrack.new(whole_deps) if whole_deps else None for _ in sections)
+        else:
+            for raw in split_size_or_sections:
+                if isinstance(raw, IRObject) and not raw.is_constant:
+                    out_tracks.append(raw.value_track)  # the output has the length of this section
+                else:
+                    out_tracks.append(None)
     out_tracks += [None] * (len(sections) - len(out_tracks))
     assert sum(sections) == tensor.shape[dim_val]
     edim_in = ShapeAnno.create_shape_str(tensor.shape)
@@ -2746,7 +2701,6 @@ def _reshape_anno(
     in_tracks = list(input.dim_tracks)
     entries, whole_size = _reshape_size_entries(size)
     is_whole_size_dynamic = whole_size is not None and not whole_size.is_constant
-    is_whole_size_self_dynamic = whole_size is not None and _is_container_dynamic(whole_size)
     if not in_shape or not entries:
         # scalar tensor, no need to partition
         return '1 -> 1', [], {}, [_unwrap_value(d) for d in entries]
@@ -2766,7 +2720,7 @@ def _reshape_anno(
             ou_syms.append(None)  # resolved below
         elif isinstance(d, IRObject):
             ou_syms.append(_SymLen.of_track(d.value_track, d.value))
-        elif is_whole_size_self_dynamic:
+        elif is_whole_size_dynamic:
             # an entry of a dynamic size object is not related to any track
             ou_syms.append(_SymLen(1, {('size', k): 1}))
         else:
@@ -2956,7 +2910,7 @@ def _reshape_anno(
     for j, d in enumerate(entries):
         if isinstance(d, IRObject) and not d.is_constant and j != neg1_idx:
             ou_tracks[j] = d.value_track
-        elif is_ou_dyn[j] and not (neg1_unknown and j == neg1_idx) and not is_whole_size_self_dynamic:
+        elif is_ou_dyn[j] and not (neg1_unknown and j == neg1_idx) and not is_whole_size_dynamic:
             sym = ou_syms[j]
             if sym.coef == 1 and len(sym.syms) == 1 and next(iter(sym.syms.values())) == 1 \
                     and next(iter(sym.syms)) in in_tracks_by_id:
@@ -3174,13 +3128,16 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
     # Dynamic pad arguments of each padded dim (in the same order as `pad_vals`):
     # the padded length changes with them even if the input dim is constant.
     is_whole_pad_ir = isinstance(pad, IRObject) and not isinstance(pad.value, int)
-    pad_args = list(pad.value) if is_whole_pad_ir else (list(pad) if isinstance(pad, (list, tuple)) else [pad])
-    whole_pad_deps = [pad] if is_whole_pad_ir and _is_container_dynamic(pad) else []
-    pad_deps = [
-        whole_pad_deps + [a for a in (arg_l, arg_r) if isinstance(a, IRObject) and not a.is_constant]
-        for arg_l, arg_r in zip(pad_args[::2], pad_args[1::2])
-    ]
-    pad_deps.reverse()
+    if is_whole_pad_ir:
+        whole_pad_deps = [pad] if not pad.is_constant else []
+        pad_deps = [list(whole_pad_deps) for _ in range(pad_dim_num)]
+    else:
+        pad_args = list(pad) if isinstance(pad, (list, tuple)) else [pad]
+        pad_deps = [
+            [a for a in (arg_l, arg_r) if isinstance(a, IRObject) and not a.is_constant]
+            for arg_l, arg_r in zip(pad_args[::2], pad_args[1::2])
+        ]
+        pad_deps.reverse()
 
     gener = iter(string.ascii_lowercase)
     prefix_anno = ShapeAnno.create_shape_str(input.shape[:-pad_dim_num], iterator=gener)
@@ -3636,7 +3593,7 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 output_shape_unkonwn = True
             else:
                 lshape = list_shape(slicer_val)
-                if isinstance(slicer, IRObject) and _is_container_dynamic(slicer):
+                if isinstance(slicer, IRObject) and not slicer.is_constant:
                     # The length of a dynamic list (e.g. a graph input) can change at runtime.
                     # Otherwise `x[:, ids]` takes the traced length of ids as constant.
                     for _ in lshape:
@@ -3782,12 +3739,7 @@ def Repeat(tensor, repeats: _VariadicInt, *arg_repeats, signature = None):
         complete_repeats = (repeats,) + arg_repeats
     repeats, _ = extract_variadic(complete_repeats)
     if isinstance(complete_repeats, IRObject):
-        # The plain items of a dynamic object are constant
-        # if it is dynamic only for holding IRObjects (see `_is_container_dynamic`).
-        self_dynamic = _is_container_dynamic(complete_repeats)
-        repeats_is_dynamic = [
-            not r.is_constant if isinstance(r, IRObject) else self_dynamic for r in complete_repeats.value
-        ]
+        repeats_is_dynamic = [not complete_repeats.is_constant] * len(complete_repeats.value)
     else:
         repeats_is_dynamic = [isinstance(r, IRObject) and not r.is_constant for r in complete_repeats]
 
@@ -4275,30 +4227,23 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
             out = val
         else:
             index_deps = _dynamic_arg_objects(index)
-            self_deps = ([obj] if _is_container_dynamic(obj) else []) + index_deps
             if isinstance(val, IRObject):
                 if not index_deps:
-                    # The item itself, with its track (e.g. `s[0]` of `s = list(x.shape)` is x's dim).
-                    # Otherwise the value is an IRObject wrapped in another one, which view / reshape reject.
+                    # A wrapped graph input can hold an IRObject item; preserve its track without nesting.
                     out = IRObject(name='getitem', value=val.value, value_track=val.value_track)
                     return IRPyFunc(signature, [obj, index], [out])
-                # An element picked by a dynamic index is dynamic, even if the element itself is constant.
                 val = val.value
-            # A plain element is dynamic if the container or index is dynamic by itself (see `_is_container_dynamic`),
-            # and a sliced sub-container (e.g. `s[:2]`) is also dynamic if it holds dynamic items.
-            out = _container_object('getitem', val, self_deps, unwrap=bool(index_deps))
+            deps = ([obj] if not obj.is_constant else []) + index_deps
+            out = _derived_object('getitem', _unwrap_value(val), tuple(deps))
         return IRPyFunc(signature, [obj, index], [out])
     # obj is not a IRObject, index is a IRObject
     if any_ir_object_satisfy(index, lambda a: isinstance(a, IRObject)):
         index_deps = _dynamic_arg_objects(index)
         val = obj[_unwrap_value(index)]
-        if IR.is_object(val):
-            # e.g. `x.shape[d]`: the item is an IRObject, which is not wrapped in another one
-            if not index_deps:
-                out = IRObject(name='getitem', value=val.value, value_track=val.value_track)
-                return IRPyFunc(signature, [obj, index], [out])
-            val = val.value
-        out = _container_object('getitem', val, index_deps, unwrap=bool(index_deps))
+        if not index_deps:
+            # Static index into a plain container: return the item or sliced container directly without nesting.
+            return val
+        out = _derived_object('getitem', _unwrap_value(val), tuple(index_deps))
         return IRPyFunc(signature, [obj, index], [out])
     return obj[index]
 
@@ -4353,21 +4298,20 @@ def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union
         # because we cannot annotate the tensor inside tuple/dict, so here we flatten the idxes.
         return IRDimops(SetItem, 'setitem', signature, [anno], [obj, *idxes, val])
 
-    # Only an object or index dynamic by itself makes the plain items dynamic (see `_is_container_dynamic`),
-    # while a dynamic item set (e.g. an IRObject of x's dim) keeps its own track,
-    # e.g. `s[-1] = 4; s[-2] = 8` on `s = list(x.shape)` keeps 4 and 8 constant.
     index_deps = _dynamic_arg_objects(index)
-    self_deps = ([obj] if IR.is_object(obj) and _is_container_dynamic(obj) else []) + index_deps
-    index = _unwrap_value(index)
-    if isinstance(obj, IRObject):
-        obj = obj.value
+    unwrap_index = _unwrap_value(index)
+    if not isinstance(obj, IRObject) and not index_deps:
+        # Static-index update on a plain container (e.g. `s = list(x.shape); s[-1] = 4`):
+        # return a shallow-copied plain container directly so item IRObjects keep their tracks
+        # without producing a nested IRObject.
+        obj = copy.copy(obj)
+        obj[unwrap_index] = val
+        return obj
 
-    # not sure if it is safe the original obj be modified,
-    # we can not get the original value in the following program if we need it but it is inplace modified,
-    # here use shallow copy to prevent modify the original obj
-    obj = copy.copy(obj)
-    obj[index] = val
-    out = _container_object('object', obj, self_deps, unwrap=bool(index_deps))
+    raw_obj = copy.copy(obj.value if isinstance(obj, IRObject) else obj)
+    raw_obj[unwrap_index] = val
+    deps = ([obj] if isinstance(obj, IRObject) and not obj.is_constant else []) + index_deps + _dynamic_arg_objects(raw_obj)
+    out = _derived_object('object', _unwrap_value(raw_obj), tuple(deps))
     return IRPyFunc(signature, [__a, __b, __c], [out])
 
 
@@ -4376,8 +4320,7 @@ def Len(__obj: Any, signature = None) -> Union[Any, IRPyFunc]:
     if isinstance(__obj, IRTensor):
         return IRPyFunc(signature, [__obj], [IRObject(value=__obj.shape[0], value_track=__obj.dim_tracks[0])])
     elif isinstance(__obj, IRObject):
-        # the length is fixed unless the object is dynamic by itself (see `_is_container_dynamic`)
-        return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj.value), is_constant=not _is_container_dynamic(__obj))])
+        return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj.value), is_constant=__obj.is_constant)])
     else:
         return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj))])
 
@@ -4508,8 +4451,8 @@ def MakeTuple(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return tuple(inputs)
 
-    self_deps = [inputs] if IR.is_object(inputs) and _is_container_dynamic(inputs) else []
-    ir_value = _container_object('tuple', tuple(inputs.value), self_deps)
+    deps = (inputs,) if not inputs.is_constant else ()
+    ir_value = _derived_object('tuple', tuple(_unwrap_value(inputs.value)), deps)
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
 
@@ -4523,8 +4466,8 @@ def MakeList(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return list(inputs)
 
-    self_deps = [inputs] if IR.is_object(inputs) and _is_container_dynamic(inputs) else []
-    ir_value = _container_object('list', list(inputs.value), self_deps)
+    deps = (inputs,) if not inputs.is_constant else ()
+    ir_value = _derived_object('list', list(_unwrap_value(inputs.value)), deps)
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
 

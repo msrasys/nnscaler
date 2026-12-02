@@ -1633,4 +1633,9 @@ def test_container_object_preserves_item_tracks():
     assert exp_sub.dim_tracks[0].value_id == x_dim0
     assert [dt.is_constant for dt in z_dyn.dim_tracks] == [False, False]
     assert [dt.is_constant for dt in padded.dim_tracks] == [False, False, True]
+    # No node output should be a nested IRObject (IRObject holding another IRObject in its value)
+    for node in ir_graph.nodes():
+        for out in node.outputs():
+            if IR.is_object(out):
+                assert not IR.contains_object(out.value), f'nested IRObject in {node}: {out}'
 
