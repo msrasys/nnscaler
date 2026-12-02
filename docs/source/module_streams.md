@@ -56,6 +56,11 @@ the independent module, then completion. The compiler keeps inputs alive across
 these phases and validates that the module does not consume unfinished outputs.
 An exception in the module still joins submitted work before releasing storage.
 
+Use `stream='default'` with `launch_after` to run a branch on the current
+computation stream between the backend submission and its result wait. This
+mode uses the backend's communication stream and works with eager branches.
+The branch can resume after another async operation when it has a split.
+
 `operators` optionally selects signature globs inside a module invocation.
 Exclusive local layout adapters and builtin metadata reads follow that branch;
 other producer computations do not move implicitly. Operator selection cannot
@@ -94,6 +99,16 @@ submitting backward communication and installing its result wait.
 The compiler retains the required graph edges and prioritizes the selected
 backward branch without moving its input or parameter accumulators. The anchor
 must remain on the caller stream and follow all selected forward chunks.
+
+For caller-stream backward overlap, the cooperating backend invokes its custom
+autograd Function with `nnscaler.apply_async_backward(Function, *args)`. It
+captures the launch point in forward and returns
+`nnscaler.finish_async_backward(point, event.current_stream_wait, gradients)`
+after submitting its backward transport. Pass `None` for a synchronous result.
+The input boundary releases independent backward work, joins the result event
+and then publishes the gradients to their consumers. Each invocation and
+autograd task owns its gradients. The backend must keep every input and output
+storage safe on its private stream until completion.
 
 ```python
 ModuleStreamRule('*.mlp', stream='experts', recompute_only=True)
@@ -242,6 +257,10 @@ async operator using `capture_async_backward()` and `record_ready()`.
 `accumulate_weight_grads=True` allows a cooperative backend to add directly to
 native parameter gradients, avoiding a temporary dW buffer and its final add.
 CUDA parameters must have exclusive compiler-proven affinity to the dW stream.
+For caller-stream dW, direct accumulation also requires a previous ordinary
+publication by the same leaf node on the device's physical default stream.
+Changing the caller stream or replacing an existing gradient buffer uses
+ordinary publication; a later backward can reuse the newly verified buffer.
 Tensor hooks, reducer-owned parameters and partial `autograd.grad` requests
 retain ordinary gradient publication. This option requires serialized backward
 tasks and does not support custom AccumulateGrad node hooks. Callbacks always

@@ -71,6 +71,67 @@ def test_budget_falls_back_to_normal_recompute():
     assert point.budget.used == 0
 
 
+def test_caller_backward_reuses_one_layer_budget_in_a_single_graph_task():
+    class Anchor(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            ctx.point = nnscaler.capture_async_backward()
+            return value.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.point.record_ready()
+            ctx.point.submitted()
+            return grad
+
+    x = torch.linspace(-1, 1, 8, requires_grad=True)
+    budget = Budget(x.numel() * x.element_size())
+    points = [Prefetch('default', budget) for _ in range(3)]
+    value = expected = x
+    def transform(v):
+        return v.sin().square()
+
+    for point in points:
+        value = checkpoint(transform, value, use_reentrant=False,
+                           context_fn=lambda p=point, v=value: p.contexts((v,)))
+        with point:
+            value = Anchor.apply(value)
+        expected = transform(expected)
+    dx, = torch.autograd.grad(value.sum(), x)
+    reference, = torch.autograd.grad(expected.sum(), x)
+    torch.testing.assert_close(dx, reference)
+    assert budget.peak == budget.limit and budget.used == 0
+    for point in points:
+        assert point.stats['estimated_bytes'] == point.stats['retained_bytes'] == budget.limit
+        assert point.stats['launched'] == point.stats['reused'] == point.stats['consumer_releases'] == 1
+        assert point.stats['budget_skips'] == 0
+
+
+def test_pruned_backward_cache_does_not_count_as_reused():
+    class Anchor(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value, independent):
+            ctx.point = nnscaler.capture_async_backward()
+            return value + independent
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.point.record_ready()
+            ctx.point.submitted()
+            return grad, grad
+
+    x = torch.linspace(-1, 1, 8, requires_grad=True)
+    independent = torch.ones_like(x, requires_grad=True)
+    point = Prefetch('default', Budget(1024))
+    y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False, context_fn=lambda: point.contexts((x,)))
+    with point:
+        z = Anchor.apply(y, independent)
+    observed, = torch.autograd.grad(z.sum(), independent)
+    torch.testing.assert_close(observed, torch.ones_like(independent))
+    assert point.stats['launched'] == 1 and point.stats['reused'] == point.stats['consumer_releases'] == 0
+    assert point.budget.used == 0
+
+
 def test_prefetch_restores_rng_and_releases_abandoned_graph():
     torch.manual_seed(71)
     x = torch.randn(16, requires_grad=True)

@@ -26,7 +26,10 @@ from nnscaler.runtime.weight_accumulator import WeightGradientAccumulator, prepa
 from nnscaler.runtime.stream import ModuleStreams
 from nnscaler.runtime.async_op import AsyncResult, register_async_op
 from nnscaler.runtime.checkpoint_tail import checkpoint_save_for_backward, register_checkpoint_tail
-from nnscaler.runtime.backward import BackwardLaunchPoint, BackwardValue, after_backward, capture_async_backward
+from nnscaler.runtime.backward import (
+    BackwardLaunchPoint, BackwardValue, after_backward, apply_async_backward,
+    capture_async_backward, finish_async_backward,
+)
 from nnscaler.runtime.function.function import (
     anchor,
     constant_folding,

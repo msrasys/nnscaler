@@ -74,6 +74,111 @@ def test_deferred_pruned_weights_release_inputs_without_running_callbacks():
     assert order == ['communication'] and w.grad is None and not region.tasks
 
 
+@pytest.mark.parametrize('requested', ['input', 'weight', 'both'])
+def test_caller_submits_only_live_weights_before_result_wait(requested):
+    class Anchor(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            from nnscaler.runtime.backward import capture_async_backward
+            ctx.point = capture_async_backward()
+            return x * 2
+
+        @staticmethod
+        def backward(ctx, dy):
+            ctx.point.record_ready()
+            order.append('submit')
+            ctx.point.submitted()
+            order.append('wait')
+            return dy * 2
+
+    x = torch.randn(5, 4, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(4, 6))
+    order = []
+    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True, direct_parameter_grads=True)
+    controlled = region.after_backward(x)
+    with region.backward_point():
+        h = Anchor.apply(controlled)
+    with region.operator():
+        actual = fragment(h, w, order)
+    expected = (x * 2) @ w
+    inputs = {'input': (x,), 'weight': (w,), 'both': (x, w)}[requested]
+    for keep in (True, False):
+        order.clear()
+        observed = torch.autograd.grad(actual.sum(), inputs, retain_graph=keep)
+        reference = torch.autograd.grad(expected.sum(), inputs, retain_graph=keep)
+        torch.testing.assert_close(observed, reference)
+        assert x.grad is w.grad is None and not region.tasks
+        if requested == 'input':
+            assert order == ['submit', 'wait']
+        else:
+            assert len(order) == 3 and order[0] == 'submit' and isinstance(order[1], int) and order[2] == 'wait'
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, monkeypatch):
+    from contextlib import nullcontext
+    from nnscaler.runtime.stream import register_parameter_stream
+    from nnscaler.runtime.weight_accumulator import _AccumulationTask
+
+    w = torch.nn.Parameter(torch.zeros(3, device=device))
+    register_parameter_stream(w, 'default')
+    if device == 'cpu':
+        default, external = object(), object()
+        monkeypatch.setattr(torch.cuda, 'default_stream', lambda _: default)
+        monkeypatch.setattr(torch.cuda, 'current_stream', lambda _: default)
+    else:
+        default, external = torch.cuda.default_stream(w.device), torch.cuda.Stream(device=w.device)
+    # Keep one native leaf node alive, as overlapping outstanding forwards do.
+    # A new node has no publication evidence and must warm up independently.
+    with torch.cuda.stream(default) if device == 'cuda' else nullcontext():
+        leaf = torch.autograd.graph.get_gradient_edge(w).node
+    results = []
+
+    def step(stream):
+        task = _AccumulationTask()
+        region = WeightGradientAccumulator('default', (w,), defer_until_backward=True, direct_parameter_grads=True)
+        region.stream = stream
+
+        class Contribution(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, weight):
+                return weight * 1
+
+            @staticmethod
+            def backward(ctx, grad):
+                buffer = region._parameter_buffer(0, task)
+                results.append(buffer is not None)
+                if buffer is None:
+                    return grad
+                buffer.add_(grad)
+                return None
+
+        with torch.cuda.stream(stream) if device == 'cuda' else nullcontext():
+            Contribution.apply(w).sum().backward()
+        for hook in task.hooks:
+            hook.remove()
+
+    step(default)  # Observe ordinary AccumulateGrad.
+    step(default)
+    step(external)  # A non-default caller always uses ordinary publication.
+    if device == 'cuda':
+        torch.cuda.synchronize(w.device)
+    torch.testing.assert_close(w.grad, torch.full_like(w, 3))
+    w.grad = torch.full_like(w, 10)
+    step(default)  # Caller substituted storage; obtain a new native receipt.
+    step(default)
+    torch.testing.assert_close(w.grad, torch.full_like(w, 12))
+    w.grad = None
+    step(default)
+    register_parameter_stream(w, 'other_module')
+    register_parameter_stream(w, 'default')  # Conflicting users remain mixed.
+    step(default)
+    assert leaf is torch.autograd.graph.get_gradient_edge(w).node
+    torch.testing.assert_close(w.grad, torch.full_like(w, 2))
+    assert results == [False, True, False, False, True, True, False]
+
+
 def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
     import gc
     from nnscaler.runtime.weight_accumulator import weight_backward_scopes

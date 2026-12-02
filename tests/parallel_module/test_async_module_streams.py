@@ -121,6 +121,57 @@ def test_pending_completion_uses_rebound_input_and_is_single_use():
 
 
 @replace_all_device_with('cpu', force=True)
+def test_generated_caller_branch_between_async_submission_and_wait(tmp_path, monkeypatch):
+    from nnscaler import apply_async_backward, capture_async_backward, finish_async_backward
+
+    stages = []
+
+    class Prepared(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, value):
+            ctx.point = capture_async_backward()
+            ctx.save_for_backward(x)
+            return value
+
+        @staticmethod
+        def backward(ctx, grad):
+            x, = ctx.saved_tensors
+            result = torch.zeros_like(grad)
+            stages.append('submit')
+
+            def wait():
+                stages.append('wait')
+                result.copy_(grad * x.cos())
+
+            return finish_async_backward(ctx.point, wait, (result, None))
+
+    monkeypatch.setattr(submitted_sin, '_nnscaler_async_op',
+                        (submit_sin, lambda value, x: apply_async_backward(Prepared, x, value)))
+    model = AsyncModel()
+    reference = copy.deepcopy(model)
+    rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin',
+                            overlap_backward=True, backward_on='*.submitted_sin')
+    parallelize(model, {'x': torch.randn(4, 8, requires_grad=True)}, 'dp',
+                ComputeConfig(1, 1, module_streams=(rule,)), gen_savedir=tmp_path, load_module=False)
+    code = next(tmp_path.rglob('gencode0.py')).read_text()
+    assert code.index('_module_streams.submit(') < code.index('torch.nn.functional.linear(') < code.index('.complete(')
+    assert 'CallerBackwardWindow(' in code
+    assert 'AsyncOperators()' in code and '_module_streams.fork(' not in code
+    cls = _load_parallel_module_class(AsyncModel, gen_savedir=tmp_path, rank=0)
+    generated = new_empty(cls, device='cpu', init_params=True)
+    x = torch.randn(4, 8, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    for parameter in generated.parameters():
+        parameter.register_hook(lambda grad: stages.append('shared'))
+    generated(x).square().sum().backward()
+    reference(ref_x).square().sum().backward()
+    assert stages == ['submit', *(['shared'] * len(list(generated.parameters()))), 'wait']
+    torch.testing.assert_close(x.grad, ref_x.grad)
+    for name, parameter in generated.named_parameters():
+        torch.testing.assert_close(parameter.grad, reference.get_parameter(generated.fullmap[name].orig_name).grad)
+
+
+@replace_all_device_with('cpu', force=True)
 def test_async_hooks_and_grad_context_keep_original_semantics(tmp_path, monkeypatch):
     from nnscaler.policies import pas_dp
     from nnscaler.ir.operator import IRFwOperation

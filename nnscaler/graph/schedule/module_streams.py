@@ -49,15 +49,18 @@ class ModuleStreamRule:
     accumulate_weight_grads: bool = False
     cuda_graph: bool | str = False
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 39, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 41, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f'{name} must be a nonempty string')
-        if (self.stream == 'default' and self.recompute_prefetch_on is None
-                and not (self.recompute_only and self.recompute_saved_state and self.recompute_ready_on is None)):
-            raise ValueError('Module streams must use a distinct, named stream except for caller-stream checkpoint replay')
+        if self.stream == 'default' and not (
+            self.recompute_prefetch_on or (self.recompute_only and self.recompute_saved_state and not self.recompute_ready_on)
+            or (self.weight_backward_only and self.backward_on)
+            or (self.launch_after and not self.resume_before and not self.cuda_graph)
+        ):
+            raise ValueError('The caller stream requires an asynchronous after-launch window, anchored dW, or checkpoint replay')
         for name in (
             'launch_before',
             'launch_after',
@@ -94,8 +97,9 @@ class ModuleStreamRule:
                 raise ValueError('Operator selection cannot split modules or select recompute regions')
         if self.recompute_ready_on is not None and not self.recompute_only:
             raise ValueError('recompute_ready_on requires a recompute_only rule')
-        if self.recompute_saved_state and (not self.recompute_only or self.recompute_prefetch_on):
-            raise ValueError('recompute_saved_state requires a recompute_only rule without prefetch')
+        if self.recompute_saved_state and (not self.recompute_only or
+                (self.recompute_prefetch_on and not (self.stream == 'default' and self.recompute_prefetch_phase == 'backward'))):
+            raise ValueError('Saved-state replay supports ordinary recomputation or backward prefetch on the caller')
         if self.recompute_prefetch_on is not None:
             if not self.recompute_only or self.recompute_ready_on is not None:
                 raise ValueError('Checkpoint prefetch requires recompute_only without recompute_ready_on')
@@ -422,7 +426,7 @@ def plan_module_streams(nodes, outputs, rules):
                     overlap_backward=rule.overlap_backward,
                     backward_anchor=backward_anchor,
                     retain_backward_outputs=backward_override is not None,
-                    prioritize_backward=backward_override is not None,
+                    prioritize_backward=backward_override is not None or (rule.stream == 'default' and rule.overlap_backward),
                     cuda_graph=rule.cuda_graph,
                 )
                 regions[key] = region

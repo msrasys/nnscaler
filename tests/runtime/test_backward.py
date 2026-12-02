@@ -58,6 +58,88 @@ def test_nested_backward_regions_share_one_input_event(monkeypatch):
     assert capture_async_backward() is None
 
 
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('select', ['both', 'one', 'shared', 'error'])
+def test_caller_backward_joins_multiple_inputs_before_accumulation(select, device):
+    from nnscaler.runtime.backward import (
+        CallerBackwardWindow, apply_async_backward, backward_boundaries,
+        capture_async_backward, finish_async_backward, prioritize_backward,
+    )
+
+    calls = []
+    communication = torch.cuda.Stream() if device == 'cuda' else None
+
+    class Transport(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, a, b):
+            ctx.point = capture_async_backward()
+            return a + 2 * b
+
+        @staticmethod
+        def backward(ctx, grad):
+            a, b = torch.zeros_like(grad), torch.zeros_like(grad)
+            calls.append('submit')
+            if communication is not None:
+                communication.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(communication):
+                    grad.record_stream(communication)
+                    torch.cuda._sleep(2_000_000)
+                    a.copy_(grad)
+                    b.copy_(2 * grad)
+                    done = communication.record_event()
+
+            def wait():
+                calls.append('wait')
+                if communication is not None:
+                    torch.cuda.current_stream().wait_event(done)
+                else:
+                    a.copy_(grad)
+                    b.copy_(2 * grad)
+
+            return finish_async_backward(ctx.point, wait, (a, b))
+
+    x, y = [torch.randn(5, device=device, requires_grad=True) for _ in range(2)]
+    independent = y.sin()
+    def observe(grad):
+        calls.append('shared')
+        if select == 'error':
+            raise RuntimeError('shared backward failed')
+    independent.register_hook(observe)
+    prioritize_backward((independent,), backward_boundaries((y,)))
+    with CallerBackwardWindow((independent,)) as window:
+        # Both asynchronous slots contribute to x, along with an ordinary
+        # consumer. No partial tensor may reach autograd's addition.
+        output = apply_async_backward(Transport, x, x) + x + independent
+    if select == 'error':
+        with pytest.raises(RuntimeError, match='shared backward failed'):
+            output.sum().backward()
+        assert calls == ['submit', 'shared', 'wait']
+        assert not window.pending
+        return
+    inputs = {'both': (x, y), 'one': (x,), 'shared': (y,)}[select]
+    for _ in range(2):
+        calls.clear()
+        grads = torch.autograd.grad(output.sum(), inputs, retain_graph=True)
+        for value, grad in zip(inputs, grads):
+            torch.testing.assert_close(grad, torch.full_like(x, 4) if value is x else y.cos())
+        assert calls == (['submit', 'wait'] if select == 'one' else ['submit', 'shared', 'wait'])
+        assert not window.pending
+
+
+def test_backward_submit_exception_still_joins_transport():
+    from nnscaler.runtime.backward import BackwardLaunchPoint, finish_async_backward
+
+    class Failed(BackwardLaunchPoint):
+        def submitted(self):
+            raise RuntimeError('failed independent computation')
+
+    calls = []
+    with pytest.raises(RuntimeError, match='failed independent computation'):
+        finish_async_backward(Failed(()), lambda: calls.append('wait'), ())
+    assert calls == ['wait']
+
+
 class _Front(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, packet):

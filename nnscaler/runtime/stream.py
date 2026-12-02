@@ -87,6 +87,11 @@ def _get_module_stream(device, name):
 def register_parameter_stream(param, name):
     """Set compiler-proven stream affinity without mutating parameter objects."""
     identity = id(param)
+    previous = _parameter_stream_names.get(identity)
+    if previous is not None and previous[0]() is param and previous[1] != name:
+        # A leaf shared by two compiled modules cannot regain exclusivity by
+        # being registered last by the module with a more specific policy.
+        name = None
 
     def remove(reference):
         entry = _parameter_stream_names.get(identity)
@@ -133,25 +138,17 @@ def parameter_gradient_stream(param):
     else:
         # Use the compiler-proven gradient stream, including deferred dW.
         # Never reset an existing graph or an accumulator's registered hooks.
-        with torch.cuda.stream(_get_module_stream(param.device, entry[1])):
+        stream = (torch.cuda.default_stream(param.device) if entry[1] == 'default'
+                  else _get_module_stream(param.device, entry[1]))
+        with torch.cuda.stream(stream):
             yield
 
 
-class ModuleStreams:
-    """Run independent branches on CUDA streams and join their completion events.
-
-    PyTorch autograd retains the forward stream of each backward operator.
-    Publish outputs before handing them to caller-stream consumers.
-    """
+class AsyncOperators:
+    """Own asynchronous submissions until their caller-stream consumers join."""
 
     def __enter__(self):
-        self.caller = torch.cuda.current_stream()
-        self.events, self.ready = {}, {}
-        self.joined, self.streams = set(), {self.caller}
-        self.owners = []
         self.pending_ops = []
-        self.region_streams, self.backward_points = {}, {}
-        self.prepared = {}
         return self
 
     def submit(self, operator, *args, **kwargs):
@@ -160,6 +157,29 @@ class ModuleStreams:
         pending = PendingOp(operator, args, kwargs)
         self.pending_ops.append(pending)
         return pending
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        for pending in self.pending_ops:
+            pending.close()
+        self.pending_ops.clear()
+
+
+class ModuleStreams(AsyncOperators):
+    """Run independent branches on CUDA streams and join their completion events.
+
+    PyTorch autograd retains the forward stream of each backward operator.
+    Publish outputs before handing them to caller-stream consumers.
+    """
+
+    def __enter__(self):
+        super().__enter__()
+        self.caller = torch.cuda.current_stream()
+        self.events, self.ready = {}, {}
+        self.joined, self.streams = set(), {self.caller}
+        self.owners = []
+        self.region_streams, self.backward_points = {}, {}
+        self.prepared = {}
+        return self
 
     def stream(self, name):
         """Return a shared named stream on this region's device."""
@@ -290,9 +310,7 @@ class ModuleStreams:
             self.joined.add(key)
 
     def __exit__(self, exc_type, exc_value, traceback):
-        for pending in self.pending_ops:
-            pending.close()
-        self.pending_ops.clear()
+        super().__exit__(exc_type, exc_value, traceback)
         for key in self.events:
             self.join(key)
         if exc_type is not None:

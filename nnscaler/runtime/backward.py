@@ -4,7 +4,9 @@
 """Autograd ordering and temporary values for cooperating CUDA-stream branches."""
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from threading import local
+import weakref
 
 import torch
 
@@ -172,6 +174,151 @@ class _BackwardLaunchPoints:
     def submitted(self):
         for point in self.points:
             point.submitted()
+
+
+class _PendingGradients:
+    """Keep the backend event and its tensors private until the first consumer."""
+
+    def __init__(self, gradients, wait, stream):
+        self.gradients = gradients
+
+        def join():
+            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                wait()
+
+        # GraphTask completion also joins pruned inputs. The engine can discard
+        # its callback on an exception; dropping the callback must then join too.
+        self.wait = weakref.finalize(self, join)
+        self.wait.atexit = False
+
+    def __call__(self):
+        self.wait()
+        self.gradients = ()
+
+
+class _WaitForBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, window, *inputs):
+        ctx.window = window
+        ctx.set_materialize_grads(False)
+        return inputs
+
+    @staticmethod
+    def backward(ctx, *gradients):
+        pending = ctx.window.pending.pop(torch._C._current_graph_task_id(), None)
+        if pending is not None:
+            pending.wait()
+            gradients, pending.gradients = pending.gradients, ()
+        return None, *gradients
+
+
+class _ReleaseBackwardBranches(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, count, *inputs):
+        ctx.count = count
+        ctx.dependencies = len(inputs) - count
+        ctx.set_materialize_grads(False)
+        return inputs[:count]
+
+    @staticmethod
+    def backward(ctx, *gradients):
+        return (None, *gradients, *((None,) * ctx.dependencies))
+
+
+class CallerBackwardWindow(BackwardLaunchPoint):
+    """Release independent caller-stream backwards after the backend submits.
+
+    The private wait node owns every differentiable input edge of the backend.
+    Until it runs, autograd receives only undefined gradients. This includes
+    its gradient accumulation and broadcast-reduction paths.
+    """
+
+    def __init__(self, dependencies):
+        super().__init__(())
+        self.dependencies = tuple(t for t in dependencies if t.requires_grad)
+        self.indices = None
+        self.stream = None
+        self.pending = weakref.WeakValueDictionary()
+
+    def record_ready(self):
+        # The independent work is already ordered on the backend's caller.
+        pass
+
+    def bind(self, args):
+        if not self.dependencies or not torch.is_grad_enabled():
+            return args
+        if self.indices is not None:
+            raise RuntimeError('A caller backward window belongs to a single backend operation')
+        indices = tuple(i for i, t in enumerate(args) if isinstance(t, torch.Tensor) and t.requires_grad)
+        if not indices:
+            return args
+        values = tuple(args[i] for i in indices)
+        devices = {t.device for t in (*values, *self.dependencies)}
+        if len(devices) != 1:
+            raise ValueError('Caller backward windows require a single device')
+        device = values[0].device
+        self.stream = torch.cuda.current_stream(device) if device.type == 'cuda' else None
+        self.indices = indices
+        gated = _WaitForBackward.apply(self, *values)
+        # The gate is private and has exactly one contributor per slot. Prefer
+        # every released branch over joining the backend, irrespective of how
+        # recently its forward nodes were constructed.
+        gated[0].grad_fn._set_sequence_nr(0)
+        controlled = _ReleaseBackwardBranches.apply(len(values), *gated, *self.dependencies)
+        self.dependencies = ()
+        args = list(args)
+        for i, value in zip(indices, controlled):
+            args[i] = value
+        return args
+
+    def defer(self, wait, gradients):
+        task = torch._C._current_graph_task_id()
+        if self.indices is None or task < 0 or torch.is_grad_enabled() or torch.is_anomaly_enabled():
+            return False
+        if self.stream is not None and torch.cuda.current_stream(self.stream.device) != self.stream:
+            return False
+        if task in self.pending:
+            raise RuntimeError('Duplicate async backward result in one graph task')
+        pending = _PendingGradients(tuple(gradients[i] for i in self.indices), wait, self.stream)
+        self.pending[task] = pending
+        torch.autograd.Variable._execution_engine.queue_callback(pending)
+        return True
+
+
+def apply_async_backward(function, *args):
+    """Bind the direct tensor inputs of a cooperating autograd Function.
+
+    Call from the public operator before Function.apply, while autograd is
+    recording. The backend must use capture_async_backward in forward and
+    finish_async_backward at its gradient return boundary.
+    """
+    point = getattr(_active, 'backward', None)
+    while point is not None:
+        if isinstance(point, CallerBackwardWindow):
+            args = point.bind(args)
+            break
+        point = point.previous
+    return function.apply(*args)
+
+
+def finish_async_backward(point, wait, gradients):
+    """Publish backend gradients after the active computation window.
+
+    A backend that supplies a result event must protect all its inputs and
+    outputs through completion, just as for registered forward submissions.
+    """
+    try:
+        if point is not None:
+            point.submitted()
+            points = point.points if isinstance(point, _BackwardLaunchPoints) else (point,)
+            for entry in points:
+                if wait is not None and isinstance(entry, CallerBackwardWindow) and entry.defer(wait, gradients):
+                    wait = None  # The graph-task-owned input gate now holds the event.
+                    return (None,) * len(gradients)
+        return gradients
+    finally:
+        if wait is not None:
+            wait()
 
 
 def capture_async_backward():

@@ -32,8 +32,14 @@ def _record_parameter_streams(codegen, nodes, regions):
         multiref = node.name == 'multiref' and node.kwargs.get('clone_level', 0) == 0
         if not multiref:
             gradient_stream = weight_gradient_stream(node, CompileFlag.module_streams)
+            # Only a cooperative dW has exclusive control of gradient writes.
+            # An ordinary caller-stream use must still disqualify a tied leaf.
+            if gradient_stream == 'default' and not direct_weight_gradients(node, CompileFlag.module_streams):
+                gradient_stream = None
+            forward_stream = streams.get(node)
+            affinity = gradient_stream or (None if forward_stream == 'default' else forward_stream)
             for name in origins:
-                codegen.module_parameter_uses.setdefault(name, set()).add(gradient_stream or streams.get(node))
+                codegen.module_parameter_uses.setdefault(name, set()).add(affinity)
         if (
             multiref
             or isinstance(node, IRAdapter)
@@ -102,6 +108,8 @@ def emit_module_streams(codegen, segment, runtime_devid):
         anchor = region.ready_before
         if anchor is not None and anchor.signature in codegen.async_op_signatures:
             deferred[anchor].append(region)
+        elif region.stream == 'default':
+            raise ValueError('Caller-stream branches require a registered async operator after launch')
         elif anchor is not None and region.overlap_backward and region.backward_anchor is anchor:
             raise ValueError('Backward overlap after launch requires a registered async operator')
     for anchor in prefetch_forward:
@@ -131,7 +139,7 @@ def emit_module_streams(codegen, segment, runtime_devid):
     preparations_at = defaultdict(list)
     preparations = {}
     for region in regions.values():
-        if region.ready_before is not None:
+        if region.ready_before is not None and region.stream != 'default':
             captures[region.ready_before].append(region.key)
             if region.key in preparation_points:
                 preparations[region.key] = f'_{region.key}_prepared_graph'
@@ -146,7 +154,7 @@ def emit_module_streams(codegen, segment, runtime_devid):
             checkpoint_starts.setdefault(node.recompute, node)
     waits = defaultdict(list)
     for node, keys in joins.items():
-        waits[checkpoint_starts.get(node.recompute, node)].extend(keys)
+        waits[checkpoint_starts.get(node.recompute, node)].extend(key for key in keys if regions[key].stream != 'default')
 
     def names(objects):
         return codegen.tuple_name(objects, prefix_attr='self.')
@@ -222,7 +230,6 @@ def emit_module_streams(codegen, segment, runtime_devid):
         if prepared:
             body.extend(f'{key}.prefetch()' for key in prefetch_forward.get(node, ()))
         anchored = backwards.get(node, ())
-        dependencies = [obj for region in anchored for obj in region.outputs if obj.requires_grad]
         retained = []
         contexts = list(ready_at.get(node, ()))
         for weight_node in weight_anchors.get(node, ()):
@@ -239,14 +246,13 @@ def emit_module_streams(codegen, segment, runtime_devid):
             value = codegen.tensor_name(value)
             body.append(f'{value} = {name}.after_backward({value})')
             contexts.append(f'{name}.backward_point()')
-        if dependencies:
-            value = next((obj for obj in node.iobjs()
-                          if isinstance(obj, IRTensor) and obj.requires_grad and not obj.is_attr()), None)
-            if value is None:
-                raise ValueError(f'Backward overlap anchor {node.signature} has no differentiable input')
-            keys = tuple(region.key for region in anchored)
+        for caller in (False, True):
+            branches = [region for region in anchored if (region.stream == 'default') == caller
+                        and any(obj.requires_grad for obj in region.outputs)]
+            if not branches:
+                continue
             parts = []
-            for region in anchored:
+            for region in branches:
                 if region.retain_backward_outputs:
                     name = f'_{region.key}_backward_outputs'
                     retained.append(name)
@@ -255,6 +261,16 @@ def emit_module_streams(codegen, segment, runtime_devid):
                     parts.extend(codegen.tensor_name(obj, prefix_attr='self.')
                                  for obj in region.outputs if obj.requires_grad)
             dependencies = '(' + ', '.join(parts) + ',)'
+            if caller:
+                if node.signature not in codegen.async_op_signatures:
+                    raise ValueError('Caller backward windows require a registered async operator')
+                contexts.append(f'nnscaler.runtime.backward.CallerBackwardWindow({dependencies})')
+                continue
+            value = next((obj for obj in node.iobjs()
+                          if isinstance(obj, IRTensor) and obj.requires_grad and not obj.is_attr()), None)
+            if value is None:
+                raise ValueError(f'Backward overlap anchor {node.signature} has no differentiable input')
+            keys = tuple(region.key for region in branches)
             value = codegen.tensor_name(value)
             body.append(f'{value} = _module_streams.after_backward({value}, {dependencies}, {keys!r})')
             contexts.insert(0, f'_module_streams.backward_point({keys!r})')
@@ -309,25 +325,28 @@ def emit_module_streams(codegen, segment, runtime_devid):
                     f'_{region.key}_backward_boundaries = '
                     f'nnscaler.runtime.backward.backward_boundaries({names(region.inputs)})'
                 )
-            preserve = ', preserve_accumulators=True' if region.overlap_backward else ''
-            with Block(
-                f'with _module_streams.fork({region.key!r}, {region.stream!r}, ' f'{names(region.inputs)}{preserve}):'
-            ) as block:
-                prefix, captured = split_graph_metadata(region) if region.cuda_graph else ([], region)
-                if prefix:
-                    block.insert_body(emit(prefix))
-                codes = emit(captured.nodes)
-                if region.cuda_graph:
-                    codes = emit_graph_region(codegen, segment, captured, codes, lifetime,
-                                              prepared=preparations.get(region.key))
-                block.insert_body(codes)
-            body.extend(block.code)
-            caller = region.caller_outputs
-            producer = tuple(obj for obj in region.outputs if obj not in caller)
-            if caller:
-                body.append(f'_module_streams.publish({names(caller)})')
-            if producer:
-                body.append(f'_module_streams.publish({names(producer)}, stream={region.stream!r})')
+            if region.stream == 'default':
+                body.extend(emit(region.nodes))
+            else:
+                preserve = ', preserve_accumulators=True' if region.overlap_backward else ''
+                with Block(
+                    f'with _module_streams.fork({region.key!r}, {region.stream!r}, ' f'{names(region.inputs)}{preserve}):'
+                ) as block:
+                    prefix, captured = split_graph_metadata(region) if region.cuda_graph else ([], region)
+                    if prefix:
+                        block.insert_body(emit(prefix))
+                    codes = emit(captured.nodes)
+                    if region.cuda_graph:
+                        codes = emit_graph_region(codegen, segment, captured, codes, lifetime,
+                                                  prepared=preparations.get(region.key))
+                    block.insert_body(codes)
+                body.extend(block.code)
+                caller = region.caller_outputs
+                producer = tuple(obj for obj in region.outputs if obj not in caller)
+                if caller:
+                    body.append(f'_module_streams.publish({names(caller)})')
+                if producer:
+                    body.append(f'_module_streams.publish({names(producer)}, stream={region.stream!r})')
             if region.retain_backward_outputs:
                 dependencies = tuple(obj for obj in region.outputs if obj.requires_grad)
                 if region.prioritize_backward:
@@ -346,7 +365,8 @@ def emit_module_streams(codegen, segment, runtime_devid):
             pending.append(node)
     flush()
     if regions or deferred:
-        with Block('with nnscaler.runtime.stream.ModuleStreams() as _module_streams:') as block:
+        scope = 'AsyncOperators' if regions and all(r.stream == 'default' for r in regions.values()) else 'ModuleStreams'
+        with Block(f'with nnscaler.runtime.stream.{scope}() as _module_streams:') as block:
             block.insert_body(body)
         body = block.code
     if weight_plans:

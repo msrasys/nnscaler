@@ -121,8 +121,10 @@ class Prefetch(BackwardLaunchPoint):
         self.validated_gids = set()
         self.active_leases = {}
         self.joined = set()
+        self.caller_replay_gid = None
+        self.consumer_hook = None
         self.opaque = []
-        self.stats = dict(launched=0, budget_skips=0, reused=0)
+        self.stats = dict(launched=0, budget_skips=0, reused=0, estimated_bytes=0, retained_bytes=0, consumer_releases=0)
         self.supported = True
         self.lock = Lock()
         self.prepared_args = None
@@ -228,7 +230,6 @@ class Prefetch(BackwardLaunchPoint):
                     if lease is not None:
                         lease.release(self.done)
                     raise
-                self.validated_gids.add(gid)
             if self.prefetched:
                 self.adopt(gid)
             if gid in self.gids:
@@ -238,14 +239,20 @@ class Prefetch(BackwardLaunchPoint):
                         caller.wait_event(self.done)
                         self.joined.add((gid, caller.cuda_stream))
                 value = unpack(holder)
+                if gid not in self.validated_gids:
+                    self.validated_gids.add(gid)
+                    self.stats['reused'] += 1
                 if self.cuda and value.is_cuda:
                     value.record_stream(torch.cuda.current_stream(self.device))
+                if self.caller_replay_gid == gid and not frame.recomputed[gid] and len(self.joined) <= 1:
+                    self.release_after_consumer(gid)
                 return value
             return unpack(holder)
 
         with torch.autograd.graph.saved_tensors_hooks(capture, consume):
             yield
         saved_storage.clear()
+        self.stats['estimated_bytes'] = self.estimate
         if self.cuda:
             self.forward_done = torch.cuda.Event()
             self.forward_done.record(self.forward_stream)
@@ -367,6 +374,8 @@ class Prefetch(BackwardLaunchPoint):
             self.stats['launched'] += 1
             if backward:
                 self.attach_cleanup(gid)
+                if self.name == 'default':
+                    self.caller_replay_gid = gid
             else:
                 self.prefetched = True
         except BaseException:
@@ -403,11 +412,10 @@ class Prefetch(BackwardLaunchPoint):
 
     def attach_cleanup(self, gid):
         self.gids.add(gid)
-        self.stats['reused'] += 1
         lease = self.lease
         self.lease = None
-        # Once backward adopts the cache, GPU consumers can outlive the
-        # checkpoint frame. Only GraphTask completion may release this lease.
+        # A GPU consumer can outlive the checkpoint frame. Keep the reservation
+        # until its last same-stream consumer or, for other paths, the GraphTask.
         if lease.finalizer is not None:
             lease.finalizer.detach()
             lease.finalizer = None
@@ -419,24 +427,45 @@ class Prefetch(BackwardLaunchPoint):
         self.opaque.clear()
 
         def cleanup():
+            if self.consumer_hook is not None:
+                self.consumer_hook.remove()
+                self.consumer_hook = None
+            self.caller_replay_gid = None
             lease = self.active_leases.pop(gid, None)
-            if lease is None:
-                return
             frame = self.frame_ref()
             if frame is not None:
                 self.clear(frame, gid)
             event = None
-            if self.cuda:
+            if lease is not None and self.cuda:
                 caller = torch.cuda.current_stream(self.device)
                 caller.wait_event(self.done)
                 event = torch.cuda.Event()
                 event.record(caller)
-            lease.release(event)
+            if lease is not None:
+                lease.release(event)
             self.gids.discard(gid)
             self.validated_gids.discard(gid)
             self.joined = {key for key in self.joined if key[0] != gid}
 
         torch.autograd.Variable._execution_engine.queue_callback(cleanup)
+
+    def release_after_consumer(self, gid):
+        # Native checkpoint unpack dropped the last cached holder. The current
+        # node has the value but has not yet enqueued the kernels that read it.
+        self.caller_replay_gid = None
+        node = torch._C._current_autograd_node()
+        if node is None:
+            return
+        stream = torch.cuda.current_stream(self.device) if self.cuda else None
+
+        def consumed(*_):
+            self.consumer_hook.remove()
+            self.consumer_hook = None
+            lease = self.active_leases.pop(gid)
+            lease.release(stream.record_event() if stream is not None else None)
+            self.stats['consumer_releases'] += 1
+
+        self.consumer_hook = node.register_hook(consumed)
 
     @staticmethod
     def clear(frame, gid):

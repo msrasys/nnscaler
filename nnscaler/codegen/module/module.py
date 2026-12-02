@@ -1365,7 +1365,7 @@ class ModuleCodeGen(FuncEmission):
         # that the variable is not defined (because it has been 'del'-ed).
 
         captures = list(dict.fromkeys(weight_regions[node] for node in nodes if node in (weight_regions or {})))
-        tail = emit_checkpoint_tail(self, nodes, outputs) if prefetch is None else None
+        tail = emit_checkpoint_tail(self, nodes, outputs)
         # Explicit arguments keep each invocation's region alive through replay.
         arguments = input_names + captures + (['*, _rebuilding'] if tail else [])
         with FunctionBlock('recompute', arguments, False) as fb:

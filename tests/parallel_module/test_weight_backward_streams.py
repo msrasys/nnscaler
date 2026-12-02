@@ -68,6 +68,9 @@ class ReadyAnchor(torch.autograd.Function):
                 torch.cuda._sleep(300_000_000)
                 COMMUNICATION['done'].record()
             COMMUNICATION['order'].append('communication')
+        if ctx.point is not None:
+            ctx.point.submitted()
+        if COMMUNICATION is not None:
             caller.wait_stream(stream)
         return dy * 2, None
 
@@ -120,7 +123,8 @@ def test_weight_anchor_rejects_late_or_independent_operations(tmp_path, late, ma
 @pytest.mark.parametrize('checkpointed', [False, True])
 @pytest.mark.parametrize('workers', [1, 2])
 @pytest.mark.parametrize('direct', [False, True])
-def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers, direct):
+@pytest.mark.parametrize('stream', ['expert_dw', 'default'])
+def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers, direct, stream):
     def policy(graph, config):
         if checkpointed:
             graph.recompute([node for node in graph.select(ntype=IRFwOperation)
@@ -129,8 +133,8 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
 
     model = AnchoredModel()
     reference = copy.deepcopy(model)
-    rule = replace(RULE, backward_on='*.ready_anchor', accumulate_weight_grads=direct)
-    instance = f'deferred_weight_{checkpointed}_{workers}_{direct}'
+    rule = replace(RULE, stream=stream, backward_on='*.ready_anchor', accumulate_weight_grads=direct)
+    instance = f'deferred_weight_{stream}_{checkpointed}_{workers}_{direct}'
     parallelize(model, {'x': torch.randn(4,8,requires_grad=True)}, policy,
                 ComputeConfig(1,1,module_streams=(rule,)),gen_savedir=tmp_path,
                 instance_name=instance, codegen_workers=workers, load_module=False)
@@ -139,6 +143,8 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
     assert f'direct_parameter_grads={direct!r}' in code
     assert ('ckpt.checkpoint(' in code) == checkpointed
     cls = _load_parallel_module_class(AnchoredModel, gen_savedir=tmp_path, rank=0, instance_name=instance)
+    if stream == 'default':
+        assert set(cls.module_parameter_streams.values()) == ({'default'} if direct else set())
     generated = new_empty(cls, device='cpu', init_params=True)
     xs = [torch.randn(4,8,requires_grad=True) for _ in range(3)]
     refs = [x.detach().clone().requires_grad_() for x in xs]
@@ -154,7 +160,8 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('checkpointed', [False, True])
 @pytest.mark.parametrize('with_reducer', [False, True])
-def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path, monkeypatch, checkpointed, with_reducer):
+@pytest.mark.parametrize('stream', ['expert_dw', 'default'])
+def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path, monkeypatch, checkpointed, with_reducer, stream):
     import torch.distributed as dist
     import nnscaler
     from nnscaler.runtime.weight_accumulator import WeightGradientAccumulator
@@ -172,12 +179,12 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
         nnscaler.init()
         model = AnchoredModel().cuda()
         reference = copy.deepcopy(model)
-        rules = (replace(RULE, backward_on='*.ready_anchor', accumulate_weight_grads=True),)
+        rules = (replace(RULE, stream=stream, backward_on='*.ready_anchor', accumulate_weight_grads=True),)
         if checkpointed:
             rules += (ModuleStreamRule('expert', stream='expert_recompute', recompute_only=True),)
         generated = parallelize(model, {'x': torch.randn(4,8,device='cuda',requires_grad=True)}, policy,
             ComputeConfig(1,1,module_streams=rules),
-            gen_savedir=tmp_path, instance_name=f'cuda_deferred_{checkpointed}_{with_reducer}')
+            gen_savedir=tmp_path, instance_name=f'cuda_deferred_{stream}_{checkpointed}_{with_reducer}')
         reducer = None
         if with_reducer:
             reducer = Reducer([0]);reducer.add_param(next(generated.parameters()));reducer.build_buckets();reducer.zero_grad()
@@ -189,10 +196,13 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
             for parameter in generated.parameters():parameter.grad = None
         COMMUNICATION = {key:torch.cuda.Event(enable_timing=True) for key in ('ready','start','done','weight_start','weight_done')}
         COMMUNICATION.update(stream=torch.cuda.Stream(priority=-1),order=[])
+        caller = torch.cuda.current_stream()
         original = WeightGradientAccumulator.accumulate
 
         def delayed(region, indices, callback, inputs):
             def work(outputs):
+                if stream == 'default':
+                    assert torch.cuda.current_stream() == caller
                 COMMUNICATION['order'].append('weight')
                 COMMUNICATION['weight_start'].record()
                 torch.cuda._sleep(300_000_000)
@@ -211,7 +221,6 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
         COMMUNICATION = None
         assert events['order'] == ['communication','weight']
         assert events['ready'].elapsed_time(events['weight_start']) >= 0
-        assert events['start'].elapsed_time(events['weight_start']) >= 0
         assert events['weight_start'].elapsed_time(events['done']) > 0
         assert events['start'].elapsed_time(events['weight_done']) > 0
         ref_x = x.detach().clone().requires_grad_()

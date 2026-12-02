@@ -56,11 +56,12 @@ def gather(index, value):
     return _Gather.apply(index, value)
 
 
-def build(monkeypatch, callback, *, extra_output=False, duplicate=False, stream='module_overlap', full=False):
+def build(monkeypatch, callback, *, extra_output=False, duplicate=False, stream='module_overlap', full=False, prefetch=None):
     key = tuple(f'{f.__module__}.{f.__name__}' for f in (product, gather))
     monkeypatch.delitem(checkpoint_tail._tails, key, raising=False)
     nnscaler.register_checkpoint_tail(product, gather, input_index=1, rebuild=callback)
-    rule = nnscaler.ModuleStreamRule('demo', stream=stream, recompute_only=True, recompute_saved_state=True)
+    options = dict(recompute_prefetch_on='demo.anchor', recompute_prefetch_phase='backward') if prefetch else {}
+    rule = nnscaler.ModuleStreamRule('demo', stream=stream, recompute_only=True, recompute_saved_state=True, **options)
     monkeypatch.setattr(CompileFlag, 'module_streams', (rule,))
     tensors = [IRFullTensor((3,), name=n, requires_grad=n != 'index',
                             dtype=torch.int64 if n == 'index' else torch.float32).tosub()
@@ -85,7 +86,7 @@ def build(monkeypatch, callback, *, extra_output=False, duplicate=False, stream=
     emitter.plan_ndevs = emitter.runtime_ndevs = 1
     emitter.checkpoint_tails = checkpoint_tail.registered_checkpoint_tails()
     emitter.execplan = SimpleNamespace(mark_module_streams=lambda: None)
-    lines = emitter._emit_recompute(nodes, inputs, outputs, LifeCycle(nodes, inputs, outputs), 0)
+    lines = emitter._emit_recompute(nodes, inputs, outputs, LifeCycle(nodes, inputs, outputs), 0, prefetch=prefetch)
     source = '\n'.join(['def run(' + ', '.join(map(emitter.tensor_name, inputs)) + '):',
                         *['    ' + line for line in lines],
                         '    return ' + emitter.tensor_name(result)])
@@ -135,6 +136,62 @@ def test_generated_tail_rebuild_preserves_values_and_gradients(monkeypatch, appl
 def test_falls_back_when_producer_value_escapes_its_declared_edge(monkeypatch, invalid):
     source = build(monkeypatch, lambda *args: True, **{invalid: True})
     assert 'nnscaler.runtime.checkpoint_tail.' not in source and 'ckpt.checkpoint' in source
+
+
+@pytest.mark.parametrize(('limit', 'applicable'), [(1024, True), (1024, False), (0, True)])
+def test_caller_backward_prefetch_reuses_short_replay_or_falls_back(monkeypatch, limit, applicable):
+    from nnscaler.runtime.checkpoint_prefetch import Budget, Prefetch
+
+    point = Prefetch('default', Budget(limit))
+    order = []
+
+    def rebuild(args, kwargs, following, other_kwargs):
+        order.append('tail')
+        if not applicable:
+            return False
+        x, w = args
+        with torch.no_grad():
+            middle = x * w
+        nnscaler.checkpoint_save_for_backward(x, x, w, middle)
+        nnscaler.checkpoint_save_for_backward(x, following[0], None)
+        return True
+
+    class Anchor(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            ctx.point = nnscaler.capture_async_backward()
+            return value.clone()
+
+        @staticmethod
+        def backward(ctx, dy):
+            ctx.point.record_ready()
+            order.append('submit')
+            ctx.point.submitted()
+            order.append('wait')
+            return dy
+
+    source = build(monkeypatch, rebuild, stream='default', prefetch='point')
+    assert 'checkpoint_tail.rebuild(' in source and 'point.contexts(' in source
+    root = __name__.split('.')[0]
+    ns = {'nnscaler':nnscaler, 'point':point, root:sys.modules[root]}
+    exec(source, ns)
+    x = torch.tensor([2., -3., 4.], requires_grad=True)
+    w = torch.tensor([1., 2., 3.], requires_grad=True)
+    index = torch.tensor([2, 0, 1])
+    value = ns['run'](x, w, index)
+    with point:
+        actual = Anchor.apply(value)
+    reference = gather(index, product(x, w))
+    torch.testing.assert_close(actual, reference)
+    assert not order
+    for keep in (True, False):
+        order.clear()
+        observed = torch.autograd.grad(actual.sum(), (x, w), retain_graph=keep)
+        expected = torch.autograd.grad(reference.sum(), (x, w), retain_graph=keep)
+        torch.testing.assert_close(observed, expected)
+        assert order == (['submit', 'tail', 'wait'] if limit else ['submit', 'wait', 'tail'])
+    assert point.stats['launched'] == point.stats['reused'] == (2 if limit else 0)
+    assert point.budget.used == 0
 
 
 def test_caller_rebuild_preserves_single_stream_execution_plan(monkeypatch):
