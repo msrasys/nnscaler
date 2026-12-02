@@ -12,8 +12,8 @@ Rules:
 2. IRObjects created in functions should be the outputs. Never create new IRObjects as function inputs/kwargs.
 3. `iter` is not compatible with our system, and should be avoided.
    That's because the values in the iterator have been exausted in tracer
-4. Never nest IRObject, i.e. put another IRObject in IRObject.value.
-   Currently some functions still nest IRObject. Will be fixed in the future.
+4. Never nest IRObject, i.e. put another IRObject in IRObject.value
+   (the only exception is wrapped graph inputs in `parser.py`).
 5. You can return concrete value in function only when there is no IRObjects in function args/kwargs.
 6. When the tensor shape is unknown, you can annotate with `?`. In this case, the tensor will never be partitioned.
 7. When a function returns multiple tensors, you should return them as tuple/list,
@@ -31,6 +31,11 @@ Rules:
    The outputs of a sub-op are replaced by the shards of the outputs,
    so the tracks set on its outputs are dropped,
    and only its annotation is kept, which must match the shapes of the shards.
+10. Never return an input non-tensor `IRObject` as an op's output (e.g. in `IRPyFunc.outputs`).
+    Unlike `IRTensor` outputs (which `parser.py` replaces with a fresh frame tensor while copying `dim_tracks`),
+    a non-tensor `IRObject` output is kept as-is and renamed in place (`x.name = node.name`),
+    so returning an input `IRObject` puts the same object/tid in both inputs and outputs and breaks SSA.
+    Always create a new `IRObject`, passing `value_track=src.value_track` when the track should be preserved.
 """
 
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
@@ -163,6 +168,13 @@ def _ignore_anno_if_dynamic(*param_names: str):
     return decorator
 
 
+def _plain_op(name: str, signature: str, inputs: List[Any], **kwargs) -> IRFwOperation:
+    """Create a plain IRFwOperation (without dimops annotation, tracked conservatively)
+    for arguments that the annotation does not cover.
+    """
+    return IRFwOperation(name, signature, inputs, 1, **kwargs)
+
+
 def Identity(tensor: IRObject, signature = None):
     signature = 'nnscaler.runtime.function.identity'
     if isinstance(tensor, IRTensor):
@@ -174,15 +186,28 @@ def Identity(tensor: IRObject, signature = None):
 
 
 def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IRPyFunc:
+    """nnscaler.runtime.function.ifexpr(cond, true_value, false_value).
+
+    Mainly used for `self.training`, which is assumed fixed during a run;
+    dynamic branching is not supported and all inputs are expected to take the same branch.
+    Therefore:
+    - When the selected branch is an IRTensor, pass it through directly:
+      the parser replaces the output with a fresh frame tensor while preserving its dim_tracks.
+    - Otherwise, unwrap the selected value into a non-constant IRObject (to prevent constant folding)
+      without adding `cond` or the unselected branch to `deps`;
+      if the selected value itself is a dynamic IRObject, preserve its value_track.
+    """
     signature = 'nnscaler.runtime.function.ifexpr'
     cond_val = cond.value if isinstance(cond, IRObject) else cond
     result = true_value if cond_val else false_value
-    result_val = result.value if isinstance(result, IRTensor) else _unwrap_value(result)
+    if isinstance(result, IRTensor):
+        out = result
+    elif isinstance(result, IRObject) and not result.is_constant:
+        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False, value_track=result.value_track)
+    else:
+        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False)
 
-    return IRPyFunc(signature,
-        inputs=[cond, true_value, false_value],
-        outputs=[IRObject(name='ifexpr', value=result_val, is_constant=False)]
-    )
+    return IRPyFunc(signature, inputs=[cond, true_value, false_value], outputs=[out])
 
 
 def FoldConstant(value: Any, signature = None):
@@ -630,11 +655,11 @@ def _is_scalar_size(size, arg_size) -> bool:
     return not arg_size and isinstance(size_val, (tuple, list)) and len(size_val) == 0
 
 
-def _keep_new_creation(name: str, input, args: tuple, dtype, **kwargs) -> IRFwOperation:
+def _plain_new(name: str, input, args: tuple, dtype, **kwargs) -> IRFwOperation:
     # the device is handled by nnscaler
     if dtype is not None:
         kwargs['dtype'] = dtype
-    return _keep_unregistered(name, f'torch.Tensor.{name}', [input, *args], **kwargs)
+    return _plain_op(name, f'torch.Tensor.{name}', [input, *args], **kwargs)
 
 
 def _new_creation(create_fn: Callable, name: str, input: IRTensor, size, arg_size: tuple,
@@ -664,7 +689,7 @@ def NewZeros(input, size, *arg_size, dtype=None, layout=None, device=None, requi
     torch.Tensor.new_zeros(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_zeros', input, (size,), dtype, requires_grad=requires_grad)
+        return _plain_new('new_zeros', input, (size,), dtype, requires_grad=requires_grad)
     if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
         return _new_creation(NewZeros, 'new_zeros', input, size, arg_size, dtype, layout, device,
                              requires_grad=requires_grad)
@@ -678,7 +703,7 @@ def NewOnes(input, size, *arg_size, dtype=None, layout=None, device=None, requir
     torch.Tensor.new_ones(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_ones', input, (size,), dtype, requires_grad=requires_grad)
+        return _plain_new('new_ones', input, (size,), dtype, requires_grad=requires_grad)
     if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
         return _new_creation(NewOnes, 'new_ones', input, size, arg_size, dtype, layout, device,
                              requires_grad=requires_grad)
@@ -692,7 +717,7 @@ def NewEmpty(input, size, *arg_size, dtype=None, layout=None, device=None, requi
     torch.Tensor.new_empty(size, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, arg_size):
-        return _keep_new_creation('new_empty', input, (size,), dtype, requires_grad=requires_grad, pin_memory=pin_memory)
+        return _plain_new('new_empty', input, (size,), dtype, requires_grad=requires_grad, pin_memory=pin_memory)
     if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
         return _new_creation(NewEmpty, 'new_empty', input, size, arg_size, dtype, layout, device,
                              requires_grad=requires_grad, pin_memory=pin_memory)
@@ -706,7 +731,7 @@ def NewFull(input, size, fill_value, *, dtype=None, layout=None, device=None, re
     torch.Tensor.new_full(size, fill_value, *, dtype=None, device=None, requires_grad=False, layout=torch.strided, pin_memory=False)
     """
     if _is_scalar_size(size, ()):
-        return _keep_new_creation('new_full', input, (size, fill_value), dtype, requires_grad=requires_grad)
+        return _plain_new('new_full', input, (size, fill_value), dtype, requires_grad=requires_grad)
     if _unwrap_value(dtype) is None or _dynamic_arg_objects(dtype):
         return _new_creation(NewFull, 'new_full', input, size, (), dtype, layout, device,
                              fill_value=fill_value, requires_grad=requires_grad)
@@ -1686,17 +1711,12 @@ def Unbind(input, dim=0, signature = None):
         # A single output would be taken as a tensor instead of a tuple of one tensor,
         # and the outputs of a 1-D tensor are 0-d tensors, which the annotation cannot express,
         # so both are kept as unregistered ops (tracked conservatively).
-        return IRFwOperation('unbind', signature, [input], 1, dim=dim)
+        return _plain_op('unbind', signature, [input], dim=dim)
     edim_in = ShapeAnno.create_shape_str(input.shape)
     edim_in[dim_val] += '^'
     edim_ou = edim_in[:dim_val] + edim_in[dim_val + 1:]
     anno = OpAnno.create_op_str([edim_in], [edim_ou] * input.shape[dim_val])
     return IRDimops(Unbind, 'unbind', signature, [anno], [input], dim=dim)
-
-
-def _keep_unregistered(name: str, signature: str, inputs: List[Any], **kwargs) -> IRFwOperation:
-    """Keep a call as an unregistered op (tracked conservatively) for arguments the annotation does not cover."""
-    return IRFwOperation(name, signature, inputs, 1, **kwargs)
 
 
 def _reduce_frozen(create_fn: Callable, name: str, input, dim, keepdim, signature, **kwargs):
@@ -1758,7 +1778,7 @@ def GroupNorm(input, num_groups, weight=None, bias=None, eps=1e-05, signature = 
     It is called by `nnscaler.runtime.function.group_norm` with tensors first.
     """
     if (weight is None) != (bias is None):
-        return _keep_unregistered('group_norm', signature, [input, num_groups, weight, bias], eps=eps)
+        return _plain_op('group_norm', signature, [input, num_groups, weight, bias], eps=eps)
     return CubeGroupNorm(input, weight, bias, num_groups=num_groups, eps=eps)
 
 
@@ -1788,7 +1808,7 @@ def BatchNorm(input, running_mean, running_var, weight=None, bias=None, training
     tensors = [running_mean, running_var, weight, bias]
     num = len([t for t in tensors if t is not None])
     if any(t is None for t in tensors[:num]):
-        return _keep_unregistered('batch_norm', signature, [input] + tensors,
+        return _plain_op('batch_norm', signature, [input] + tensors,
                                   training=training, momentum=momentum, eps=eps)
     params = tensors[:num]
     annos = _norm_inputs(input, params, [True, False] + [True] * (len(input.shape) - 2))
@@ -1810,7 +1830,7 @@ def InstanceNorm(input, running_mean=None, running_var=None, weight=None, bias=N
     num = len([t for t in tensors if t is not None])
     if any(t is None for t in tensors[:num]) or running_mean is not None:
         # running stats are shared by the samples of a batch
-        return _keep_unregistered('instance_norm', signature, [input] + tensors,
+        return _plain_op('instance_norm', signature, [input] + tensors,
                                   use_input_stats=use_input_stats, momentum=momentum, eps=eps)
     annos = _norm_inputs(input, [], [False, False] + [True] * (len(input.shape) - 2))
     anno = OpAnno.create_op_str(annos, [annos[0]])
@@ -1836,7 +1856,7 @@ def _pool(create_fn: Callable, name: str, input, nspatial: int, kernel_size, str
     in_sizes = list(input.shape[-nspatial:])
     if _unwrap_value(ceil_mode) or (isinstance(ceil_mode, IRObject) and not ceil_mode.is_constant):
         # the output length rounds up (or may round up at runtime), and is computed by PyTorch
-        return _keep_unregistered(name, signature, [input], kernel_size=kernel_size, stride=stride, padding=padding,
+        return _plain_op(name, signature, [input], kernel_size=kernel_size, stride=stride, padding=padding,
                                   ceil_mode=ceil_mode, **kwargs)
     out_sizes = [(size + 2 * p - d * (k - 1) - 1) // s + 1 for size, k, s, p, d in zip(in_sizes, ks, st, pad, dil)]
     in_annos, out_annos, out_tracks = _dynamic_spatial_dims(
@@ -1867,7 +1887,7 @@ def MaxPool1d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=
               signature = None):
     if _unwrap_value(return_indices) or _dynamic_arg_objects(return_indices):
         # the indices are an extra output, and a dynamic flag can give them at runtime
-        return _keep_unregistered('max_pool1d', signature, [input], kernel_size=kernel_size, stride=stride,
+        return _plain_op('max_pool1d', signature, [input], kernel_size=kernel_size, stride=stride,
                                   padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
     return _pool(MaxPool1d, 'max_pool1d', input, 1, kernel_size, stride, padding, dilation, ceil_mode, signature)
 
@@ -1876,7 +1896,7 @@ def MaxPool2d(input, kernel_size, stride=None, padding=0, dilation=1, ceil_mode=
               signature = None):
     if _unwrap_value(return_indices) or _dynamic_arg_objects(return_indices):
         # the indices are an extra output, and a dynamic flag can give them at runtime
-        return _keep_unregistered('max_pool2d', signature, [input], kernel_size=kernel_size, stride=stride,
+        return _plain_op('max_pool2d', signature, [input], kernel_size=kernel_size, stride=stride,
                                   padding=padding, dilation=dilation, ceil_mode=ceil_mode, return_indices=return_indices)
     return _pool(MaxPool2d, 'max_pool2d', input, 2, kernel_size, stride, padding, dilation, ceil_mode, signature)
 
@@ -1900,7 +1920,7 @@ def Interpolate(input, size=None, scale_factor=None, mode='nearest', align_corne
     if size is not None:
         sizes = size if isinstance(size, (list, tuple)) else (size,) * nspatial
         if isinstance(size, IRObject) and not isinstance(_unwrap_value(size), int):
-            return _keep_unregistered('interpolate', signature, [input], **kwargs)
+            return _plain_op('interpolate', signature, [input], **kwargs)
         out_sizes = [_unwrap_value(s) for s in sizes]
         tracks = {
             2 + k: s.value_track for k, s in enumerate(sizes) if isinstance(s, IRObject) and not s.is_constant
@@ -1911,7 +1931,7 @@ def Interpolate(input, size=None, scale_factor=None, mode='nearest', align_corne
         scales = tuple(_unwrap_value(s) for s in scales) if isinstance(scales, (list, tuple)) else (scales,) * nspatial
         if _dynamic_arg_objects(scale_factor) or any(not float(s).is_integer() for s in scales):
             # a fractional scale gives `floor(length * scale)`, which is kept unregistered
-            return _keep_unregistered('interpolate', signature, [input], **kwargs)
+            return _plain_op('interpolate', signature, [input], **kwargs)
         out_sizes = [size * int(s) for size, s in zip(in_sizes, scales)]
         in_annos, out_annos, out_tracks = _dynamic_spatial_dims(
             input, in_sizes, out_sizes, [], affine=[(int(s), 0, 1, 0) for s in scales])
@@ -4033,11 +4053,9 @@ def ShapeAsTensor(input: IRTensor, signature = None):
         'shape_as_tensor is interpreted as an IRPyFunc '
         'and generate an IRObject instead of IRTensor')
     signature = 'torch._shape_as_tensor'
-    return IRPyFunc(signature, [input], [IRObject(name='shape', value=input.shape)])
-    edim_in = ShapeAnno.create_shape_str(input.shape)
-    edim_ou = [str(len(input.shape))]
-    anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    return IRDimops(ShapeAsTensor, '_shape_as_tensor', signature, [anno], [input])
+    dyn_dims = [dt for dt in input.dim_tracks if not dt.is_constant]
+    vt = ValueTrack(is_constant=not dyn_dims, deps=[dt.value_id for dt in dyn_dims] if dyn_dims else None)
+    return IRPyFunc(signature, [input], [IRObject(name='shape', value=input.shape, value_track=vt)])
 
 
 # ================== Non-autograd Function Space =================
@@ -4320,7 +4338,7 @@ def Len(__obj: Any, signature = None) -> Union[Any, IRPyFunc]:
     if isinstance(__obj, IRTensor):
         return IRPyFunc(signature, [__obj], [IRObject(value=__obj.shape[0], value_track=__obj.dim_tracks[0])])
     elif isinstance(__obj, IRObject):
-        return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj.value), is_constant=__obj.is_constant)])
+        return IRPyFunc(signature, [__obj], [_derived_object('len', len(__obj.value), (__obj,))])
     else:
         return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj))])
 

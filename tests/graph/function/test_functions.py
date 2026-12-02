@@ -626,9 +626,14 @@ def test_Setitem():
     assert op.outputs()[0].value == [4, 2, 3]
     assert not op.outputs()[0].is_constant
 
-    # Ifexpr unwraps container values so it does not produce a nested IRObject
+    # Ifexpr: tensor branch passes through, dynamic IRObject preserves track, container is unwrapped
+    t_a, t_b = IRTensor([2, 4]), IRTensor([2, 4])
+    if_t = F.Ifexpr(IRObject(value=True, is_constant=False), t_a, t_b).outputs()[0]
+    assert isinstance(if_t, IRTensor) and if_t == t_a
+    if_dyn = F.Ifexpr(IRObject(value=True, is_constant=False), set_val, 2).outputs()[0]
+    assert if_dyn.value == 4 and if_dyn.value_track is set_val.value_track
     if_op = F.Ifexpr(IRObject(value=True, is_constant=False), (set_val, 2), (1, 2))
-    assert if_op.outputs()[0].value == (4, 2)
+    assert if_op.outputs()[0].value == (4, 2) and if_op.outputs()[0].value_track.deps is None
 
     op = F.SetItem(IRTensor([3, 4, 5]), IRObject(value=slice(0, 5, 1)), IRObject(value=1.))
     assert len(op._annos_candidates) == 1 and op._annos_candidates[0] == 'a^ b^ c^, ?, ? -> a^ b^ c^'
@@ -644,8 +649,15 @@ def test_Len():
     op = F.Len([1, 2, 3], signature='builtins.len')
     assert op.outputs()[0].value == 3
 
-    op = F.Len(IRObject(value=[1, 2, 3], is_constant=False), signature='builtins.len')
+    dyn_list = IRObject(value=[1, 2, 3], is_constant=False)
+    op = F.Len(dyn_list, signature='builtins.len')
     assert op.outputs()[0].value == 3 and not op.outputs()[0].is_constant
+    assert op.outputs()[0].value_track.deps == [dyn_list.value_track.value_id]
+
+    t = IRTensor([2, 4])
+    t.dim_tracks[0].is_constant = False
+    shape_out = F.ShapeAsTensor(t).outputs()[0]
+    assert not shape_out.is_constant and shape_out.value_track.deps == [t.dim_tracks[0].value_id]
 
 
 def test_Min():
