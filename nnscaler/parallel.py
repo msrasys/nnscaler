@@ -234,6 +234,9 @@ class ComputeConfig:
     def __post_init__(self):
         super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))
         super().__setattr__('multi_stream_ops', normalize_multi_stream_ops(self.multi_stream_ops))
+        if any(rule.recompute_prefetch_on for rule in self.module_streams):
+            from nnscaler.runtime.checkpoint_prefetch import require_prefetch_hook_inspection
+            require_prefetch_hook_inspection()
         if type(self.max_pending_backward_tasks) is not int or self.max_pending_backward_tasks < 0:
             raise ValueError('max_pending_backward_tasks must be a nonnegative integer')
         if self.max_pending_backward_tasks and self.use_fbw:

@@ -18,6 +18,18 @@ from .test_weight_backward_streams import CooperativeLayer, ready_anchor
 from ..utils import replace_all_device_with, new_empty
 
 
+def test_only_prefetch_requires_saved_tensor_hook_inspection(monkeypatch):
+    monkeypatch.delattr(torch._C._autograd, '_top_saved_tensors_default_hooks', raising=False)
+    for rules in ((), (ModuleStreamRule('side', stream='default', launch_after='*.anchor'),),
+                  (ModuleStreamRule('inner', stream='default', recompute_only=True, recompute_saved_state=True),)):
+        ComputeConfig(1, 1, module_streams=rules)
+    prefetch = ModuleStreamRule('inner', stream='default', recompute_only=True, recompute_prefetch_on='*.anchor')
+    with pytest.raises(RuntimeError, match='Checkpoint prefetch requires saved-tensor hook inspection'):
+        ComputeConfig(1, 1, module_streams=(prefetch,))
+    with pytest.raises(RuntimeError, match='Checkpoint prefetch requires saved-tensor hook inspection'):
+        Prefetch('default', 1024).contexts(())
+
+
 class Anchor(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, value):

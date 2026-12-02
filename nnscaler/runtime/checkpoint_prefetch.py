@@ -23,6 +23,14 @@ _budgets = {}
 _budgets_lock = RLock()
 
 
+def require_prefetch_hook_inspection():
+    inspect_hooks = getattr(torch._C._autograd, '_top_saved_tensors_default_hooks', None)
+    if not callable(inspect_hooks):
+        raise RuntimeError('Checkpoint prefetch requires saved-tensor hook inspection '
+                           '(upstream PyTorch 2.8+). Remove the prefetch rule to replay on demand.')
+    return inspect_hooks
+
+
 def device_budget(device, limit):
     with _budgets_lock:
         budget = _budgets.setdefault(device, Budget(limit))
@@ -141,7 +149,8 @@ class Prefetch(BackwardLaunchPoint):
     def contexts(self, inputs):
         if self.frame_ref is not None:
             raise RuntimeError('A checkpoint prefetch point belongs to one forward invocation')
-        hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
+        inspect_hooks = require_prefetch_hook_inspection()
+        hooks = inspect_hooks(False)
         if hooks is not None:
             try:
                 parent = frame_from_hook(hooks[0])
