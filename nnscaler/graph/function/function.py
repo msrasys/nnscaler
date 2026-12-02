@@ -774,10 +774,10 @@ def Eye(n: int, m: Optional[int] = None, *, dtype=None, device=None,
 def _same_length(lhs: IRTensor, lhs_dim: int, rhs: IRTensor, rhs_dim: int) -> bool:
     """Whether two dims provably have the same length at runtime.
 
-    They do if both are constant with the same length, or they have the same track.
-    Equal traced lengths of other dims can match by chance,
-    so such dims must not share an identifier:
-    the value tracker would merge their tracks, and turn a dynamic one constant if the other is.
+    Intentionally conservative (checks only equal `value_id` or equal constant lengths, not `sym_expr`):
+    - A false negative is safe: it only freezes a dim traced as 1 (reducing partitionability).
+    - A false positive is unsafe: sharing an identifier causes `ValueTracker` to merge their tracks
+      (potentially turning a dynamic dim constant) and allows partitioning a dim that may broadcast at runtime.
     """
     lhs_track, rhs_track = lhs.dim_tracks[lhs_dim], rhs.dim_tracks[rhs_dim]
     if lhs_track.value_id == rhs_track.value_id:

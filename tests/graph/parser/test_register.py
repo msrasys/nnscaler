@@ -159,9 +159,10 @@ def test_autograd_register():
         ir_graph = convert_model(model, {'x': torch.rand(10, 10), 'y': torch.rand(10, 10)}, tempdir, False)
 
         # test profiler.database
-        for node, p_name in zip(ir_graph.nodes(), ['linear', 'linear', 'Function.apply']):
+        # `MockAGF.apply.__qualname__` is `'Function.apply'` on older PyTorch and `'MockAGF.apply'` on newer PyTorch.
+        for node, expected in zip(ir_graph.nodes(), [('linear',), ('linear',), ('Function.apply', 'MockAGF.apply')]):
             profile_name = get_func(node)[0].__qualname__
-            assert profile_name == p_name, f'{profile_name} should be {p_name}'
+            assert profile_name in expected, f'{profile_name} should be in {expected}'
 
 
 @replace_all_device_with('cpu')
