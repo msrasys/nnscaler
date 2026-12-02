@@ -163,6 +163,8 @@ class WeightGradientAccumulator:
             raise TypeError('direct_parameter_grads must be a boolean')
         if not isinstance(stream, str) or not stream or (stream == 'default' and not defer_until_backward):
             raise ValueError('Weight accumulation requires a distinct named stream')
+        if defer_until_backward and stream != 'default':
+            raise ValueError("Anchored dW now runs on the caller. Set stream='default' and regenerate the package.")
         parameters = tuple(parameters)
         if any(
             type(p) not in (torch.Tensor, torch.nn.Parameter) or p.layout != torch.strided or p.is_nested
@@ -231,10 +233,7 @@ class WeightGradientAccumulator:
         self.anchored = True
         if not self.enabled:
             return value
-        if self.stream_name == 'default':
-            self.backward_ready = _CallerWeightLaunch(self)
-        elif self.stream is not None:
-            self.backward_ready = BackwardLaunchPoint((self.stream,))
+        self.backward_ready = _CallerWeightLaunch(self)
         boundaries = backward_boundaries((value, self.aliases))
         controlled = after_backward(value, self.aliases, self.backward_ready)
         prioritize_backward((controlled,), boundaries)

@@ -38,6 +38,20 @@ def package(tmp_path, config, legacy=False):
     return folder
 
 
+def test_retired_stream_package_follows_match_and_regenerate_policies(tmp_path, caplog):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config)
+    retired = dict(asdict(config), module_streams=[dict(module='shared', stream='expert',
+                   launch_after='dispatch', overlap_backward=True, _codegen_version=41)])
+    torch.save(retired, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    source = folder / parallel._GENCODE_FILE_TEMPLATE.format(0)
+    with pytest.raises(RuntimeError, match='regenerate the canonical package'):
+        _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+    assert source.exists() and "stream='default'" in caplog.text
+    _, reusable = _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MOO)
+    assert not reusable and not source.exists()
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 def test_reuse_reports_staged_file_mismatch(tmp_path, legacy):
     config = ComputeConfig(1, 2)

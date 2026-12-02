@@ -35,7 +35,7 @@ def test_deferred_weights_follow_communication_without_changing_gradients(recomp
     x = torch.randn(5, 4, requires_grad=True)
     ref_x = x.detach().clone().requires_grad_()
     order = []
-    region = WeightGradientAccumulator('deferred', (w,), defer_until_backward=True)
+    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
     controlled = region.after_backward(x)
     with region.backward_point():
         h = CommunicationAnchor.apply(controlled, order)
@@ -65,7 +65,7 @@ def test_deferred_pruned_weights_release_inputs_without_running_callbacks():
     x = torch.randn(5, 4, requires_grad=True)
     w = torch.nn.Parameter(torch.randn(4, 6))
     order = []
-    region = WeightGradientAccumulator('pruned_deferred', (w,), defer_until_backward=True)
+    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
     h = CommunicationAnchor.apply(region.after_backward(x), order)
     with region.operator():
         y = fragment(h, w, order)
@@ -112,6 +112,47 @@ def test_caller_submits_only_live_weights_before_result_wait(requested):
             assert order == ['submit', 'wait']
         else:
             assert len(order) == 3 and order[0] == 'submit' and isinstance(order[1], int) and order[2] == 'wait'
+
+
+def test_caller_parameter_preparation_does_not_select_another_stream(monkeypatch):
+    from nnscaler.runtime.stream import parameter_gradient_stream, register_parameter_stream
+
+    class Parameter:
+        device = torch.device('cuda:0')
+
+    def unexpected(*args):
+        pytest.fail('A caller-bound parameter must not select a CUDA stream')
+
+    weight = Parameter()
+    register_parameter_stream(weight, 'default')
+    monkeypatch.setattr(torch.cuda, 'default_stream', unexpected)
+    monkeypatch.setattr(torch.cuda, 'stream', unexpected)
+    with parameter_gradient_stream(weight):
+        pass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('existing_leaf', [False, True])
+def test_external_caller_respects_existing_or_new_leaf_stream(existing_leaf):
+    from nnscaler.runtime.stream import register_parameter_stream
+
+    device_default = torch.cuda.default_stream()
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(device_default):
+        weight = torch.nn.Parameter(torch.ones(3, device='cuda'))
+        prior = torch.autograd.graph.get_gradient_edge(weight).node if existing_leaf else None
+    register_parameter_stream(weight, 'default')
+    caller.wait_stream(device_default)
+    observed = []
+    with torch.cuda.stream(caller):
+        region = WeightGradientAccumulator('default', (weight,), defer_until_backward=True)
+        leaf = torch.autograd.graph.get_gradient_edge(weight).node
+        assert prior is None or prior is leaf
+        leaf.register_prehook(lambda grads: observed.append(torch.cuda.current_stream().cuda_stream))
+        region.aliases[0].sum().backward()
+        torch.testing.assert_close(weight.grad, torch.ones_like(weight))
+    assert region.stream == caller
+    assert observed == [(device_default if existing_leaf else caller).cuda_stream]
 
 
 @pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
@@ -190,7 +231,7 @@ def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
     def fail():
         with weight_backward_scopes() as regions:
             w = torch.nn.Parameter(torch.randn(4, 6))
-            region = WeightGradientAccumulator('failed_deferred', (w,), defer_until_backward=True)
+            region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
             regions.append(region)
             references.append(weakref.ref(region))
             region.after_backward(torch.randn(5, 4, requires_grad=True))

@@ -72,41 +72,6 @@ def after_async(module, metadata, inputs, kwargs, outputs):
     HOOK_ORDER.append('post')
 
 
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('workers', [1, 2])
-@pytest.mark.parametrize('split', [False, True])
-def test_after_submit_binds_backward_after_side_outputs(tmp_path, monkeypatch, workers, split):
-    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
-    model = AsyncModel()
-    reference = copy.deepcopy(model)
-    instance = f'async_after_{workers}_{split}'
-    rule = (ModuleStreamRule('side', launch_before='*.submitted_sin', split_before='down',
-                             resume_after='*.submitted_sin', overlap_backward=True)
-            if split else ModuleStreamRule('side', launch_after='*.submitted_sin', overlap_backward=True))
-    parallelize(model, {'x': torch.randn(4, 8, requires_grad=True)}, 'dp',
-                ComputeConfig(1, 1, module_streams=(rule,)), gen_savedir=tmp_path,
-                codegen_workers=workers, load_module=False, instance_name=instance)
-    code = next(tmp_path.rglob('gencode0.py')).read_text()
-    assert (code.index('_module_streams.submit(') < code.index('_module_streams.fork(')) != split
-    assert code.index('_module_streams.fork(') < code.index('_module_streams.after_backward(')
-    assert code.index('_module_streams.after_backward(') < code.index('.complete(')
-    assert 'track_stream_inputs = False' in code
-    cls = _load_parallel_module_class(AsyncModel, gen_savedir=tmp_path, rank=0, instance_name=instance)
-    generated = new_empty(cls, device='cpu', init_params=True)
-    inputs = [torch.randn(4, 8, requires_grad=True) for _ in range(3)]
-    ref_inputs = [x.detach().clone().requires_grad_() for x in inputs]
-    actual = [generated(x) for x in inputs]
-    expected = [reference(x) for x in ref_inputs]
-    for x, y in zip(actual, expected):
-        torch.testing.assert_close(x, y)
-    sum(x.square().sum() for x in actual).backward()
-    sum(x.square().sum() for x in expected).backward()
-    for x, y in zip(inputs, ref_inputs):
-        torch.testing.assert_close(x.grad, y.grad)
-    for name, parameter in generated.named_parameters():
-        torch.testing.assert_close(parameter.grad, reference.get_parameter(generated.fullmap[name].orig_name).grad)
-
-
 def test_pending_completion_uses_rebound_input_and_is_single_use():
     x = torch.randn(8, requires_grad=True)
     pending = PendingOp(submitted_sin, (x,), {})
@@ -242,7 +207,7 @@ def test_backward_after_requires_async_binding_protocol(tmp_path):
     with pytest.raises(RuntimeError, match='Code generation failed') as error:
         parallelize(ForkModel(), {'x': torch.randn(4, 8)}, 'dp',
                     ComputeConfig(1, 1, module_streams=(ModuleStreamRule(
-                        'side', launch_after='torch.sin', overlap_backward=True),)),
+                        'side', stream='default', launch_after='torch.sin', overlap_backward=True),)),
                     gen_savedir=tmp_path, load_module=False)
     assert 'registered async operator' in str(error.value.__cause__)
 
@@ -260,7 +225,7 @@ def test_generated_async_binding_cuda_with_live_forwards(tmp_path):
         generated = parallelize(
             model, {'x': torch.randn(4, 8, device='cuda', requires_grad=True)}, 'dp',
             ComputeConfig(1, 1, module_streams=(ModuleStreamRule(
-                'side', launch_after='*.submitted_sin', overlap_backward=True),)),
+                'side', stream='default', launch_after='*.submitted_sin', overlap_backward=True),)),
             gen_savedir=tmp_path, instance_name='cuda_async_submit')
         inputs = [torch.randn(4, 8, device='cuda', requires_grad=True) for _ in range(3)]
         references = [x.detach().clone().requires_grad_() for x in inputs]

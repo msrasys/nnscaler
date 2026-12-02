@@ -127,6 +127,40 @@ def test_saved_stream_codegen_version_survives_normalization(tmp_path, monkeypat
     assert not legacy.module_streams
 
 
+@pytest.mark.parametrize('retired, migration', [
+    ({'cuda_graph': True}, 'Remove cuda_graph'),
+    ({'recompute_only': True, 'recompute_ready_on': 'dispatch'}, 'recompute_prefetch_on'),
+    ({'overlap_backward': True, 'launch_after': 'dispatch'}, "stream='default'"),
+    ({'recompute_only': True, 'recompute_prefetch_on': 'combine'}, "stream='default'"),
+    ({'weight_backward_only': True, 'operators': ['ffn'], 'backward_on': 'dispatch'}, "stream='default'"),
+])
+def test_retired_rules_require_explicit_migration_and_regeneration(tmp_path, retired, migration):
+    with pytest.raises(ValueError, match=migration):
+        ModuleStreamRule('layer', **retired)
+    cfg = asdict(ComputeConfig(1, 1))
+    cfg['module_streams'] = [dict(module='layer', stream='aux', _codegen_version=41, **retired)]
+    saved = tmp_path / 'old-config.pt'
+    torch.save(cfg, saved)
+    assert ComputeConfig.safe_load_from_file(saved) is None
+    with pytest.raises(ValueError, match=migration):
+        ComputeConfig.safe_load_from_file(saved, return_none_on_error=False)
+
+
+def test_old_baseline_imports_and_retired_calls_receive_migration_errors():
+    import nnscaler
+    import nnscaler.runtime.module_graph as old_package_import
+
+    # Older MoE modules evaluated this annotation at import even on the baseline.
+    class Legacy:
+        gradients: nnscaler.BackwardValue
+
+    assert Legacy.__annotations__['gradients'] is nnscaler.BackwardValue
+    with pytest.raises(RuntimeError, match='caller-stream'):
+        nnscaler.BackwardValue('cpu')
+    with pytest.raises(RuntimeError, match='regenerate'):
+        old_package_import.run_module_graph()
+
+
 @replace_all_device_with('cpu', force=True)
 @pytest.mark.parametrize('workers', [1, 2])
 def test_codegen_splits_branch_and_joins_at_consumer(tmp_path, workers):
@@ -246,7 +280,6 @@ class SerialStreams:
     """Execute generated stream code on CPU to check its numerical semantics."""
 
     def __enter__(self):
-        self.results = {}
         return self
 
     @contextmanager
@@ -259,22 +292,10 @@ class SerialStreams:
     def capture(self, *args):
         pass
 
-    def after_backward(self, value, dependencies, keys):
-        from nnscaler.runtime.backward import after_backward
-
-        return after_backward(value, dependencies)
-
-    @contextmanager
-    def backward_point(self, keys):
-        yield
-
     def submit(self, operator, *args, **kwargs):
         from nnscaler.runtime.async_op import PendingOp
 
         return PendingOp(operator, args, kwargs)
-
-    def resolve(self, key, caller_indices=None):
-        return self.results.pop(key)
 
     def join(self, *args):
         pass
@@ -581,357 +602,14 @@ def test_recompute_stream_rejects_part_of_a_checkpoint(tmp_path):
     assert 'whole checkpoint region' in str(error.value.__cause__)
 
 
-_anchor_backward_order = []
-
-
-class DispatchAnchor(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, value):
-        from nnscaler import capture_async_backward
-
-        ctx.point = capture_async_backward()
-        return value * 2
-
-    @staticmethod
-    def backward(ctx, grad):
-        _anchor_backward_order.append('dispatch')
-        if ctx.point is not None:
-            ctx.point.record_ready()
-        return grad * 2
-
-
-class CombineAnchor(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, value):
-        from nnscaler import capture_async_backward
-
-        ctx.point = capture_async_backward()
-        return value * 3
-
-    @staticmethod
-    def backward(ctx, grad):
-        _anchor_backward_order.append('combine')
-        if ctx.point is not None:
-            ctx.point.record_ready()
-        return grad * 3
-
-
-from nnscaler import register_op
-
-
 @register_op('a b -> a b')
 def dispatch_anchor(x):
-    return DispatchAnchor.apply(x)
+    return x * 2
 
 
 @register_op('a b -> a b')
 def combine_anchor(x):
-    return CombineAnchor.apply(x)
-
-
-class AnchorModel(ForkModel):
-    def forward(self, x):
-        y = dispatch_anchor(x)
-        y = torch.tanh(y)
-        y = combine_anchor(y)
-        return y + self.side(x)
-
-
-class CheckpointContainer(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.compute = Branch()
-
-    def forward(self, x):
-        return self.compute(x)
-
-
-class ReadyCheckpointModel(ForkModel):
-    def __init__(self, nested=False):
-        super().__init__()
-        if nested:
-            self.side = CheckpointContainer()
-        self.other = Branch()
-
-    def forward(self, x):
-        return combine_anchor(self.side(x)) + self.other(x)
-
-
-@replace_all_device_with('cpu', force=True)
-def test_backward_anchor_cannot_itself_move_to_a_side_stream(tmp_path):
-    rules = (
-        ModuleStreamRule('block.side', launch_before='*.dispatch_anchor', overlap_backward=True),
-        ModuleStreamRule('block', operators='*.dispatch_anchor', stream='transport'),
-    )
-    with pytest.raises(RuntimeError, match='Code generation failed') as failure:
-        parallelize(
-            NestedAnchorModel(),
-            {'x': torch.randn(4, 8, requires_grad=True)},
-            'dp',
-            ComputeConfig(1, 1, module_streams=rules),
-            gen_savedir=tmp_path,
-            load_module=False,
-        )
-    assert 'Backward anchors must remain on the caller stream' in str(failure.value.__cause__)
-
-
-class NestedAnchorModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.block = AnchorModel()
-
-    def forward(self, x):
-        return self.block(x)
-
-
-class AmbiguousCheckpointModel(ForkModel):
-    def forward(self, x):
-        value = self.side(x)
-        return combine_anchor(value) + value
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('workers', [1, 2])
-@pytest.mark.parametrize('nested', [False, True])
-def test_checkpoint_readiness_codegen_and_gradients(tmp_path, monkeypatch, workers, nested):
-    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
-    monkeypatch.setattr('nnscaler.runtime.backward.BackwardLaunchPoint.record_ready', lambda self: None)
-    model = ReadyCheckpointModel(nested=nested)
-    reference = copy.deepcopy(model)
-    rules = (
-        ModuleStreamRule('side.compute' if nested else 'side', recompute_only=True, recompute_ready_on='*.combine_anchor'),
-        ModuleStreamRule('other', launch_before='*.combine_anchor', overlap_backward=True),
-    )
-    instance = f'checkpoint_ready_{workers}_{nested}'
-    parallelize(
-        model,
-        {'x': torch.randn(4, 8)},
-        recompute_side_policy,
-        ComputeConfig(1, 1, module_streams=rules),
-        gen_savedir=tmp_path,
-        instance_name=instance,
-        load_module=False,
-        codegen_workers=workers,
-    )
-    code = next(tmp_path.rglob('gencode0.py')).read_text()
-    assert 'backward_ready=_checkpoint_ready_0' in code
-    assert 'backward_point(' in code and '), _checkpoint_ready_0:' in code
-    cls = _load_parallel_module_class(ReadyCheckpointModel, gen_savedir=tmp_path, instance_name=instance, rank=0)
-    generated = new_empty(cls, device='cpu', init_params=True)
-    x = torch.randn(4, 8, requires_grad=True)
-    ref_x = x.detach().clone().requires_grad_()
-    actual, expected = generated(x), reference(ref_x)
-    actual.square().sum().backward()
-    expected.square().sum().backward()
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(x.grad, ref_x.grad)
-    for name, parameter in generated.named_parameters():
-        torch.testing.assert_close(
-            parameter.grad,
-            reference.get_parameter(generated.fullmap[name].orig_name).grad,
-        )
-
-
-@replace_all_device_with('cpu', force=True)
-def test_checkpoint_readiness_rejects_another_gradient_consumer(tmp_path):
-    rule = ModuleStreamRule('side', recompute_only=True, recompute_ready_on='*.combine_anchor')
-    with pytest.raises(RuntimeError, match='Code generation failed') as failure:
-        parallelize(
-            AmbiguousCheckpointModel(),
-            {'x': torch.randn(4, 8)},
-            recompute_side_policy,
-            ComputeConfig(1, 1, module_streams=(rule,)),
-            gen_savedir=tmp_path,
-            load_module=False,
-        )
-    assert 'sole direct gradient consumer' in str(failure.value.__cause__)
-
-
-def _anchor_rule(launch, tied=False):
-    options = dict(launch_before='*.dispatch_anchor')
-    if not tied:
-        options.update(split_before='down', resume_before='*.combine_anchor')
-    if launch == 'independent_backward':
-        options['backward_on'] = '*.dispatch_anchor' if tied else '*.combine_anchor'
-    return ModuleStreamRule('side', overlap_backward=True, **options)
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('workers', [1, 2])
-@pytest.mark.parametrize('launch', ['before', 'independent_backward'])
-def test_codegen_preserves_math_and_orders_both_backward_regions(tmp_path, monkeypatch, workers, launch):
-    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
-    model = AnchorModel()
-    reference = copy.deepcopy(model)
-    rule = _anchor_rule(launch)
-    parallelize(
-        model,
-        {'x': torch.randn(4, 8, requires_grad=True)},
-        'dp',
-        ComputeConfig(1, 1, module_streams=(rule,)),
-        gen_savedir=tmp_path,
-        instance_name=f'launch_points_{launch}_{workers}',
-        load_module=False,
-        codegen_workers=workers,
-    )
-    cls = _load_parallel_module_class(
-        AnchorModel,
-        gen_savedir=tmp_path,
-        instance_name=f'launch_points_{launch}_{workers}',
-        rank=0,
-    )
-    generated = new_empty(cls, device='cpu', init_params=True)
-    for name, parameter in generated.named_parameters():
-        original = generated.fullmap[name].orig_name
-        if original.endswith('up.weight'):
-            parameter.register_hook(lambda grad: _anchor_backward_order.append('up'))
-        if original.endswith('down.weight'):
-            parameter.register_hook(lambda grad: _anchor_backward_order.append('down'))
-    for _ in range(2):
-        x = torch.randn(4, 8, requires_grad=True)
-        ref_x = x.detach().clone().requires_grad_()
-        actual, expected = generated(x), reference(ref_x)
-        torch.testing.assert_close(actual, expected)
-        _anchor_backward_order.clear()
-        actual.square().sum().backward()
-        assert _anchor_backward_order.index('combine') < _anchor_backward_order.index('down')
-        if launch == 'independent_backward':
-            assert (
-                _anchor_backward_order.index('combine')
-                < _anchor_backward_order.index('up')
-                < _anchor_backward_order.index('dispatch')
-            )
-        else:
-            assert _anchor_backward_order.index('dispatch') < _anchor_backward_order.index('up')
-        expected.square().sum().backward()
-        torch.testing.assert_close(x.grad, ref_x.grad)
-        for name, parameter in generated.named_parameters():
-            torch.testing.assert_close(
-                parameter.grad,
-                reference.get_parameter(generated.fullmap[name].orig_name).grad,
-            )
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize(
-    'anchor,reason',
-    [
-        ('*.dispatch_anchor', 'follow all selected forward chunks'),
-        ('*.missing_anchor', 'expected one backward anchor'),
-        ('*anchor', 'expected one backward anchor'),
-    ],
-)
-def test_independent_backward_rejects_unavailable_or_ambiguous_anchor(tmp_path, anchor, reason):
-    rule = replace(_anchor_rule('independent_backward'), backward_on=anchor)
-    with pytest.raises(RuntimeError, match='Code generation failed') as error:
-        parallelize(
-            AnchorModel(),
-            {'x': torch.randn(4, 8, requires_grad=True)},
-            'dp',
-            ComputeConfig(1, 1, module_streams=(rule,)),
-            gen_savedir=tmp_path,
-            load_module=False,
-        )
-    assert reason in str(error.value.__cause__)
-
-
-class TiedAnchorModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.main = torch.nn.Linear(8, 8, bias=False)
-        self.side = torch.nn.Linear(8, 8, bias=False)
-        self.side.weight = self.main.weight
-
-    def forward(self, x):
-        return dispatch_anchor(self.main(x)) + self.side(x)
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('independent', [False, True])
-def test_tied_parameters_and_multiple_live_forwards(tmp_path, monkeypatch, independent):
-    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
-    model = TiedAnchorModel()
-    reference = copy.deepcopy(model)
-    rule = (
-        _anchor_rule('independent_backward', tied=True)
-        if independent
-        else ModuleStreamRule('side', launch_before='*.dispatch_anchor', overlap_backward=True)
-    )
-    instance = f'tied_streams_{independent}'
-    parallelize(
-        model,
-        {'x': torch.randn(4, 8, requires_grad=True)},
-        'dp',
-        ComputeConfig(1, 1, module_streams=(rule,)),
-        gen_savedir=tmp_path,
-        instance_name=instance,
-        load_module=False,
-    )
-    cls = _load_parallel_module_class(TiedAnchorModel, gen_savedir=tmp_path, instance_name=instance, rank=0)
-    generated = new_empty(cls, device='cpu', init_params=True)
-    values = [torch.randn(4, 8, requires_grad=True) for _ in range(3)]
-    references = [x.detach().clone().requires_grad_() for x in values]
-    actual = [generated(x) for x in values]
-    expected = [reference(x) for x in references]
-    for a, b in zip(actual, expected):
-        torch.testing.assert_close(a, b)
-    sum(x.square().sum() for x in actual).backward()
-    sum(x.square().sum() for x in expected).backward()
-    for a, b in zip(values, references):
-        torch.testing.assert_close(a.grad, b.grad)
-    for name, parameter in generated.named_parameters():
-        torch.testing.assert_close(
-            parameter.grad,
-            reference.get_parameter(generated.fullmap[name].orig_name).grad,
-        )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-@pytest.mark.parametrize('tied', [False, True])
-@pytest.mark.parametrize('launch', ['before', 'independent_backward'])
-def test_generated_backward_overlap_cuda_gradients(tmp_path, tied, launch):
-    import torch.distributed as dist
-    import nnscaler
-
-    dist.init_process_group('nccl', init_method=f'file://{tmp_path}/process_group', rank=0, world_size=1)
-    try:
-        nnscaler.init()
-        model = (TiedAnchorModel() if tied else AnchorModel()).cuda()
-        reference = copy.deepcopy(model)
-        rule = _anchor_rule(launch, tied)
-        generated = parallelize(
-            model,
-            {'x': torch.randn(4, 8, device='cuda', requires_grad=True)},
-            'dp',
-            ComputeConfig(1, 1, module_streams=(rule,)),
-            gen_savedir=tmp_path,
-            instance_name=f'cuda_{launch}_{tied}',
-        )
-        for _ in range(2):
-            generated.zero_grad()
-            # ParallelModule.zero_grad clears reducer buffers. A one-rank
-            # module has ordinary parameters without a reducer; an optimizer
-            # would clear those separately at the next training step.
-            for parameter in generated.parameters():
-                parameter.grad = None
-            reference.zero_grad()
-            x = torch.randn(4, 8, device='cuda', requires_grad=True)
-            ref_x = x.detach().clone().requires_grad_()
-            actual, expected = generated(x), reference(ref_x)
-            actual.square().sum().backward()
-            expected.square().sum().backward()
-            generated.sync_grad()
-            torch.testing.assert_close(actual, expected)
-            torch.testing.assert_close(x.grad, ref_x.grad)
-            for name, parameter in generated.named_parameters():
-                torch.testing.assert_close(
-                    parameter.grad,
-                    reference.get_parameter(generated.fullmap[name].orig_name).grad,
-                )
-    finally:
-        nnscaler.uninit()
-        if dist.is_initialized():
-            dist.destroy_process_group()
+    return x * 3
 
 
 @register_op('a b -> a b')
@@ -963,8 +641,6 @@ OPERATOR_RULE = ModuleStreamRule(
     'block',
     operators='*.auxiliary_statistics',
     launch_before='*.dispatch_anchor',
-    overlap_backward=True,
-    backward_on='*.combine_anchor',
 )
 
 

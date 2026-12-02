@@ -16,7 +16,7 @@ def test_prefetched_values_preserve_math_and_repeat_backward(when):
     rx, rw = x.detach().clone().requires_grad_(), weight.detach().clone().requires_grad_()
     calls = []
     budget = Budget(1 << 20)
-    point = Prefetch('test', budget)
+    point = Prefetch('default', budget)
 
     def function(value):
         calls.append(True)
@@ -57,7 +57,7 @@ def test_prefetched_values_preserve_math_and_repeat_backward(when):
 
 
 def test_budget_falls_back_to_normal_recompute():
-    point = Prefetch('test', Budget(0))
+    point = Prefetch('default', Budget(0))
     x = torch.randn(4, requires_grad=True)
     calls = []
     def f(x):
@@ -136,7 +136,7 @@ def test_prefetch_restores_rng_and_releases_abandoned_graph():
     torch.manual_seed(71)
     x = torch.randn(16, requires_grad=True)
     budget = Budget(1 << 20)
-    point = Prefetch('test', budget)
+    point = Prefetch('default', budget)
     y = checkpoint(lambda v: (v * torch.rand_like(v)).sin(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
     rng = torch.get_rng_state()
@@ -149,7 +149,7 @@ def test_prefetch_restores_rng_and_releases_abandoned_graph():
 
 
 def test_metadata_failure_releases_reservation():
-    point = Prefetch('test', Budget(1 << 20))
+    point = Prefetch('default', Budget(1 << 20))
     x = torch.randn(4, requires_grad=True)
     calls = []
     def f(x):
@@ -162,7 +162,7 @@ def test_metadata_failure_releases_reservation():
 
 
 def test_input_version_failure_releases_reservation():
-    point = Prefetch('test', Budget(1 << 20))
+    point = Prefetch('default', Budget(1 << 20))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
@@ -174,7 +174,7 @@ def test_input_version_failure_releases_reservation():
 
 
 def test_closed_over_parameter_mutation_after_prefetch_releases_budget():
-    point = Prefetch('test', Budget(1 << 20))
+    point = Prefetch('default', Budget(1 << 20))
     x = torch.randn(4, 4, requires_grad=True)
     weight = torch.randn(4, 4, requires_grad=True)
     y = checkpoint(lambda value: (value @ weight).sin(), x, use_reentrant=False,
@@ -189,7 +189,7 @@ def test_closed_over_parameter_mutation_after_prefetch_releases_budget():
 
 @pytest.mark.parametrize('when', ['forward', 'backward'])
 def test_input_mutation_after_prefetch_still_rejects_stale_values(when):
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
@@ -220,7 +220,7 @@ def test_input_mutation_after_prefetch_still_rejects_stale_values(when):
 
 
 def test_changed_storage_capacity_cannot_bypass_budget():
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     calls = []
     def function(value):
@@ -237,7 +237,7 @@ def test_changed_storage_capacity_cannot_bypass_budget():
 
 
 def test_inference_has_no_prefetch_work():
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4)
     with torch.no_grad():
         y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
@@ -248,7 +248,7 @@ def test_inference_has_no_prefetch_work():
 
 
 def test_prefetch_point_cannot_alias_two_live_forwards():
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
@@ -258,7 +258,7 @@ def test_prefetch_point_cannot_alias_two_live_forwards():
 
 
 def test_higher_order_rejected_without_leaking_prefetch_budget():
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
@@ -269,7 +269,7 @@ def test_higher_order_rejected_without_leaking_prefetch_budget():
 
 
 def test_nested_checkpoint_prefetch_rejected():
-    point = Prefetch('test', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     with pytest.raises(RuntimeError, match='nested'):
         checkpoint(lambda value: checkpoint(lambda v: v.sin().square(), value,
@@ -279,7 +279,7 @@ def test_nested_checkpoint_prefetch_rejected():
 
 def test_partial_backward_releases_cache_and_retained_graph_recomputes():
     x = torch.randn(8, requires_grad=True)
-    point = Prefetch('partial', Budget(1 << 20))
+    point = Prefetch('default', Budget(1 << 20))
     calls = []
 
     def function(value):
@@ -300,7 +300,7 @@ def test_partial_backward_releases_cache_and_retained_graph_recomputes():
 def test_discarded_forward_does_not_depend_on_cyclic_gc_for_budget_release():
     x = torch.randn(16, requires_grad=True)
     budget = Budget(1 << 20)
-    point = Prefetch('discarded', budget)
+    point = Prefetch('default', budget)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
     assert point.prefetch() and budget.used
@@ -309,7 +309,7 @@ def test_discarded_forward_does_not_depend_on_cyclic_gc_for_budget_release():
 
 
 def test_abandoned_frame_releases_budget_while_launch_point_stays_alive():
-    point = Prefetch('discarded', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
@@ -320,14 +320,14 @@ def test_abandoned_frame_releases_budget_while_launch_point_stays_alive():
 
 
 def test_missing_backend_capture_is_rejected():
-    point = Prefetch('missing_capture', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     with pytest.raises(RuntimeError, match='did not capture'):
         with point:
             pass
 
 
 def test_missing_backward_readiness_is_rejected_before_replay():
-    point = Prefetch('missing_ready', Budget(1024))
+    point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     y = checkpoint(lambda v: v.sin().square(), x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))

@@ -39,7 +39,7 @@ class ModuleStreamRule:
     resume_after: str | None = None
     recompute_only: bool = False
     overlap_backward: bool = False
-    recompute_ready_on: str | None = None
+    recompute_ready_on: str | None = None  # Read historical rules for migration diagnostics.
     recompute_prefetch_on: str | None = None
     recompute_prefetch_phase: str = 'forward'
     recompute_prefetch_bytes: int = 1024 ** 3
@@ -47,18 +47,19 @@ class ModuleStreamRule:
     operators: str | tuple[str, ...] | None = None
     weight_backward_only: bool = False
     accumulate_weight_grads: bool = False
-    cuda_graph: bool | str = False
+    cuda_graph: bool | str = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 41, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 42, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f'{name} must be a nonempty string')
+        self._validate_async_schedule()
         if self.stream == 'default' and not (
-            self.recompute_prefetch_on or (self.recompute_only and self.recompute_saved_state and not self.recompute_ready_on)
+            self.recompute_prefetch_on or (self.recompute_only and self.recompute_saved_state)
             or (self.weight_backward_only and self.backward_on)
-            or (self.launch_after and not self.resume_before and not self.cuda_graph)
+            or (self.launch_after and not self.resume_before)
         ):
             raise ValueError('The caller stream requires an asynchronous after-launch window, anchored dW, or checkpoint replay')
         for name in (
@@ -67,7 +68,6 @@ class ModuleStreamRule:
             'split_before',
             'resume_before',
             'resume_after',
-            'recompute_ready_on',
             'recompute_prefetch_on',
             'backward_on',
         ):
@@ -78,8 +78,6 @@ class ModuleStreamRule:
                      'recompute_saved_state'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f'{name} must be a boolean')
-        if not (type(self.cuda_graph) is bool or self.cuda_graph == 'forward'):
-            raise ValueError('cuda_graph must be a boolean or "forward"')
         if (self.launch_before and self.launch_after) or (self.resume_before and self.resume_after):
             raise ValueError('Use either before or after for each launch anchor')
         if (self.split_before is None) != (self.resume_before is None and self.resume_after is None):
@@ -95,14 +93,12 @@ class ModuleStreamRule:
             object.__setattr__(self, 'operators', tuple(patterns))
             if self.recompute_only or self.split_before:
                 raise ValueError('Operator selection cannot split modules or select recompute regions')
-        if self.recompute_ready_on is not None and not self.recompute_only:
-            raise ValueError('recompute_ready_on requires a recompute_only rule')
         if self.recompute_saved_state and (not self.recompute_only or
                 (self.recompute_prefetch_on and not (self.stream == 'default' and self.recompute_prefetch_phase == 'backward'))):
             raise ValueError('Saved-state replay supports ordinary recomputation or backward prefetch on the caller')
         if self.recompute_prefetch_on is not None:
-            if not self.recompute_only or self.recompute_ready_on is not None:
-                raise ValueError('Checkpoint prefetch requires recompute_only without recompute_ready_on')
+            if not self.recompute_only:
+                raise ValueError('Checkpoint prefetch requires recompute_only')
         elif self.recompute_prefetch_phase != 'forward' or self.recompute_prefetch_bytes != 1024 ** 3:
             raise ValueError('Prefetch phase/budget require recompute_prefetch_on')
         if self.recompute_prefetch_phase not in ('forward', 'backward'):
@@ -111,8 +107,6 @@ class ModuleStreamRule:
             raise ValueError('Checkpoint prefetch budget must be a positive integer')
         if self.accumulate_weight_grads and not self.weight_backward_only:
             raise ValueError('accumulate_weight_grads requires weight_backward_only')
-        if self.cuda_graph and (self.recompute_only or self.weight_backward_only):
-            raise ValueError('CUDA graph regions cannot also select recomputation or cooperative dW')
         if self.weight_backward_only and (
             not self.operators or self.recompute_only or self.overlap_backward
             or self.launch_before or self.launch_after or self.split_before
@@ -133,6 +127,17 @@ class ModuleStreamRule:
             raise ValueError('Backward overlap requires a launch anchor')
         if self.backward_on is not None and not (self.overlap_backward or self.weight_backward_only):
             raise ValueError('backward_on requires backward overlap or weight-backward scheduling')
+
+    def _validate_async_schedule(self):
+        if self.cuda_graph is not False:
+            raise ValueError("Module CUDA graph staging was retired. Remove cuda_graph and regenerate the module.")
+        if self.recompute_ready_on is not None:
+            raise ValueError("recompute_ready_on was retired. Set stream='default', recompute_prefetch_on to "
+                             "the backward anchor, and recompute_prefetch_phase='backward', then regenerate.")
+        if self.stream != 'default' and (self.overlap_backward or self.recompute_prefetch_on
+                                         or (self.weight_backward_only and self.backward_on)):
+            raise ValueError("Async backward and checkpoint prefetch windows now run on the caller. "
+                             "Set stream='default' and use launch_after for a forward branch, then regenerate.")
 
 
 def module_stream_rules_from_env():
@@ -156,6 +161,7 @@ def normalize_module_stream_rules(rules):
 
     def normalize(rule):
         if isinstance(rule, ModuleStreamRule):
+            rule._validate_async_schedule()
             return rule
         values = dict(rule)
         values.pop('_codegen_version', None)  # asdict/YAML round trips use the current compiler
@@ -175,9 +181,6 @@ class ModuleStreamRegion:
     caller_outputs: tuple = ()
     overlap_backward: bool = False
     backward_anchor: object = None
-    retain_backward_outputs: bool = False
-    prioritize_backward: bool = False
-    cuda_graph: bool | str = False
 
 
 def _unsafe(node):
@@ -423,11 +426,8 @@ def plan_module_streams(nodes, outputs, rules):
                     inputs,
                     region_outputs,
                     ready_before,
-                    overlap_backward=rule.overlap_backward,
+                    overlap_backward=rule.overlap_backward and any(obj.requires_grad for obj in region_outputs),
                     backward_anchor=backward_anchor,
-                    retain_backward_outputs=backward_override is not None,
-                    prioritize_backward=backward_override is not None or (rule.stream == 'default' and rule.overlap_backward),
-                    cuda_graph=rule.cuda_graph,
                 )
                 regions[key] = region
                 placements[destination].append(region)
@@ -452,32 +452,13 @@ def plan_module_streams(nodes, outputs, rules):
                     f'Module stream launch violates dependency {producer.signature} -> {node.signature}: {producer}'
                 )
 
-    # Independent adjacent graphs with identical ordering need one replay.
-    previous = None
-    ordering = ('stream', 'ready_before', 'overlap_backward', 'backward_anchor',
-                'retain_backward_outputs', 'prioritize_backward', 'cuda_graph')
-    for region in sorted(regions.values(), key=lambda r: new_positions[r.nodes[0]]):
-        if (previous is not None and region.cuda_graph
-                and new_positions[previous.nodes[-1]] + 1 == new_positions[region.nodes[0]]
-                and not set(previous.inputs).intersection(region.inputs)
-                and not set(previous.outputs).intersection(region.inputs)
-                and all(getattr(previous, key) == getattr(region, key) for key in ordering)):
-            previous.nodes.extend(region.nodes)
-            # Autograd runs later sibling nodes first. Publish their input
-            # gradients first too, preserving BF16 accumulation at shared edges.
-            previous.inputs = (*region.inputs, *previous.inputs)
-            previous.outputs = (*previous.outputs, *region.outputs)
-            del regions[region.key]
-        else:
-            previous = region
-
     # A stream join is needed at the first consumer outside each region. Later
     # consumers are ordered by the caller stream; same-stream regions need none.
     owners = {n: r for r in regions.values() for n in r.nodes}
     for region in regions.values():
         if region.overlap_backward and region.backward_anchor in owners:
             raise ValueError('Backward anchors must remain on the caller stream')
-        if region.retain_backward_outputs:
+        if region.overlap_backward:
             if (region.ready_before is not region.backward_anchor
                     and any(new_positions[n] >= new_positions[region.backward_anchor] for n in region.nodes)):
                 raise ValueError('Explicit backward anchor must follow all selected forward chunks')
@@ -513,39 +494,6 @@ def plan_module_streams(nodes, outputs, rules):
                     joins[target].append(region.key)
                     break
     return ordered, regions, dict(joins)
-
-
-def plan_module_graph_preparation(nodes, regions):
-    """Stage graph inputs once ready, without crossing mutations or scopes."""
-    positions = {node: i for i, node in enumerate(nodes)}
-    producers = {value: i for i, node in enumerate(nodes) for value in node.oobjs()}
-    owners = {node: region for region in regions.values() for node in region.nodes}
-    result = {}
-    for region in regions.values():
-        if (not region.cuda_graph or region.ready_before is None
-                or any(not isinstance(value, IRTensor) for value in region.inputs)):
-            continue
-        anchor = positions[region.ready_before]
-        begin = max((producers.get(value, -1) + 1 for value in region.inputs), default=0)
-        if begin > anchor:
-            continue
-        for i in range(begin, anchor):
-            node = nodes[i]
-            if ((_unsafe(node) and not _local_adapter(node))
-                    or node.pre_hook is not None or node.post_hook is not None):
-                begin = i + 1
-        # A tensor can become visible only after its whole checkpoint or
-        # generated stream scope returns, even if its producer is earlier.
-        while begin < anchor:
-            node = nodes[begin]
-            in_checkpoint = (begin and node.recompute is not None
-                             and node.recompute == nodes[begin - 1].recompute)
-            in_stream = node in owners and node is not owners[node].nodes[0]
-            if not in_checkpoint and not in_stream:
-                break
-            begin += 1
-        result[region.key] = nodes[begin]
-    return result
 
 
 def _weight_rules(node, rules):

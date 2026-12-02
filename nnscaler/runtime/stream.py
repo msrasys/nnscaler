@@ -138,15 +138,13 @@ def hold_owners_through_backward(owners, streams):
 
 @contextmanager
 def parameter_gradient_stream(param):
-    entry = _parameter_stream_names.get(id(param))
-    if param.device.type != 'cuda' or entry is None or entry[0]() is not param or entry[1] is None:
+    name = parameter_gradient_stream_name(param)
+    if param.device.type != 'cuda' or name in (None, 'default'):
+        # Preparing a new AccumulateGrad follows the active caller. An
+        # existing node, including a reducer's node, keeps its native stream.
         yield
     else:
-        # Use the compiler-proven gradient stream, including deferred dW.
-        # Never reset an existing graph or an accumulator's registered hooks.
-        stream = (torch.cuda.default_stream(param.device) if entry[1] == 'default'
-                  else _get_module_stream(param.device, entry[1]))
-        with torch.cuda.stream(stream):
+        with torch.cuda.stream(_get_module_stream(param.device, name)):
             yield
 
 
@@ -180,11 +178,9 @@ class ModuleStreams(AsyncOperators):
     def __enter__(self):
         super().__enter__()
         self.caller = torch.cuda.current_stream()
-        self.events, self.ready = {}, {}
+        self.events, self.ready, self.region_keys = {}, {}, set()
         self.joined, self.streams = set(), {self.caller}
         self.owners = []
-        self.region_streams, self.backward_points = {}, {}
-        self.prepared = {}
         return self
 
     def stream(self, name):
@@ -208,15 +204,12 @@ class ModuleStreams(AsyncOperators):
         with torch.cuda.stream(stream):
             return tuple(_StreamBoundary.apply(value) for value in values)
 
-    def after_backward(self, value, dependencies, keys):
-        from .backward import BackwardLaunchPoint, after_backward
+    @staticmethod
+    def _retired_schedule(*args, **kwargs):
+        raise RuntimeError("Named-stream backward scheduling and graph staging were retired. "
+                           "Use stream='default' for async windows and regenerate the package.")
 
-        point = BackwardLaunchPoint(self.region_streams[key] for key in keys)
-        self.backward_points[tuple(keys)] = point
-        return after_backward(value, dependencies, point)
-
-    def backward_point(self, keys):
-        return self.backward_points.get(tuple(keys), nullcontext())
+    after_backward = backward_point = prepare = _retired_schedule
 
     def capture(self, key):
         """Snapshot caller readiness before an asynchronous anchor is launched."""
@@ -225,58 +218,23 @@ class ModuleStreams(AsyncOperators):
         self.ready[key] = event
 
     @contextmanager
-    def prepare(self, key, name, inputs, *, preserve_accumulators=False):
-        """Prepare independent inputs before an anchor, without running the module."""
-        if key in self.region_streams:
+    def fork(self, key, name, inputs, *, preserve_accumulators=False):
+        if preserve_accumulators:
+            self._retired_schedule()
+        if key in self.region_keys:
             raise ValueError(f'Duplicate module stream region: {key}')
-        device = self.caller.device
-        # Backward control edges must not move a shared input's AccumulateGrad
-        # onto this stream and import the anchor's pending result wait.
-        accumulator_holds = [
-            value.expand_as(value)
-            for value in inputs
-            if preserve_accumulators
-            and torch.is_grad_enabled()
-            and isinstance(value, torch.Tensor)
-            and value.is_leaf
-            and value.requires_grad
-        ]
-        stream = _get_module_stream(device, name)
-        self.region_streams[key] = stream
-        self.streams.add(stream)
-        ready = self.ready.get(key)
-        if ready is not None:
-            stream.wait_event(ready)
+        self.region_keys.add(key)
+        stream = self.stream(name)
+        if key in self.ready:
+            stream.wait_event(self.ready[key])
         else:
             stream.wait_stream(self.caller)
         with torch.cuda.stream(stream), input_stream_lifetime(inputs, True) as owners:
             self.owners.extend(owners)
-            self.prepared[key] = (name, tuple(inputs), preserve_accumulators, accumulator_holds, ready)
-            yield
-
-    @contextmanager
-    def fork(self, key, name, inputs, *, preserve_accumulators=False):
-        context = (torch.cuda.stream(self.region_streams[key]) if key in self.prepared else
-                   self.prepare(key, name, inputs, preserve_accumulators=preserve_accumulators))
-        with context:
-            prepared_name, prepared_inputs, preserve, accumulator_holds, prepared_ready = self.prepared.pop(key)
-            if (name != prepared_name or preserve != preserve_accumulators
-                    or len(inputs) != len(prepared_inputs)
-                    or any(a is not b for a, b in zip(inputs, prepared_inputs))):
-                raise ValueError('Prepared module stream inputs must match its fork')
-            stream = self.region_streams[key]
-            ready = self.ready.get(key)
-            if ready is not None and ready is not prepared_ready:
-                # Input copies may precede the anchor's input readiness. Keep
-                # model computation aligned with that later launch boundary.
-                stream.wait_event(ready)
             try:
                 yield
             finally:
-                event = torch.cuda.Event()
-                event.record(stream)
-                self.events[key] = event
-        del accumulator_holds
+                self.events[key] = stream.record_event()
 
     def publish(self, outputs, *, stream=None):
         # record_stream does not read the data or wait for its producer. It
@@ -325,7 +283,6 @@ class ModuleStreams(AsyncOperators):
         with input_stream_lifetime(self.owners, True):
             pass
         self.owners.clear()
-        self.prepared.clear()
 
 
 def drain_stream_holds(*, wait=False):

@@ -1,9 +1,10 @@
 # Concurrent module streams
 
-`ComputeConfig.module_streams` schedules independent, pure module branches on
-named CUDA streams inside a compiled segment. It preserves pipeline order and
-checks data dependencies, mutations and checkpoint boundaries before emission.
-PyTorch autograd runs each backward operator on its forward stream.
+`ComputeConfig.module_streams` schedules independent work inside a compiled
+segment. For MoE overlap, `stream='default'` keeps computation on the caller's
+current stream while the backend runs communication on its own stream. Ordinary
+independent modules can also use named streams. The compiler preserves pipeline
+order and checks data dependencies, mutations and checkpoint boundaries.
 
 ```python
 from nnscaler import ComputeConfig, ModuleStreamRule
@@ -12,9 +13,9 @@ config = ComputeConfig(
     plan_ngpus=2,
     runtime_ngpus=2,
     module_streams=(ModuleStreamRule(
-        module='*.shared', stream='shared_expert',
-        launch_after='*.dispatch', split_before='down_proj',
-        resume_after='*.combine', overlap_backward=True,
+        module='*.shared', stream='default',
+        launch_after='*.dispatch',
+        overlap_backward=True, backward_on='*.combine',
     ),),
 )
 ```
@@ -66,11 +67,6 @@ Exclusive local layout adapters and builtin metadata reads follow that branch;
 other producer computations do not move implicitly. Operator selection cannot
 split a module or select a recomputation region.
 
-Graph regions may read tensor inputs from traced builtin metadata containers.
-Those reads and their local views run outside capture; only tensor computation
-is captured. Use a forward/backward graph for compiled operators whose backward
-donates saved buffers: forward-only replay retains its backward tape.
-
 Rules can also be supplied as JSON through `NNSCALER_MODULE_STREAMS`. Resolved
 rules and their compiler ABI are serialized in the compute configuration and
 invalidate generated-code reuse when changed. Regenerate plans made with older
@@ -88,12 +84,10 @@ all side-stream work must be joined to its caller before leaving the scope.
 
 ## Backward and checkpoint readiness
 
-`overlap_backward=True` supports before-launch rules and after-launch rules with
-registered async operators. It adds
-control edges so an asynchronous anchor submits its backward work before the
-independent branch runs. The backend calls `capture_async_backward()` during
-forward, then calls the captured object's `record_ready()` immediately before
-submitting backward communication and installing its result wait.
+With `stream='default'` and `launch_after`, set `overlap_backward=True` to
+schedule the independent backward after the async backend submits. The backend
+captures its launch point in forward and records readiness immediately before
+submitting backward communication.
 
 `backward_on` can select a later anchor independently of forward placement.
 The compiler retains the required graph edges and prioritizes the selected
@@ -117,20 +111,17 @@ ModuleStreamRule('*.mlp', stream='experts', recompute_only=True)
 A recompute-only rule keeps the original forward placement and selects the
 stream for a complete non-reentrant checkpoint replay. Each backward consumer
 waits for the reconstructed tensors and protects their storage lifetime.
-`recompute_ready_on` additionally gates replay on a unique downstream backend's
-input readiness. The compiler rejects ambiguous consumers and partial regions.
-It searches the nearest enclosing invocation, so a selected compute child may
-use a backend outside its checkpoint wrapper; the sole-gradient-consumer check
-still applies.
+For backward overlap with async communication, use a caller-stream prefetch
+rule. It can reuse a registered checkpoint tail with `recompute_saved_state=True`.
 
 ## Runtime branch API
 
 An existing checkpoint can also replay at a later registered async operator:
 
 ```python
-ModuleStreamRule('*.attention', stream='default', recompute_only=True,
+ModuleStreamRule('*.expert', stream='default', recompute_only=True,
                  recompute_prefetch_on='*.combine',
-                 recompute_prefetch_phase='forward',
+                 recompute_prefetch_phase='backward',
                  recompute_prefetch_bytes=8 * 1024**3)
 ```
 
@@ -138,7 +129,7 @@ The phase is `forward` or `backward`. Replay keeps the original checkpoint
 operations and belongs to the same forward invocation. All prefetch rules share
 one per-device byte budget; exhausted budgets retain ordinary lazy replay.
 `stream='default'` runs replay on the caller before installing the backend's
-result wait. Named streams are also supported. Forward prefetches join before
+result wait. Forward prefetches join before
 the segment returns; saved inputs and parameters retain their version checks.
 Nested checkpoints, higher-order gradients and graph capture are unsupported.
 As with module streams, custom operators in the selected checkpoint must be pure.
@@ -178,54 +169,6 @@ Explicit module/checkpoint scopes manage their own cross-stream lifetimes and
 do not enable whole-plan `track_stream` processing. Unmanaged internal streams
 and explicit scheduler streams keep the conservative executor protection.
 
-## CUDA replay within a module stream
-
-Set `cuda_graph=True` on a pure module-stream rule to reduce Python and kernel
-submission overhead. It can also be used on both pieces of a split module. The
-first optimizer step runs eagerly and measures the number of live forwards for
-each region. `build_optimizer` captures the regions at the next `zero_grad`,
-after previous backwards finish, and synchronizes pipeline ranks before replay.
-For a custom optimizer loop, call
-`nnscaler.runtime.module_graph.prepare_module_graphs(model)` at that boundary.
-
-Adjacent graph regions on the same stream are coalesced when their input
-readiness and backward anchors match. This avoids separate forks and graph
-launches between independent sibling modules without moving their execution.
-
-Each live forward owns its captured state, so FIFO and other backward orders
-do not overwrite another forward's activations. Backward graphs in one region
-reuse temporary storage on their shared execution stream; their gradient
-results are copied before another replay can overwrite them.
-Returned outputs and gradients have independent storage. `module_graph_stats(model)` reports
-calibration capacity and actual replay counts without GPU synchronization.
-
-Set `NNSCALER_SHARE_GRAPH_BACKWARD_STAGING=1` before starting training to share
-the input and output buffers of backward graphs across compatible regions on
-the same named CUDA stream. The buffers must agree in shape, stride, dtype
-and gradient presence. Tensors with named dimensions use private staging.
-Each region retains its own graph memory pool and saved activations. Submit
-backward replays eagerly. If a custom dispatch handler starts another backward
-using the same buffers during submission, the inner replay raises an error.
-
-Regions must have fixed, contiguous CUDA tensor boundaries and stable parameter
-storage. Checkpointed regions, hooks, internal streams and cooperative dW cannot
-be captured together. All training paths must be exercised during calibration.
-Replay supports one first-order backward per forward; inference stays eager.
-Backend caches must register a `register_capture_context` factory when a cache
-hit would omit work required after parameter updates, such as weight quantization.
-
-`cuda_graph='forward'` captures only forward execution. Backward uses the retained
-slot-local autograd tape and allocates temporary gradients normally. Both modes
-preserve the captured forward activations without adding recomputation.
-Selected backends must support retained, stateless backward
-execution; parameter versions are still checked at the public boundary.
-For after-launch regions whose inputs are available before the anchor, the
-compiler stages input copies, output allocation and stream bookkeeping as soon
-as those inputs are ready, without crossing mutations or checkpoint boundaries.
-Graph replay and its autograd edges are created after submission. Computation
-still waits for the anchor's input readiness, even when the graph's input copy
-finishes earlier, so it does not occupy SMs before communication can start.
-
 ## Cooperative weight gradients
 
 Cooperative operators can also be selected by the compiler:
@@ -233,7 +176,7 @@ Cooperative operators can also be selected by the compiler:
 ```python
 ModuleStreamRule(
     '*.expert.compute', operators='*.expert_ffn',
-    stream='expert_dw', weight_backward_only=True,
+    stream='default', weight_backward_only=True, backward_on='*.dispatch',
 )
 ```
 
@@ -245,18 +188,21 @@ parameter through `prepare_weight_backward`; unsupported operators fail explicit
 Recomputed calls use the original parameter values and do not publish gradients
 from the discarded replay graph. Weight-only rules cannot also move forward work.
 
-Add `backward_on='*.dispatch'` to delay dW submission until an earlier async
+`backward_on='*.dispatch'` delays caller-stream dW until an earlier async
 operator's backward has submitted communication. The compiler requires that
 anchor to be an upstream dependency outside the selected checkpoint. Parameter
-aliases carry autograd control edges; the backend's input-readiness event gates
-the dW stream without waiting for communication results. Deferred callbacks and
+aliases carry autograd control edges. The backend submits ready dW on its caller
+before it installs the communication result wait. Deferred callbacks and
 their inputs belong to one backward task. This also preserves partial-gradient
 requests and the original checkpoint boundary. The anchor must be a registered
-async operator using `capture_async_backward()` and `record_ready()`.
+async operator using `capture_async_backward()`, `record_ready()` and
+`finish_async_backward()`.
 
 `accumulate_weight_grads=True` allows a cooperative backend to add directly to
 native parameter gradients, avoiding a temporary dW buffer and its final add.
 CUDA parameters must have exclusive compiler-proven affinity to the dW stream.
+The caller rule prepares new gradient edges on the active stream. Existing
+autograd nodes and reducer hooks retain their original stream affinity.
 For caller-stream dW, direct accumulation also requires a previous ordinary
 publication by the same leaf node on the device's physical default stream.
 Changing the caller stream or replacing an existing gradient buffer uses
@@ -274,7 +220,7 @@ uses the returned parameter aliases. In backward,
 on first use; the callback adds contributions and returns those same buffers.
 Buffer dtypes follow each parameter's `grad_dtype`, or its ordinary dtype.
 
-Ready dW contributions run on the named stream. Ordinary autograd/reducer edges
+An unanchored cooperative operator can also accumulate dW on a named stream. Ordinary autograd/reducer edges
 publish the accumulated result once, after all contributors have registered.
 `binding.defer(callback, inputs)` supports a callback returning fresh gradients,
 with an additional accumulation copy. Frozen parameters may appear in backend
@@ -283,11 +229,13 @@ Retained backwards get fresh buffers; pruned parameter paths release theirs.
 No task is carried into another microbatch or optimizer step. Higher-order
 backward, CUDA graph capture and concurrent backwards of one region are unsupported.
 
-`BackwardValue(device)` transfers intermediate tensors between paired backward
-operators without making them visible activation gradients. Construct it on the
-consumer's forward stream, call `put(tuple_of_tensors)` in the producer backward
-and `pop()` on the original consumer stream. It records cross-stream readiness
-and discards unconsumed values at GraphTask completion.
+## Migrating earlier MoE schedules
+
+Remove `cuda_graph` from shared branch rules. Set `stream='default'` for
+branches or weight gradients with an async backward anchor. Replace
+`recompute_ready_on` with `recompute_prefetch_on` and
+`recompute_prefetch_phase='backward'` on the caller. Regenerate the compiled
+package after changing its module-stream rules.
 
 ## DeepEP configuration
 

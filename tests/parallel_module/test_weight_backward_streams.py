@@ -42,7 +42,7 @@ class CooperativeModel(torch.nn.Module):
         return self.expert(x).sin()
 
 
-RULE = ModuleStreamRule('expert', operators='*.cooperative_linear', stream='expert_dw', weight_backward_only=True)
+RULE = ModuleStreamRule('expert', operators='*.cooperative_linear', stream='linear_dw', weight_backward_only=True)
 
 
 class ReadyAnchor(torch.autograd.Function):
@@ -114,7 +114,7 @@ class InvalidAnchorModel(CooperativeModel):
 def test_weight_anchor_rejects_late_or_independent_operations(tmp_path, late, match):
     with pytest.raises(RuntimeError, match='Code generation failed') as exc:
         parallelize(InvalidAnchorModel(late), {'x': torch.randn(4,8,requires_grad=True)}, pas_dp,
-            ComputeConfig(1,1,module_streams=(replace(RULE, backward_on='*.ready_anchor'),)),
+            ComputeConfig(1,1,module_streams=(replace(RULE, stream='default', backward_on='*.ready_anchor'),)),
             gen_savedir=tmp_path, instance_name=f'invalid_weight_anchor_{late}', load_module=False)
     assert isinstance(exc.value.__cause__, ValueError) and match in str(exc.value.__cause__)
 
@@ -123,8 +123,7 @@ def test_weight_anchor_rejects_late_or_independent_operations(tmp_path, late, ma
 @pytest.mark.parametrize('checkpointed', [False, True])
 @pytest.mark.parametrize('workers', [1, 2])
 @pytest.mark.parametrize('direct', [False, True])
-@pytest.mark.parametrize('stream', ['expert_dw', 'default'])
-def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers, direct, stream):
+def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers, direct):
     def policy(graph, config):
         if checkpointed:
             graph.recompute([node for node in graph.select(ntype=IRFwOperation)
@@ -133,8 +132,8 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
 
     model = AnchoredModel()
     reference = copy.deepcopy(model)
-    rule = replace(RULE, stream=stream, backward_on='*.ready_anchor', accumulate_weight_grads=direct)
-    instance = f'deferred_weight_{stream}_{checkpointed}_{workers}_{direct}'
+    rule = replace(RULE, stream='default', backward_on='*.ready_anchor', accumulate_weight_grads=direct)
+    instance = f'deferred_weight_default_{checkpointed}_{workers}_{direct}'
     parallelize(model, {'x': torch.randn(4,8,requires_grad=True)}, policy,
                 ComputeConfig(1,1,module_streams=(rule,)),gen_savedir=tmp_path,
                 instance_name=instance, codegen_workers=workers, load_module=False)
@@ -143,8 +142,7 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
     assert f'direct_parameter_grads={direct!r}' in code
     assert ('ckpt.checkpoint(' in code) == checkpointed
     cls = _load_parallel_module_class(AnchoredModel, gen_savedir=tmp_path, rank=0, instance_name=instance)
-    if stream == 'default':
-        assert set(cls.module_parameter_streams.values()) == ({'default'} if direct else set())
+    assert set(cls.module_parameter_streams.values()) == ({'default'} if direct else set())
     generated = new_empty(cls, device='cpu', init_params=True)
     xs = [torch.randn(4,8,requires_grad=True) for _ in range(3)]
     refs = [x.detach().clone().requires_grad_() for x in xs]
@@ -160,8 +158,7 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('checkpointed', [False, True])
 @pytest.mark.parametrize('with_reducer', [False, True])
-@pytest.mark.parametrize('stream', ['expert_dw', 'default'])
-def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path, monkeypatch, checkpointed, with_reducer, stream):
+def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path, monkeypatch, checkpointed, with_reducer):
     import torch.distributed as dist
     import nnscaler
     from nnscaler.runtime.weight_accumulator import WeightGradientAccumulator
@@ -179,12 +176,10 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
         nnscaler.init()
         model = AnchoredModel().cuda()
         reference = copy.deepcopy(model)
-        rules = (replace(RULE, stream=stream, backward_on='*.ready_anchor', accumulate_weight_grads=True),)
-        if checkpointed:
-            rules += (ModuleStreamRule('expert', stream='expert_recompute', recompute_only=True),)
+        rules = (replace(RULE, stream='default', backward_on='*.ready_anchor', accumulate_weight_grads=True),)
         generated = parallelize(model, {'x': torch.randn(4,8,device='cuda',requires_grad=True)}, policy,
             ComputeConfig(1,1,module_streams=rules),
-            gen_savedir=tmp_path, instance_name=f'cuda_deferred_{stream}_{checkpointed}_{with_reducer}')
+            gen_savedir=tmp_path, instance_name=f'cuda_deferred_default_{checkpointed}_{with_reducer}')
         reducer = None
         if with_reducer:
             reducer = Reducer([0]);reducer.add_param(next(generated.parameters()));reducer.build_buckets();reducer.zero_grad()
@@ -201,8 +196,7 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
 
         def delayed(region, indices, callback, inputs):
             def work(outputs):
-                if stream == 'default':
-                    assert torch.cuda.current_stream() == caller
+                assert torch.cuda.current_stream() == caller
                 COMMUNICATION['order'].append('weight')
                 COMMUNICATION['weight_start'].record()
                 torch.cuda._sleep(300_000_000)
@@ -290,7 +284,7 @@ def test_weight_only_rule_preserves_checkpoint_and_gradients(tmp_path, checkpoin
     tree = ast.parse(code)
     affinities = next(ast.literal_eval(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
                       and any(isinstance(t, ast.Name) and t.id=='module_parameter_streams' for t in n.targets))
-    assert len(affinities)==1 and set(affinities.values())=={'expert_dw'}
+    assert len(affinities)==1 and set(affinities.values())=={'linear_dw'}
     cls = _load_parallel_module_class(CooperativeModel, gen_savedir=tmp_path, rank=0, instance_name=instance)
     generated = new_empty(cls, device='cpu', init_params=True)
     inputs = [torch.randn(4, 8, requires_grad=True) for _ in range(3)]
@@ -332,7 +326,7 @@ def test_generated_weight_affinity_cuda_keeps_input_backward_independent(tmp_pat
         reference = copy.deepcopy(model)
         rules = (RULE,)
         if replay_stream:
-            rules += (ModuleStreamRule('expert', stream='expert_recompute', recompute_only=True),)
+            rules += (ModuleStreamRule('expert', stream='checkpoint_replay', recompute_only=True),)
         generated = parallelize(model, {'x': torch.randn(4,8,device='cuda',requires_grad=True)}, policy,
                                 ComputeConfig(1,1,module_streams=rules),gen_savedir=tmp_path,
                                 instance_name=f'cuda_weight_scope_{replay_stream}')

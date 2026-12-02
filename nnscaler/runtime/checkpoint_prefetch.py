@@ -16,7 +16,7 @@ import torch.utils.checkpoint as ckpt
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from .backward import BackwardLaunchPoint
-from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward, wait_on_other_stream
+from .stream import input_stream_lifetime, hold_owners_through_backward, wait_on_other_stream
 
 _budgets = {}
 _budgets_lock = RLock()
@@ -110,6 +110,8 @@ class Lease:
 class Prefetch(BackwardLaunchPoint):
     def __init__(self, stream, budget):
         super().__init__(())
+        if stream != 'default':
+            raise ValueError("Checkpoint prefetch now runs on the caller. Set stream='default' and regenerate the package.")
         self.name, self.budget = stream, budget
         self.frame_ref = None
         self.token = object()
@@ -276,19 +278,18 @@ class Prefetch(BackwardLaunchPoint):
         hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
         pack, unpack = hooks
         caller = torch.cuda.current_stream(self.device)
-        stream = caller if self.name == 'default' else _get_module_stream(self.device, self.name)
-        wait_on_other_stream(stream, self.forward_done, self.forward_stream)
+        wait_on_other_stream(caller, self.forward_done, self.forward_stream)
         if self.replaying and self.ready is not None:
-            wait_on_other_stream(stream, self.ready, self.ready_stream)
+            wait_on_other_stream(caller, self.ready, self.ready_stream)
 
         def tracked(value):
             if value.is_cuda:
                 value.record_stream(caller)
             return pack(value)
 
-        with torch.cuda.stream(stream), input_stream_lifetime(self.inputs, True) as owners:
+        with torch.cuda.stream(caller), input_stream_lifetime(self.inputs, True) as owners:
             if torch._C._current_graph_task_id() >= 0:
-                hold_owners_through_backward(owners, (caller, stream))
+                hold_owners_through_backward(owners, (caller,))
             else:
                 self.opaque.extend(owners)
             try:
@@ -296,11 +297,8 @@ class Prefetch(BackwardLaunchPoint):
                     yield
             finally:
                 event = torch.cuda.Event()
-                event.record(stream)
-                if self.replaying:
-                    self.done, self.done_stream = event, stream
-                else:
-                    wait_on_other_stream(caller, event, stream)
+                event.record(caller)
+                self.done, self.done_stream = event, caller
 
     def prefetch(self):
         if not self.lock.acquire(blocking=False):
@@ -374,8 +372,7 @@ class Prefetch(BackwardLaunchPoint):
             self.stats['launched'] += 1
             if backward:
                 self.attach_cleanup(gid)
-                if self.name == 'default':
-                    self.caller_replay_gid = gid
+                self.caller_replay_gid = gid
             else:
                 self.prefetched = True
         except BaseException:
@@ -421,9 +418,7 @@ class Prefetch(BackwardLaunchPoint):
             lease.finalizer = None
         self.active_leases[gid] = lease
         if self.cuda:
-            hold_owners_through_backward(self.opaque, (torch.cuda.current_stream(self.device),
-                                                       (torch.cuda.current_stream(self.device) if self.name == 'default' else
-                                                        _get_module_stream(self.device, self.name))))
+            hold_owners_through_backward(self.opaque, (torch.cuda.current_stream(self.device),))
         self.opaque.clear()
 
         def cleanup():

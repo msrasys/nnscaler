@@ -1,6 +1,5 @@
 import gc
 import weakref
-from contextlib import nullcontext
 
 import pytest
 import torch
@@ -10,9 +9,10 @@ from nnscaler.runtime.checkpoint_stream import contexts
 from nnscaler.runtime.stream import _get_module_stream, drain_stream_holds
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
 
+@requires_cuda
 @pytest.mark.parametrize('reverse_consumers', [False, True])
 def test_replayed_saved_tensors_are_ready_on_each_consumer_stream(reverse_consumers):
     class SavedValueVJP(torch.autograd.Function):
@@ -71,9 +71,13 @@ def test_replayed_saved_tensors_are_ready_on_each_consumer_stream(reverse_consum
     drain_stream_holds(wait=True)
 
 
-@pytest.mark.parametrize('gate_inputs', [False, True])
-def test_recompute_overlaps_pending_gradient_and_preserves_gradients(gate_inputs):
-    from nnscaler.runtime.backward import BackwardLaunchPoint, capture_async_backward
+def test_named_checkpoint_rejects_retired_backward_ready():
+    with pytest.raises(ValueError, match='caller-stream backward checkpoint prefetch'):
+        contexts('checkpoint_test', (), backward_ready=object())
+
+
+@requires_cuda
+def test_recompute_overlaps_pending_gradient_and_preserves_gradients():
     torch.manual_seed(7)
     x = torch.randn(16, 16, device='cuda', requires_grad=True)
     weight = torch.randn(16, 16, device='cuda', requires_grad=True)
@@ -87,8 +91,6 @@ def test_recompute_overlaps_pending_gradient_and_preserves_gradients(gate_inputs
     del warm
     torch.cuda.synchronize()
     blocked_done = torch.cuda.Event()
-    input_ready = torch.cuda.Event()
-    point = BackwardLaunchPoint(()) if gate_inputs else None
     calls = []
 
     def function(value):
@@ -98,32 +100,24 @@ def test_recompute_overlaps_pending_gradient_and_preserves_gradients(gate_inputs
             finished = torch.cuda.Event()
             finished.record()
             finished.synchronize()
-            if gate_inputs:
-                assert input_ready.query(), 'recompute ran before the backend inputs were ready'
             assert not blocked_done.query(), 'recompute waited for the incoming gradient'
         return hidden.sin() @ weight.t()
 
     class GradientWait(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod
         def backward(ctx, gradient):
-            if ctx.point is not None:
-                torch.cuda._sleep(500_000_000)
-                input_ready.record()
-                ctx.point.record_ready()
             torch.cuda._sleep(500_000_000)
             blocked_done.record()
             return gradient
 
     y = checkpoint(function, x, use_reentrant=False,
-                   context_fn=lambda: contexts('checkpoint_test', (x, weight), backward_ready=point))
+                   context_fn=lambda: contexts('checkpoint_test', (x, weight)))
     expected = (ref_x @ ref_weight).sin() @ ref_weight.t()
-    with point or nullcontext():
-        output = GradientWait.apply(y)
+    output = GradientWait.apply(y)
     for iteration in range(2):
         output.sum().backward(retain_graph=iteration == 0)
         expected.sum().backward(retain_graph=iteration == 0)
@@ -135,6 +129,7 @@ def test_recompute_overlaps_pending_gradient_and_preserves_gradients(gate_inputs
     drain_stream_holds(wait=True)
 
 
+@requires_cuda
 def test_opaque_checkpoint_input_survives_queued_backward():
     backward_done = torch.cuda.Event()
     class Owner:

@@ -27,45 +27,11 @@ class _StreamBoundary(torch.autograd.Function):
 
 
 class BackwardValue:
-    """Transfer tensors between two backwards in one forward invocation.
-
-    Construct on the consuming operator's forward stream. ``put`` records the
-    producer's readiness; ``pop`` must run on that original consumer stream.
-    Pruned consumer paths release their temporary tensors at GraphTask completion.
-    Values must be a tuple of tensors on the declared device.
-    """
+    """Type annotation imported unconditionally by older MoE model packages."""
 
     def __init__(self, device):
-        self.device = torch.device(device)
-        self.consumer = torch.cuda.current_stream(self.device) if self.device.type == 'cuda' else None
-        self.pending = {}
-
-    def put(self, values):
-        task = torch._C._current_graph_task_id()
-        if task < 0 or torch.is_grad_enabled() or self.pending:
-            raise RuntimeError('BackwardValue requires one pending first-order backward')
-        if not isinstance(values, tuple) or any(
-            not isinstance(t, torch.Tensor) or t.device != self.device for t in values
-        ):
-            raise ValueError('BackwardValue requires tensors on its declared device')
-        ready = None
-        if self.consumer is not None:
-            producer = torch.cuda.current_stream(self.device)
-            if producer != self.consumer:
-                ready = torch.cuda.Event()
-                ready.record(producer)
-        self.pending[task] = (values, ready)
-        torch.autograd.Variable._execution_engine.queue_callback(lambda: self.pending.pop(task, None))
-
-    def pop(self):
-        if self.consumer is not None and torch.cuda.current_stream(self.device) != self.consumer:
-            raise RuntimeError('BackwardValue must be read on its original consumer stream')
-        values, ready = self.pending.pop(torch._C._current_graph_task_id())
-        if ready is not None:
-            self.consumer.wait_event(ready)
-            for tensor in values:
-                tensor.record_stream(self.consumer)
-        return values
+        raise RuntimeError("Routed expert backward packets were retired. Update the model package "
+                           "and use caller-stream async windows.")
 
 
 def _backward_tensors(values):

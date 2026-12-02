@@ -12,8 +12,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires 
 
 
 @pytest.mark.parametrize('phase', ['forward', 'backward'])
-@pytest.mark.parametrize('stream_name', ['default', 'prefetch_test'])
-def test_prefetch_runs_before_backend_result_wait_and_preserves_gradients(phase, stream_name):
+def test_prefetch_runs_before_backend_result_wait_and_preserves_gradients(phase):
     caller, communication = torch.cuda.current_stream(), torch.cuda.Stream()
     done = torch.cuda.Event()
     x = torch.randn(32, 32, device='cuda', requires_grad=True)
@@ -27,7 +26,7 @@ def test_prefetch_runs_before_backend_result_wait_and_preserves_gradients(phase,
         function(x, weight).sum().backward()
         torch.cuda.synchronize()
     x.grad = weight.grad = None
-    point = Prefetch(stream_name, Budget(1 << 20))
+    point = Prefetch('default', Budget(1 << 20))
 
     def submit():
         communication.wait_stream(caller)

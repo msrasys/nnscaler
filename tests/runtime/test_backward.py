@@ -1,6 +1,5 @@
 import pytest
 import torch
-from nnscaler import BackwardValue
 
 
 def test_backward_priority_preserves_input_graph_boundaries_and_math():
@@ -142,64 +141,3 @@ def test_backward_submit_exception_still_joins_transport():
     with pytest.raises(RuntimeError, match='failed independent computation'):
         finish_async_backward(Failed(()), lambda: calls.append('wait'), ())
     assert calls == ['wait']
-
-
-class _Front(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, packet):
-        ctx.packet = packet
-        return x * 2
-
-    @staticmethod
-    def backward(ctx, gradient):
-        (value,) = ctx.packet.pop()
-        return value * 2, None
-
-
-class _Tail(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, packet, producer=None, storage=None):
-        ctx.packet, ctx.producer, ctx.storage = packet, producer, storage
-        return x * 3
-
-    @staticmethod
-    def backward(ctx, gradient):
-        value = gradient * 3
-        if ctx.producer is None:
-            ctx.packet.put((value,))
-        else:
-            caller = torch.cuda.current_stream()
-            ctx.producer.wait_stream(caller)
-            with torch.cuda.stream(ctx.producer):
-                torch.cuda._sleep(20_000_000)
-                ctx.storage.copy_(value)
-                ctx.packet.put((ctx.storage,))
-        return value, None, None, None
-
-
-def test_backward_values_support_retained_and_pruned_consumers():
-    x = torch.randn(16, requires_grad=True)
-    packet = BackwardValue(x.device)
-    middle = _Front.apply(x, packet)
-    y = _Tail.apply(middle, packet, None, None)
-    for _ in range(2):
-        torch.testing.assert_close(torch.autograd.grad(y.sum(), x, retain_graph=True)[0], torch.full_like(x, 6))
-        assert not packet.pending
-    torch.testing.assert_close(torch.autograd.grad(y.sum(), middle)[0], torch.full_like(x, 3))
-    assert not packet.pending
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_backward_value_waits_for_an_independent_producer():
-    producer = torch.cuda.Stream()
-    x = torch.ones(128, device='cuda', requires_grad=True)
-    storage = torch.zeros_like(x)
-    # Warm allocator caches before the delayed producer so allocation cannot
-    # accidentally synchronize away the readiness race.
-    for _ in range(2):
-        packet = BackwardValue(x.device)
-        y = _Tail.apply(_Front.apply(x, packet), packet, producer, storage)
-        torch.testing.assert_close(torch.autograd.grad(y.sum(), x)[0], torch.full_like(x, 6))
-        torch.cuda.synchronize()
-        storage.zero_()
-        assert not packet.pending
