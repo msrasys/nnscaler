@@ -373,6 +373,10 @@ class WeightGradientAccumulator:
             if witness is not None:
                 witness.gradient = weakref.ref(value)
         task.direct.add(index)
+        if witness is not None:
+            # AccumulateGrad's recorded physical stream is the dW writer.
+            # The graph-task callback still joins a different backward caller.
+            return value
         producer = self.stream
 
         def wait_for_writes(gradients, task=task, producer=producer):
@@ -491,8 +495,11 @@ class WeightGradientAccumulator:
         self.tasks.pop(gid, None)
         self._join_accumulation(task)
         result = list(incoming)
-        for index, value in task.buffers.items():
+        # The GraphTask cleanup still owns task. Hand private buffers to
+        # autograd so a leaf with no grad can adopt their storage directly.
+        for index in tuple(task.buffers):
             if index not in task.direct:
+                value = task.buffers.pop(index)
                 result[index] = value if result[index] is None else result[index] + value
         return tuple(result)
 

@@ -16,7 +16,7 @@ import torch.utils.checkpoint as ckpt
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from .backward import BackwardLaunchPoint
-from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward
+from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward, wait_on_other_stream
 
 _budgets = {}
 _budgets_lock = RLock()
@@ -115,7 +115,7 @@ class Prefetch(BackwardLaunchPoint):
         self.token = object()
         self.prefetched = False
         self.cuda = False
-        self.forward_done = self.done = self.lease = None
+        self.forward_done = self.done = self.done_stream = self.lease = None
         self.replaying = False
         self.gids = set()
         self.validated_gids = set()
@@ -236,7 +236,7 @@ class Prefetch(BackwardLaunchPoint):
                 if self.cuda:
                     caller = torch.cuda.current_stream(self.device)
                     if (gid, caller.cuda_stream) not in self.joined:
-                        caller.wait_event(self.done)
+                        wait_on_other_stream(caller, self.done, self.done_stream)
                         self.joined.add((gid, caller.cuda_stream))
                 value = unpack(holder)
                 if gid not in self.validated_gids:
@@ -277,9 +277,9 @@ class Prefetch(BackwardLaunchPoint):
         pack, unpack = hooks
         caller = torch.cuda.current_stream(self.device)
         stream = caller if self.name == 'default' else _get_module_stream(self.device, self.name)
-        stream.wait_event(self.forward_done)
+        wait_on_other_stream(stream, self.forward_done, self.forward_stream)
         if self.replaying and self.ready is not None:
-            stream.wait_event(self.ready)
+            wait_on_other_stream(stream, self.ready, self.ready_stream)
 
         def tracked(value):
             if value.is_cuda:
@@ -298,9 +298,9 @@ class Prefetch(BackwardLaunchPoint):
                 event = torch.cuda.Event()
                 event.record(stream)
                 if self.replaying:
-                    self.done = event
+                    self.done, self.done_stream = event, stream
                 else:
-                    caller.wait_event(event)
+                    wait_on_other_stream(caller, event, stream)
 
     def prefetch(self):
         if not self.lock.acquire(blocking=False):
@@ -339,10 +339,10 @@ class Prefetch(BackwardLaunchPoint):
         lease.finalizer.atexit = False
         self.lease = lease
         self.replaying = True
-        self.done = None
+        self.done = self.done_stream = None
         if self.cuda and not backward:
-            self.ready = torch.cuda.Event()
-            self.ready.record()
+            self.ready_stream = torch.cuda.current_stream(self.device)
+            self.ready = self.ready_stream.record_event()
         try:
             if self.prepared_args is None:
                 ctx = frame.input_saver.grad_fn
@@ -381,7 +381,7 @@ class Prefetch(BackwardLaunchPoint):
         except BaseException:
             self.clear(frame, key)
             if self.cuda and self.done is not None:
-                torch.cuda.current_stream(self.device).wait_event(self.done)
+                wait_on_other_stream(torch.cuda.current_stream(self.device), self.done, self.done_stream)
             lease.release(self.done)
             self.lease = None
             raise
@@ -438,7 +438,7 @@ class Prefetch(BackwardLaunchPoint):
             event = None
             if lease is not None and self.cuda:
                 caller = torch.cuda.current_stream(self.device)
-                caller.wait_event(self.done)
+                wait_on_other_stream(caller, self.done, self.done_stream)
                 event = torch.cuda.Event()
                 event.record(caller)
             if lease is not None:
@@ -479,7 +479,7 @@ class Prefetch(BackwardLaunchPoint):
 
     def finish_forward(self):
         if self.cuda and self.done is not None:
-            torch.cuda.current_stream(self.device).wait_event(self.done)
+            wait_on_other_stream(torch.cuda.current_stream(self.device), self.done, self.done_stream)
 
 
 class Reusable:

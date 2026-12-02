@@ -42,16 +42,20 @@ def test_nested_backward_regions_share_one_input_event(monkeypatch):
 
     events = []
 
-    class Event:
-        def record(self):
-            events.append(self)
+    class SourceStream:
+        def record_event(self):
+            event = object()
+            events.append(event)
+            return event
 
-    monkeypatch.setattr(torch.cuda, 'Event', Event)
+    source = SourceStream()
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: source)
     outer, inner = BackwardLaunchPoint(()), BackwardLaunchPoint(())
     with outer, inner:
         captured = capture_async_backward()
     assert outer.captured and inner.captured
     captured.record_ready()
+    assert outer.ready_stream is inner.ready_stream is source
     assert outer.ready is inner.ready is events[0]
     captured.record_ready()
     assert outer.ready is inner.ready is events[1]

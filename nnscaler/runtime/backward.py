@@ -10,6 +10,8 @@ import weakref
 
 import torch
 
+from .stream import wait_on_other_stream
+
 _active = local()
 
 
@@ -131,7 +133,7 @@ class BackwardLaunchPoint:
     def __init__(self, streams):
         self.streams = tuple(set(streams))
         self.captured = False
-        self.ready = None
+        self.ready = self.ready_stream = None
 
     def __enter__(self):
         self.previous = getattr(_active, 'backward', None)
@@ -144,15 +146,15 @@ class BackwardLaunchPoint:
     def record_ready(self):
         # Record before the backend inserts its result wait. The host can run
         # far ahead of this event; submission order alone cannot align kernels.
-        self.ready = torch.cuda.Event()
-        self.ready.record()
+        self.ready_stream = torch.cuda.current_stream()
+        self.ready = self.ready_stream.record_event()
 
     def wait(self, stream=None):
         if self.captured and self.ready is None:
             raise RuntimeError('The async backward did not record its input readiness')
         if self.ready is not None:
             for target in self.streams if stream is None else (stream,):
-                target.wait_event(self.ready)
+                wait_on_other_stream(target, self.ready, self.ready_stream)
 
     def submitted(self):
         """Backend hook after enqueueing communication, before its result wait."""
@@ -166,10 +168,10 @@ class _BackwardLaunchPoints:
         self.points = tuple(points)
 
     def record_ready(self):
-        ready = torch.cuda.Event()
-        ready.record()
+        stream = torch.cuda.current_stream()
+        ready = stream.record_event()
         for point in self.points:
-            point.ready = ready
+            point.ready, point.ready_stream = ready, stream
 
     def submitted(self):
         for point in self.points:

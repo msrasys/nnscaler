@@ -348,3 +348,38 @@ def test_missing_backward_readiness_is_rejected_before_replay():
     with pytest.raises(RuntimeError, match='input readiness'):
         result.sum().backward()
     assert point.budget.used == 0 and point.stats['launched'] == 0
+
+@pytest.mark.parametrize('device, handle, waits', [
+    ('cuda:0', 7, []), ('cuda:0', 8, ['forward', 'ready']),
+    ('cuda:1', 7, ['forward', 'ready']),
+])
+def test_prefetch_preserves_cross_stream_waits_and_budget_event(monkeypatch, device, handle, waits):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from nnscaler.runtime.checkpoint_prefetch import Prefetch
+
+    waited, recorded = [], []
+    caller = SimpleNamespace(device=torch.device('cuda:0'), cuda_stream=7, wait_event=waited.append)
+    source = SimpleNamespace(device=torch.device(device), cuda_stream=handle)
+
+    class Event:
+        def record(self, stream):
+            recorded.append((self, stream))
+
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *_: caller)
+    monkeypatch.setattr(torch.cuda, 'stream', lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, 'Event', Event)
+    point = Prefetch('default', 1024)
+    point.cuda = point.replaying = True
+    point.inputs, point.device = (), caller.device
+    point.forward_done, point.ready = 'forward', 'ready'
+    point.forward_stream = point.ready_stream = source
+    with torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
+        with point.recompute_context():
+            pass
+    assert recorded == [(point.done, caller)]
+    point.finish_forward()
+    assert waited == waits
+    point.done_stream = None
+    point.finish_forward()
+    assert waited == [*waits, point.done]

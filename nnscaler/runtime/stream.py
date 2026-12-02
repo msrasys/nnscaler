@@ -71,6 +71,12 @@ def drain_cuda_tasks():
                 events.popleft().synchronize()
 
 
+def wait_on_other_stream(consumer, event, producer):
+    """Join a recorded compute event unless CUDA stream FIFO already orders it."""
+    if producer is None or consumer.device != producer.device or consumer.cuda_stream != producer.cuda_stream:
+        consumer.wait_event(event)
+
+
 def has_module_streams():
     """Whether this process has used opt-in intra-module streams."""
     return bool(_module_streams)

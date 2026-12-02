@@ -156,6 +156,8 @@ def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, m
 
         with torch.cuda.stream(stream) if device == 'cuda' else nullcontext():
             Contribution.apply(w).sum().backward()
+        if results[-1]:
+            assert not task.hooks
         for hook in task.hooks:
             hook.remove()
 
@@ -486,6 +488,21 @@ def test_frozen_backend_parameter_has_no_accumulation_buffer():
 def test_accumulator_requires_a_named_stream(name):
     with pytest.raises(ValueError, match='named stream'):
         WeightGradientAccumulator(name, (torch.nn.Parameter(torch.ones(2)),))
+
+
+def test_native_leaf_can_adopt_first_private_weight_buffer():
+    weight = torch.nn.Parameter(torch.ones(4, 3))
+    x = torch.arange(16.).reshape(4, 4)
+    expected = x.t() @ torch.ones(4, 3)
+    # The leaf hook forces the ordinary publication path even with direct opt-in.
+    weight.register_post_accumulate_grad_hook(lambda leaf: None)
+    buffers = []
+    for step in (1, 2):
+        outputs, _ = run([x], weight, buffers, direct=True)
+        outputs[0].sum().backward()
+        torch.testing.assert_close(weight.grad, expected * step)
+        assert weight.grad.data_ptr() == buffers[0]
+    assert buffers[1] != buffers[0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
