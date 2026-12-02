@@ -83,6 +83,13 @@ RULE = ModuleStreamRule('side', launch_before='torch.sin', split_before='down', 
 AFTER_RULE = ModuleStreamRule('side', launch_after='torch.sin', split_before='down', resume_after='torch.cos')
 
 
+def test_stream_options_preserve_existing_positional_compute_config():
+    cfg = ComputeConfig(2, 2, False, 'cpu', 0, 1, False, False, False, True, False, False,
+                        True, 16, True, {'policy': 1}, {'user': 2})
+    assert cfg.use_async_reducer and cfg.reducer_bucket_cap_mb == 16 and cfg.reducer_replicated_params
+    assert cfg.pas_config == {'policy': 1} and cfg.user_config == {'user': 2}
+
+
 def test_environment_rules_are_frozen_into_cache_config(monkeypatch):
     baseline = ComputeConfig(1, 1)
     monkeypatch.setenv(

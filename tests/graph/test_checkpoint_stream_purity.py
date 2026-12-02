@@ -61,3 +61,15 @@ def test_tensor_setitem_is_still_rejected():
     node = update(IRFullTensor((4,), dtype=torch.float32), 0)
     with pytest.raises(ValueError, match='pure operations.*setitem'):
         checkpoint_stream([node], [RULE])
+
+
+@pytest.mark.parametrize('dropout,allowed', [(0.0, True), (0.25, False),
+                         (IRObject('dropout_p', value=0.0, is_constant=False), False)])
+def test_attention_replay_requires_deterministic_dropout(dropout, allowed):
+    node = operation('torch.nn.functional.scaled_dot_product_attention', [], IRObject('out', value=None))
+    node.kwargs['dropout_p'] = dropout
+    if allowed:
+        assert checkpoint_stream([node], [RULE]) == 'recompute'
+    else:
+        with pytest.raises(ValueError, match='pure operations.*scaled_dot_product_attention'):
+            checkpoint_stream([node], [RULE])

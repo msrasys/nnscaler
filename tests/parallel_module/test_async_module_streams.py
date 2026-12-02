@@ -86,6 +86,29 @@ def test_pending_completion_uses_rebound_input_and_is_single_use():
 
 
 @replace_all_device_with('cpu', force=True)
+def test_caller_window_does_not_reorder_attention_dropout(tmp_path):
+    class Attention(torch.nn.Module):
+        def forward(self, x):
+            return torch.nn.functional.scaled_dot_product_attention(x, x, x, dropout_p=0.5)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.side = Attention()
+
+        def forward(self, x):
+            a = submitted_sin(x)
+            main = torch.nn.functional.scaled_dot_product_attention(a, a, a, dropout_p=0.5)
+            return main + self.side(x)
+
+    rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin')
+    with pytest.raises(RuntimeError, match='Code generation failed') as error:
+        parallelize(Model(), {'x': torch.randn(4, 8, requires_grad=True)}, 'dp',
+                    ComputeConfig(1, 1, module_streams=(rule,)), gen_savedir=tmp_path, load_module=False)
+    assert 'side includes a mutation or unsupported operation' in str(error.value.__cause__)
+
+
+@replace_all_device_with('cpu', force=True)
 def test_generated_caller_branch_between_async_submission_and_wait(tmp_path, monkeypatch):
     from nnscaler import apply_async_backward, capture_async_backward, finish_async_backward
 

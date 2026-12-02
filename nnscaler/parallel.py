@@ -174,16 +174,6 @@ class ComputeConfig:
     # This option only works for pipeline.
     use_async_comm: bool = False
 
-    # Independent module branches executed on named CUDA streams. Environment
-    # defaults are resolved here and serialized, so code reuse is configuration safe.
-    module_streams: Tuple[ModuleStreamRule, ...] = field(default_factory=module_stream_rules_from_env)
-    # Custom operators with internal side streams need scheduled input lifetime
-    # tracking even when no module is moved by the compiler.
-    multi_stream_ops: Tuple[str, ...] = field(default_factory=multi_stream_ops_from_env)
-    # Bound CPU submission ahead of completed CUDA backwards; zero is unlimited.
-    max_pending_backward_tasks: int = field(
-        default_factory=lambda: int(os.environ.get('NNSCALER_MAX_PENDING_BACKWARD_TASKS', '0')))
-
     # whether to use async reducer
     # if True, the gradient all-reduce will be async,
     # This only works when the `use_end2end` is `True` for now.
@@ -230,6 +220,16 @@ class ComputeConfig:
     # }
     # ```
     user_config: Dict[str, Any] = field(default_factory=dict)
+
+    # Independent module branches executed on named CUDA streams. Environment
+    # defaults are resolved here and serialized, so code reuse is configuration safe.
+    module_streams: Tuple[ModuleStreamRule, ...] = field(default_factory=module_stream_rules_from_env)
+    # Custom operators with internal side streams need scheduled input lifetime
+    # tracking even when no module is moved by the compiler.
+    multi_stream_ops: Tuple[str, ...] = field(default_factory=multi_stream_ops_from_env)
+    # Bound CPU submission ahead of completed CUDA backwards; zero is unlimited.
+    max_pending_backward_tasks: int = field(
+        default_factory=lambda: int(os.environ.get('NNSCALER_MAX_PENDING_BACKWARD_TASKS', '0')))
 
     def __post_init__(self):
         super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))

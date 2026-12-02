@@ -11,6 +11,7 @@ pipeline stages, collectives and checkpoint boundaries retain their order.
 from collections import defaultdict
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from typing import Optional, Union
 import json
 import os
 
@@ -32,24 +33,24 @@ from nnscaler.ir.adapter.prim import (
 class ModuleStreamRule:
     module: str
     stream: str = 'module_overlap'
-    launch_before: str | None = None
-    split_before: str | None = None
-    resume_before: str | None = None
-    launch_after: str | None = None
-    resume_after: str | None = None
+    launch_before: Optional[str] = None
+    split_before: Optional[str] = None
+    resume_before: Optional[str] = None
+    launch_after: Optional[str] = None
+    resume_after: Optional[str] = None
     recompute_only: bool = False
     overlap_backward: bool = False
-    recompute_ready_on: str | None = None  # Read historical rules for migration diagnostics.
-    recompute_prefetch_on: str | None = None
+    recompute_ready_on: Optional[str] = None  # Read historical rules for migration diagnostics.
+    recompute_prefetch_on: Optional[str] = None
     recompute_prefetch_phase: str = 'forward'
     recompute_prefetch_bytes: int = 1024 ** 3
-    backward_on: str | None = None
-    operators: str | tuple[str, ...] | None = None
+    backward_on: Optional[str] = None
+    operators: Optional[Union[str, tuple[str, ...]]] = None
     weight_backward_only: bool = False
     accumulate_weight_grads: bool = False
-    cuda_graph: bool | str = False  # Read historical rules for migration diagnostics.
+    cuda_graph: Union[bool, str] = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 43, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 44, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
@@ -187,6 +188,10 @@ def _unsafe(node):
     if not isinstance(node, IRFwOperation):
         return True
     name = node.signature.rsplit('.', 1)[-1]
+    if name == 'scaled_dot_product_attention':
+        # SDPA draws dropout masks even in eval mode. Only a known zero is pure.
+        dropout = node.kwargs.get('dropout_p', 0.0)
+        return type(dropout) not in (int, float, bool) or dropout != 0
     return (
         node.kwargs.get('inplace', False)
         or (name.endswith('_') and not name.startswith('__'))
