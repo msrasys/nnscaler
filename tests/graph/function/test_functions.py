@@ -1580,4 +1580,6 @@ def test_new_tensor_of_dynamic_scalar():
     # a scalar always gives the same shape
     assert str(F.NewTensor(n).anno) == ' -> 1^'
     lens = IRObject(value=[3, 5], is_constant=False)
-    assert str(F.NewTensor(lens).anno) == ' -> ?^'
+    op = F.NewTensor(lens)
+    assert str(op.anno) == ' -> 2^'
+    assert op.output(0).dim_tracks[0].deps == [lens.value_track.value_id]

@@ -175,6 +175,25 @@ def _plain_op(name: str, signature: str, inputs: List[Any], **kwargs) -> IRFwOpe
     return IRFwOperation(name, signature, inputs, 1, **kwargs)
 
 
+def _set_output_dim_tracks(op: IRDimops, out_shape: List[int], tracks: Dict[int, Optional[ValueTrack]], idx: int = 0) -> IRDimops:
+    """Attach explicit `ValueTrack`s to selected dims of `op`'s `idx`-th output tensor.
+
+    Used when the annotation alone does not capture a dim's exact track or expression:
+    - dynamic dims annotated as '?' (e.g. `NewTensor`, `Conv`, `Topk`, `Split`, `Unfold`),
+    - dims directly bound to an `IRObject` size argument (e.g. `Eye`, `OneHot`, `_reshape_op`),
+    - derived dims carrying a `sym_expr` (e.g. merged/split dims in `_reshape_op`).
+    The tracks are placed on a placeholder `IRFullTensor` and merged onto the real frame tensor by the parser.
+    Dims mapped to None or omitted are left to `ValueTracker` to infer from the annotation.
+    """
+    tracks = {dim: vt for dim, vt in tracks.items() if vt is not None}
+    if tracks:
+        output = IRFullTensor(tuple(out_shape))
+        for dim, vt in tracks.items():
+            output.set_dim_track(dim, vt)
+        op.set_output(idx, output)
+    return op
+
+
 def Identity(tensor: IRObject, signature = None):
     signature = 'nnscaler.runtime.function.identity'
     if isinstance(tensor, IRTensor):
@@ -721,16 +740,14 @@ def NewTensor(data, *, dtype=None, device=None,
 
     kwargs = {'data': val, 'requires_grad': requires_grad,
               'dtype': dtype, 'pin_memory': pin_memory}
-    if IR.is_object(data) and isinstance(data.value, (list, tuple)) \
-            and not data.is_constant:
+    anno, rules = _get_creator_anno_rules(size, False)
+    op = IRDimops(NewTensor, 'tensor', signature, [anno], [], rules, **kwargs)
+    if IR.is_object(data) and isinstance(data.value, (list, tuple)) and not data.is_constant:
         # The shape of dynamic list data (e.g. a list of lengths given as a graph input) can change at runtime.
         # Otherwise e.g. a mask built from `torch.tensor(lens)` takes the traced batch size as constant.
         # A scalar always gives the same shape, whatever its value.
-        anno = OpAnno.create_op_str([], [['?'] * len(size)])
-        op = IRDimops(NewTensor, 'tensor', signature, [anno], [], **kwargs)
         return _set_output_dim_tracks(op, list(size), {i: ValueTrack.new([data]) for i in range(len(size))})
-    anno, rules = _get_creator_anno_rules(size, False)
-    return IRDimops(NewTensor, 'tensor', signature, [anno], [], rules, **kwargs)
+    return op
 
 
 def Eye(n: int, m: Optional[int] = None, *, dtype=None, device=None,
@@ -2113,21 +2130,6 @@ def _dynamic_spatial_dims(
                 _set_sym_expr(vt, expr)
             out_tracks.append(vt)
     return in_annos, out_annos, out_tracks
-
-
-def _set_output_dim_tracks(op: IRDimops, out_shape: List[int], tracks: Dict[int, Optional[ValueTrack]], idx: int = 0) -> IRDimops:
-    """Set the tracks of output dims whose annotation is '?'.
-
-    The tracker cannot infer such dims from the annotation,
-    so the op gives them explicitly (dims mapped to None are left to the annotation).
-    """
-    tracks = {dim: vt for dim, vt in tracks.items() if vt is not None}
-    if tracks:
-        output = IRFullTensor(tuple(out_shape))
-        for dim, vt in tracks.items():
-            output.set_dim_track(dim, vt)
-        op.set_output(idx, output)
-    return op
 
 
 @_ignore_anno_if_dynamic('dim')
