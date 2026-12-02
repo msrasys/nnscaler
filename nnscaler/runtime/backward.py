@@ -112,8 +112,15 @@ class BackwardLaunchPoint:
     def record_ready(self):
         # Record before the backend inserts its result wait. The host can run
         # far ahead of this event; submission order alone cannot align kernels.
-        self.ready_stream = torch.cuda.current_stream()
-        self.ready = self.ready_stream.record_event()
+        stream = torch.cuda.current_stream()
+        shared = getattr(_active, 'ready_events', None)
+        if shared is None:
+            event = stream.record_event()
+        else:
+            if stream not in shared:
+                shared[stream] = stream.record_event()
+            event = shared[stream]
+        self.ready_stream, self.ready = stream, event
 
     def wait(self, stream=None):
         if self.captured and self.ready is None:
@@ -134,10 +141,15 @@ class _BackwardLaunchPoints:
         self.points = tuple(points)
 
     def record_ready(self):
-        stream = torch.cuda.current_stream()
-        ready = stream.record_event()
-        for point in self.points:
-            point.ready, point.ready_stream = ready, stream
+        # Each policy decides whether it needs a CUDA event. Those that do
+        # can share one on the same stream for this backend submission.
+        previous = getattr(_active, 'ready_events', None)
+        _active.ready_events = {}
+        try:
+            for point in self.points:
+                point.record_ready()
+        finally:
+            _active.ready_events = previous
 
     def submitted(self):
         for point in self.points:

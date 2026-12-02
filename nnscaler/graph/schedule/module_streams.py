@@ -49,7 +49,7 @@ class ModuleStreamRule:
     accumulate_weight_grads: bool = False
     cuda_graph: bool | str = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 42, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 43, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
@@ -496,12 +496,35 @@ def plan_module_streams(nodes, outputs, rules):
     return ordered, regions, dict(joins)
 
 
+def has_backward_path(node, targets, producers):
+    """Whether a differentiable activation edge leads back to one of the targets."""
+    pending = [node]
+    seen = {node}
+    while pending:
+        for value in pending.pop().iobjs():
+            if not isinstance(value, IRTensor) or not value.requires_grad or value.is_attr():
+                continue
+            producer = producers.get(value)
+            if producer in targets:
+                return True
+            if producer is not None and producer not in seen:
+                seen.add(producer)
+                pending.append(producer)
+    return False
+
+
+def weight_rule_path(node, rule):
+    """Return the innermost matching module with a differentiable parameter use."""
+    if not rule.weight_backward_only or not any(fnmatchcase(node.signature, p) for p in rule.operators):
+        return None
+    if (not any(isinstance(v, IRTensor) and v.requires_grad for v in node.oobjs())
+            or not any(isinstance(v, IRTensor) and v.is_param() and v.requires_grad for v in node.iobjs())):
+        return None
+    return next((path for path in reversed(node.module_stack or {}) if fnmatchcase(path, rule.module)), None)
+
+
 def _weight_rules(node, rules):
-    return tuple(rule for rule in rules
-        if rule.weight_backward_only
-        and any(fnmatchcase(path, rule.module) for path in (node.module_stack or {}))
-        and any(fnmatchcase(node.signature, pattern) for pattern in rule.operators)
-    )
+    return (rule for rule in rules if weight_rule_path(node, rule) is not None)
 
 
 def weight_gradient_stream(node, rules):

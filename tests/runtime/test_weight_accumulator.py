@@ -435,11 +435,16 @@ def test_failed_callbacks_do_not_publish_partial_buffers(kind, match):
 
 
 def test_forward_scope_rejects_reuse_and_unbound_parameters():
+    from nnscaler.runtime.checkpoint_stream import forward_replay_scope
+
     x = torch.randn(4, 4, requires_grad=True)
     weight = torch.nn.Parameter(torch.randn(4, 6))
     _, region = run([x], weight, [])
     with pytest.raises(RuntimeError, match='one forward'):
         with region:
+            pass
+    with forward_replay_scope((x, weight)), pytest.raises(RuntimeError, match='one forward'):
+        with region.operator():
             pass
     with pytest.raises(RuntimeError, match='must be bound'):
         with WeightGradientAccumulator('unused', (weight,)):

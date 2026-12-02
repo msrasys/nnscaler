@@ -16,6 +16,7 @@ import torch.utils.checkpoint as ckpt
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from .backward import BackwardLaunchPoint
+from .checkpoint_stream import forward_replay_scope
 from .stream import input_stream_lifetime, hold_owners_through_backward, wait_on_other_stream
 
 _budgets = {}
@@ -351,7 +352,11 @@ class Prefetch(BackwardLaunchPoint):
             try:
                 with ckpt._recomputation_hook(weakref.ref(frame), key), torch.enable_grad():
                     run = getattr(ckpt, '_run_fn_with_dynamo_disabled', lambda fn, *args: fn(*args))
-                    run(frame.recompute_fn, *args)
+                    if backward:
+                        run(frame.recompute_fn, *args)
+                    else:
+                        with forward_replay_scope(args):
+                            run(frame.recompute_fn, *args)
             except ckpt._StopRecomputationError:
                 pass
             frame.is_recomputed[key] = True

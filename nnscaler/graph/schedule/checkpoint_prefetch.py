@@ -6,8 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
-from nnscaler.ir.cten import IRTensor
-from .module_streams import checkpoint_stream, normalize_module_stream_rules
+from .module_streams import checkpoint_stream, has_backward_path, normalize_module_stream_rules
 
 
 @dataclass
@@ -57,17 +56,7 @@ def plan_checkpoint_prefetch(nodes, rules):
             anchor = anchors[0]
             if anchor.recompute is not None or positions[anchor] <= positions[group[-1]]:
                 raise ValueError(f'{path}: prefetch anchor must follow the complete checkpoint')
-            ancestors, pending = set(), [anchor]
-            while pending:
-                current = pending.pop()
-                for value in current.iobjs():
-                    if not isinstance(value, IRTensor) or not value.requires_grad or value.is_attr():
-                        continue
-                    producer = producers.get(value)
-                    if producer is not None and producer not in ancestors:
-                        ancestors.add(producer)
-                        pending.append(producer)
-            if not ancestors.intersection(group):
+            if not has_backward_path(anchor, set(group), producers):
                 raise ValueError(f'{path}: prefetch anchor must depend on this checkpoint')
             plans.append(CheckpointPrefetchPlan(gid, f'_checkpoint_prefetch_{len(plans)}', anchor, rule))
             selected.add(gid)

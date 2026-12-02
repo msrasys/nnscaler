@@ -12,6 +12,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from .backward import BackwardLaunchPoint
+from .checkpoint_stream import is_forward_replay_input
 from .stream import (
     _get_module_stream,
     input_stream_lifetime,
@@ -259,20 +260,23 @@ class WeightGradientAccumulator:
             with self:
                 yield
         else:
-            if torch._C._current_graph_task_id() < 0:
+            if not self._is_replay():
                 raise RuntimeError('A weight accumulator owns one forward invocation')
             with self.compute():
                 yield
 
+    def _is_replay(self):
+        return torch._C._current_graph_task_id() >= 0 or (self.forward_closed and is_forward_replay_input(self))
+
     def bind(self, parameters):
-        if self.forward_closed and torch._C._current_graph_task_id() < 0:
+        recomputing = self._is_replay()
+        if self.forward_closed and not recomputing:
             raise RuntimeError('A closed weight accumulator cannot bind another forward')
         if not self.enabled:
             return None
         if not torch.is_grad_enabled():
             raise RuntimeError('Bind weight backward before Function.apply; use non-reentrant checkpointing')
         indices, values = [], []
-        recomputing = torch._C._current_graph_task_id() >= 0
         for parameter in parameters:
             index = next(
                 (i for i, original in enumerate(self.originals) if original is parameter),

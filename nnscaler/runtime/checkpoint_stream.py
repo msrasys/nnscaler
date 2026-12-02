@@ -8,12 +8,30 @@ stream consuming a reconstructed saved tensor joins the replay and protects the
 tensor's storage, including consumers other than the one that triggered replay.
 """
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from threading import local
 
 import torch
 
 from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward
+
+
+_forward_replay_inputs = ContextVar('nnscaler_forward_replay_inputs', default=())
+
+
+@contextmanager
+def forward_replay_scope(inputs):
+    """Identify this checkpoint's explicit arguments during replay before backward."""
+    token = _forward_replay_inputs.set(inputs)
+    try:
+        yield
+    finally:
+        _forward_replay_inputs.reset(token)
+
+
+def is_forward_replay_input(owner):
+    return any(value is owner for value in _forward_replay_inputs.get())
 
 
 def _tensors(value):

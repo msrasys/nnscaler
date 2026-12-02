@@ -97,25 +97,53 @@ class AnchoredModel(CooperativeModel):
         return super().forward(ready_anchor(x))
 
 
+@replace_all_device_with('cpu', force=True)
+def test_weight_policy_ignores_no_grad_invocations(tmp_path):
+    class Mixed(CooperativeModel):
+        def forward(self, x):
+            dispatched = ready_anchor(x)
+            with torch.no_grad():
+                frozen = self.expert(dispatched)
+            return frozen + dispatched
+
+    model = Mixed()
+    x = torch.randn(4, 8, requires_grad=True)
+    rule = replace(RULE, stream='default', backward_on='*.ready_anchor')
+    parallelize(model, {'x': x}, pas_dp, ComputeConfig(1, 1, module_streams=(rule,)),
+                gen_savedir=tmp_path, load_module=False)
+    source = next(tmp_path.rglob('gencode0.py')).read_text()
+    assert 'WeightGradientAccumulator(' not in source
+    generated = new_empty(_load_parallel_module_class(Mixed, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    output = generated(x)
+    torch.testing.assert_close(output, model(x))
+    output.sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+    assert all(p.grad is None for p in generated.parameters())
+
+
 class InvalidAnchorModel(CooperativeModel):
-    def __init__(self, late):
+    def __init__(self, connection):
         super().__init__()
-        self.late = late
+        self.connection = connection
 
     def forward(self, x):
-        if self.late:
+        if self.connection == 'late':
             return ready_anchor(self.expert(x))
         independent = ready_anchor(x)
+        if self.connection == 'detached':
+            return self.expert(x + independent.detach()) + independent
         return self.expert(x) + independent
 
 
 @replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('late,match', [(True, 'precede'), (False, 'upstream dependency')])
-def test_weight_anchor_rejects_late_or_independent_operations(tmp_path, late, match):
+@pytest.mark.parametrize('connection,match', [('late', 'precede'), ('independent', 'upstream dependency'),
+                                              ('detached', 'upstream dependency')])
+def test_weight_anchor_requires_a_backward_path(tmp_path, connection, match):
     with pytest.raises(RuntimeError, match='Code generation failed') as exc:
-        parallelize(InvalidAnchorModel(late), {'x': torch.randn(4,8,requires_grad=True)}, pas_dp,
+        parallelize(InvalidAnchorModel(connection), {'x': torch.randn(4,8,requires_grad=True)}, pas_dp,
             ComputeConfig(1,1,module_streams=(replace(RULE, stream='default', backward_on='*.ready_anchor'),)),
-            gen_savedir=tmp_path, instance_name=f'invalid_weight_anchor_{late}', load_module=False)
+            gen_savedir=tmp_path, instance_name=f'invalid_weight_anchor_{connection}', load_module=False)
     assert isinstance(exc.value.__cause__, ValueError) and match in str(exc.value.__cause__)
 
 

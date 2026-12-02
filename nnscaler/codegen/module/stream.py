@@ -294,7 +294,7 @@ def emit_module_streams(codegen, segment, runtime_devid):
             pending.append(node)
     flush()
     if regions or deferred:
-        scope = 'AsyncOperators' if regions and all(r.stream == 'default' for r in regions.values()) else 'ModuleStreams'
+        scope = 'ModuleStreams' if any(r.stream != 'default' for r in regions.values()) else 'AsyncOperators'
         with Block(f'with nnscaler.runtime.stream.{scope}() as _module_streams:') as block:
             block.insert_body(body)
         body = block.code
