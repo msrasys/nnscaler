@@ -188,6 +188,20 @@ The `reuse_cache` tracing strategy releases its execution-only tensor cache
 after each trace, including failed traces, before initial weights are written.
 Recorded graph metadata and tensors referenced by the model are retained.
 
+While tracing, tensors of at least `NNSCALER_TRACE_STAGED_COPY_MIN_MB` (default 4)
+move between CUDA and pageable host memory through two pinned buffers of
+`NNSCALER_TRACE_STAGED_COPY_CHUNK_MB` (default 128), with host copies split over
+`NNSCALER_TRACE_STAGED_COPY_THREADS` (default 16) threads. Values, layout and the
+autograd relation match `Tensor.to`. Set `NNSCALER_TRACE_STAGED_COPY=0` to use
+`Tensor.to` for every transfer. Host destinations are advised to use transparent huge
+pages (Linux, THP `madvise` mode), which halves first-touch cost; set
+`NNSCALER_TRACE_STAGED_COPY_HUGE_PAGES=0` to skip the advice.
+
+`graph.ckp` is written with the C pickler used for codegen worker payloads (only
+non-importable functions are embedded as dill bytes, and registered op factories
+are restored by import); `IRGraph.load` reads it with `dill` as before. If the
+graph cannot be pickled that way, the whole dump falls back to `dill`.
+
 ```python
 class BroadcastGenFilesStrategy(Enum):
     NONE = 'none'
@@ -485,7 +499,7 @@ objects and dictionary metadata. The source state dictionary is not modified.
 Only generated names and tensor IDs may change: original names, module prefixes,
 tensor dtype/shape, each shard's layout, and optimizer parameter/bucket order
 must remain compatible. Ambiguous or incompatible metadata raises `ValueError`;
-load a merged checkpoint for a changed parallel layout. Multiple distinct shards
+use `load_from_rank_state_dicts` for a changed parallel layout. Multiple distinct shards
 of one original parameter on a rank are matched by their complete shard identity.
 Legacy scalar metadata using Ellipsis or a synthetic one-element dimension is
 normalized when loaded.
@@ -554,6 +568,52 @@ def load_merged_state_dict(
 Load the merged state dicts to the module, and optionally the optimizer, to a specified device.
 
 Please note the `device` parameter. If it is None, `torch.cuda.current_device()` will be used. If you want to load the state dict to a specific device, you can set it to the device you want.
+
+
+### `load_from_rank_state_dicts`
+
+```python
+def load_from_rank_state_dicts(
+    module: torch.nn.Module,
+    module_state_dicts: List[Dict[str, Any]],
+    optimizer: Optional[Union[torch.optim.Optimizer, ParallelOptimizer]] = None,
+    optimizer_state_dicts: Optional[List[Dict[str, Any]]] = None,
+    *,
+    device: Union[str, torch.device] = None,
+    strict: bool = True,
+) -> None:
+```
+
+Load directly from the per-rank state dicts of a source checkpoint, without first
+calling `merge_state_dicts`. Source and target TP, PP, ZeRO, world sizes, and optimizer
+bucket layouts may differ. The optimizer must be created by `build_optimizer`;
+only single-group Adam/Muon-like optimizers are supported, as in `merge_state_dicts`.
+
+```python
+checkpoints = [
+    torch.load(path, map_location='cpu', weights_only=False)
+    for path in checkpoint_paths
+]
+nnscaler.load_from_rank_state_dicts(
+    model,
+    [checkpoint['model'] for checkpoint in checkpoints],
+    optimizer,
+    [checkpoint['optimizer'] for checkpoint in checkpoints],
+)
+```
+
+Every process must have access to all source rank state dicts, including their
+nnscaler extra metadata; the state dicts may be deduplicated with `deduped_state_dict`.
+Rank order does not matter. No communication is performed between processes.
+
+Unlike `merge_state_dicts` followed by `load_merged_state_dict`, the full merged
+model and optimizer state dicts are never materialized. Besides the input state dicts,
+the extra memory is roughly one target-local shard at a time plus the target-local
+state dicts. Only the source shards overlapping the target shard are read.
+
+With `strict=True`, all target model parameters and persistent buffers must be
+available. Source keys not needed by the target rank are ignored. Omit the optimizer
+arguments to load only model state. `device=None` selects `torch.cuda.current_device()`.
 
 
 ### `deduped_state_dict`

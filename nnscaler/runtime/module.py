@@ -4,7 +4,7 @@
 import functools
 import copy
 import pickle
-from typing import Callable, List, Set, Dict, Tuple, Optional, TYPE_CHECKING, Any, Union, ClassVar
+from typing import Callable, List, Set, Dict, Tuple, Optional, TYPE_CHECKING, Any, Union, ClassVar, Mapping
 from typing_extensions import Self
 import logging
 import os
@@ -173,6 +173,25 @@ class AttrMeta:
             if sub != orig:
                 partitioned_dims.append(dim)
         return partitioned_dims
+
+
+# Per-rank ZeRO information consumed by the state dict merge helpers (the `zero_idx_maps`
+# argument), one item per rank in rank order. Each item follows the field order of `ZeroMetadata`:
+#   0. model_idx2opt_idx: model parameter index (`parameters()` order) ->
+#      (optimizer_index, start, end, shape) for a parameter inside a reducer bucket,
+#      or optimizer_index for a parameter outside any bucket.
+#   1. opt_idx2ranks: optimizer_index -> (sub_ranks, bucket_size) of the bucket,
+#      or None for a parameter outside any bucket.
+#   2. zero: ZeRO level, 1 for ZeRO-1 and > 1 for ZeRO-3.
+#   3. zero3_param_metadata: local attribute name -> `asdict(Zero3AttrMeta)` of its ZeRO-3 shard,
+#      None when ZeRO-3 is not used.
+# Checkpoints from older versions may provide only the first two items (ZeRO-1 assumed) or three items.
+ZeroIdxMap = Tuple[
+    Dict[int, Union[int, Tuple[int, int, int, torch.Size]]],
+    Dict[int, Optional[Tuple[List[int], int]]],
+    int,
+    Optional[Dict[str, Dict]],
+]
 
 
 @dataclass
@@ -733,7 +752,7 @@ class CubeModule(torch.nn.Module):
         cls,
         state_dicts: List[Dict],
         fullmaps: List[Dict[str, AttrMeta]],
-        zero_idx_maps: Optional[List[Dict]] = None
+        zero_idx_maps: Optional[List[ZeroIdxMap]] = None
     ):
         """Merge model states from multiple shard into a single-model state.
         Here we assume the order of state_dicts and fullmaps are aligned, and is the same as the rank order.
@@ -745,7 +764,8 @@ class CubeModule(torch.nn.Module):
         Args:
             state_dicts (List[Dict[str, torch.Tensor]]): per-rank local model state dict from model.state_dict()
             fullmaps (List[Dict[str, AttrMeta]]): per-rank fullmap
-            zero_idx_maps (Optional[List[Dict]]): zero information for the model, `None` if zero is not enabled
+            zero_idx_maps (Optional[List[ZeroIdxMap]]): per-rank ZeRO information in rank order,
+                see `ZeroIdxMap`. `None` if ZeRO is not enabled.
 
         Returns:
             full_state_dicts (List[Dict[str, torch.Tensor]]): Full model state dict
@@ -849,7 +869,7 @@ class CubeModule(torch.nn.Module):
 
     @classmethod
     def merge_partial_states(cls, state_dicts: List,
-                             zero_idx_maps=None):
+                             zero_idx_maps: Optional[List[ZeroIdxMap]] = None):
         """Merge model and optimizer states from different shard into a single-model state.
 
         Warnings:
@@ -863,7 +883,8 @@ class CubeModule(torch.nn.Module):
                 * optim_state_dicts (Optional[List[Dict]]): per-rank optimizer state dict from optimizer.state_dict()
                 * dist_param_map: deprecated, will be removed in the future.
                 * fullmaps (List[Dict[str, AttrMeta]]): per-rank fullmap
-            zero_idx_maps (Optional[List[Dict]]): zero information for the model, `None` if zero is not enabled
+            zero_idx_maps (Optional[List[ZeroIdxMap]]): per-rank ZeRO information in rank order,
+                see `ZeroIdxMap`. `None` if ZeRO is not enabled.
 
         Returns:
             Dict[str, torch.Tensor]: Full model state dict
@@ -884,7 +905,7 @@ class CubeModule(torch.nn.Module):
         fullmaps: List[Dict[str, AttrMeta]],
         model_state_dicts: List[Dict[str, torch.Tensor]],
         optim_state_dicts: Optional[List[Dict[str, Any]]] = None,
-        zero_idx_maps: Optional[List[Dict]] = None
+        zero_idx_maps: Optional[List[ZeroIdxMap]] = None
     ) -> Tuple[Dict[str, torch.Tensor], Optional[Dict[str, Any]]]:
         """Merge model and optimizer states from different shard into a single-model state.
 
@@ -901,7 +922,8 @@ class CubeModule(torch.nn.Module):
             fullmaps (List[Dict[str, AttrMeta]]): per-rank fullmap
             model_state_dicts (List[Dict[str, torch.Tensor]]): per-rank model state dict from model.state_dict()
             optim_state_dicts (Optional[List[Dict]]): per-rank optimizer state dict from optimizer.state_dict()
-            zero_idx_maps (Optional[List[Dict]]): zero information for the model, `None` if zero is not enabled
+            zero_idx_maps (Optional[List[ZeroIdxMap]]): per-rank ZeRO information in rank order,
+                see `ZeroIdxMap`. `None` if ZeRO is not enabled.
 
         Returns:
             Dict[str, torch.Tensor]: Full model state dict
@@ -924,8 +946,30 @@ class CubeModule(torch.nn.Module):
         cls,
         fullmaps: List[Dict[str, AttrMeta]],
         optim_state_dicts: Optional[List[Dict[str, Any]]] = None,
-        zero_idx_maps: Optional[List[Dict]] = None
+        zero_idx_maps: Optional[List[ZeroIdxMap]] = None
     ):
+        """Merge optimizer states from different shards into a single-model optimizer state.
+
+        `fullmaps` should always have the information for all ranks.
+        To support checkpoint deduplication, `optim_state_dicts` can contain only the first
+        `dedup_group_size` items.
+
+        Warnings:
+            * This function only supports merging optimizer states of Adam-like optimizers,
+            in which the optimizer state is expected to contain 'state' keyword.
+            * Only support single parameter group, i.e., code implementations like: `torch.optim.Adam(model.parameters(), lr=0.1)`
+
+        Args:
+            fullmaps (List[Dict[str, AttrMeta]]): per-rank fullmap
+            optim_state_dicts (List[Dict[str, Any]]): per-rank optimizer state dict from optimizer.state_dict()
+            zero_idx_maps (Optional[List[ZeroIdxMap]]): per-rank ZeRO information in rank order,
+                see `ZeroIdxMap`. `None` if ZeRO is not enabled.
+
+        Returns:
+            Dict[str, Any]: Full optimizer state dict. Parameter indices in 'state' follow
+            `get_origin_parameter_names(fullmaps)`. Other keys (e.g. 'param_groups') are inherited
+            from the input state dicts, with 'params' reset to the full parameter index list.
+        """
         plan_ngpus = len(optim_state_dicts)
         # gather optimizer states
         full_optim_state_dict: Dict[str, Any] = {}  # param_id -> Dict[state_name, value]
@@ -979,7 +1023,13 @@ class CubeModule(torch.nn.Module):
                         for key in opt_state_keys)
 
         def _retrieve_param_opt_state(bucket_states, pstart, pend, pshape, bucket_size, zero_version,
-                                      zero3_ranges=None):
+                                      zero3_ranges=None, dest=None):
+            """Gather one parameter shard's state from its ZeRO bucket chunks.
+
+            `dest(key, dtype)` may return a contiguous 1-D tensor with the shard's
+            numel (a view into the merged full tensor); the chunks are then copied
+            straight into it instead of through a temporary shard tensor.
+            """
             assert bucket_size % len(bucket_states) == 0
             for other in bucket_states[1:]:
                 if other.keys() != bucket_states[0].keys():
@@ -997,9 +1047,14 @@ class CubeModule(torch.nn.Module):
 
             opt_states, opt_states_1d = {}, {}
             for key in opt_state_keys:
-                opt_states[key] = torch.zeros(pshape, dtype=bucket_states[0][key].dtype,
-                                                device='cpu', requires_grad=False)
-                opt_states_1d[key] = opt_states[key].view(-1)
+                dtype = bucket_states[0][key].dtype
+                target = dest(key, dtype) if dest is not None else None
+                if target is None:
+                    # Both ZeRO paths below write (or reject) every element, so
+                    # skip zero-filling: it is a full extra pass over the state.
+                    target = torch.empty(math.prod(pshape), dtype=dtype, device='cpu')
+                opt_states[key] = target.view(pshape)
+                opt_states_1d[key] = target
 
             if zero_version == 1:
                 chunk_size = bucket_size // len(bucket_states)
@@ -1081,7 +1136,7 @@ class CubeModule(torch.nn.Module):
                     zero3_layouts[rank] = order, by_shard
             return zero3_layouts[rank]
 
-        def _merge_opt_zero(param_shape, worker_idx, param_idx):
+        def _merge_opt_zero(param_shape, worker_idx, param_idx, dest=None):
             if len(zero_idx_maps[worker_idx]) == 4:
                 model_idx2opt_idx, opt_idx2ranks, zero_version, _ = zero_idx_maps[worker_idx]
             elif len(zero_idx_maps[worker_idx]) == 3:  # backward compatibility
@@ -1130,6 +1185,7 @@ class CubeModule(torch.nn.Module):
                     bucket_size,
                     zero_version,
                     zero3_ranges,
+                    dest,
                 )
 
         # full_index: param IDs in the full optimizer state
@@ -1147,6 +1203,27 @@ class CubeModule(torch.nn.Module):
             # please note this is only used for non-zero mode
             # becase re-merging the same parameter slice (via _merge_opt_zero) is avoided in zero mode
             state_merge_track: Set[Tuple[Tuple[Any, Any, Any], ...]] = set()
+            # Full state tensors of this parameter, allocated on first use. ZeRO
+            # shards whose slice of a full tensor is contiguous (e.g. expert
+            # shards on dim 0) are gathered straight into it.
+            full_tensors: Dict[str, torch.Tensor] = {}
+
+            def _full_tensor(state_name, dtype, shape):
+                if state_name not in full_tensors:
+                    full_tensors[state_name] = torch.empty(shape, dtype=dtype, device='cpu')
+                return full_tensors[state_name]
+
+            def _direct_dest(meta, written):
+                def dest(key, dtype):
+                    full = _full_tensor(key, dtype, meta.shape)
+                    if full.dtype != dtype:
+                        return None  # the dtype check below reports the conflict
+                    target = full[meta.slicers]
+                    if tuple(target.shape) != tuple(meta.sub_shape) or not target.is_contiguous():
+                        return None
+                    written.add(key)
+                    return target.view(-1)
+                return dest
 
             # There is this for loop because a parameter may be sharded due to TP,
             # consequently, the parameter's optimizer state is also sharded.
@@ -1158,6 +1235,8 @@ class CubeModule(torch.nn.Module):
                     continue
                 # TODO: support customized param groups, where each parameter has IDs
                 # specified from its own param_group
+                # state names already gathered in place into their full tensors
+                written: Set[str] = set()
                 if zero_idx_maps is None:
                     states: Dict[str, torch.Tensor] = optim_state['state'].get(local_index)
                 else:
@@ -1165,7 +1244,10 @@ class CubeModule(torch.nn.Module):
                         # As ZeRO is applied, the optimizer state of this parameter (a shard)
                         # may not be stored locally in its optimizer state.
                         # _merge_opt_zero is for recovering the optimizer state corresponding to this parameter shard.
-                        states: Dict[str, torch.Tensor] = _merge_opt_zero(meta.sub_shape, work_idx, local_index)
+                        # Each track_id is gathered once (zero_done_track), so an in-place
+                        # write never overwrites an already merged slice.
+                        states: Dict[str, torch.Tensor] = _merge_opt_zero(
+                            meta.sub_shape, work_idx, local_index, _direct_dest(meta, written))
                     else:
                         _logger.debug(f'rank {work_idx}: skip merging duplicated optimizer state for param {full_index} with slicers {meta.slicers}')
                         continue
@@ -1201,13 +1283,16 @@ class CubeModule(torch.nn.Module):
                             raise ValueError(f'Invalid optimizer state shape for {param_name}.{state_name}')
                         # create optimizer state tensor
                         if state_name not in full_states[full_index]:
-                            full_states[full_index][state_name] = torch.empty(meta.shape, dtype=value.dtype, device='cpu')
-                        elif full_states[full_index][state_name].dtype != value.dtype:
+                            full_states[full_index][state_name] = _full_tensor(
+                                state_name, value.dtype, meta.shape)
+                        if full_states[full_index][state_name].dtype != value.dtype:
                             raise ValueError(f'Conflicting optimizer state dtype for {param_name}.{state_name}')
 
                         if track_id in state_merge_track:
                             if not cls._safe_tensor_equal(full_states[full_index][state_name][meta.slicers], value):
                                 raise ValueError(f"Conflict in merging {param_name}.{state_name} from rank {work_idx}")
+                        elif state_name in written:
+                            pass  # already gathered in place by _merge_opt_zero
                         else:
                             # assign with partial tensor
                             full_states[full_index][state_name][meta.slicers] = value
@@ -1236,6 +1321,15 @@ class CubeModule(torch.nn.Module):
 
     @classmethod
     def merge_checkpoints(cls, filename_prefix='dist_checkpoint'):
+        """
+        Deprecated: use `nnscaler.merge_state_dicts` on the per-rank state dicts instead.
+        This helper predates the ParallelModule state dict format and will be removed.
+        """
+        warnings.warn(
+            "ParallelModule.merge_checkpoints is deprecated and will be removed; "
+            "use nnscaler.merge_state_dicts instead.",
+            DeprecationWarning, stacklevel=2,
+        )
         ckpts = {}
         for rank in range(DeviceGroup().world_size):
             filename = f"{filename_prefix}-{rank}.ckpt"
@@ -2188,7 +2282,7 @@ class ParallelModule(CubeModule):
 
     def trim_merged_state_dict(
             self,
-            state_dict: Dict[str, Any],
+            state_dict: Mapping[str, Any],
             prefix: str = '',
             *,
             device=None,
@@ -2204,6 +2298,9 @@ class ParallelModule(CubeModule):
         Returns:
             Dict[str, Any]: the trimmed state dict
         """
+        # nnscaler.runtime.checkpoint imports this module, so import its helper lazily here.
+        from nnscaler.runtime.checkpoint import LazyTensor, slice_tensor
+
         device = device or torch.cuda.current_device()
         trimmed_state_dict = {}
 
@@ -2227,25 +2324,21 @@ class ParallelModule(CubeModule):
                 param_value = state_dict[orig_param_name_with_prefix]
                 tid = origname_tid_map[orig_param_name]
                 for attr, slicer, nchunks in tid_info[tid]:
-                    content: torch.Tensor = param_value[slicer]
+                    if isinstance(param_value, LazyTensor) and tuple(attr_meta_map[attr].shape) != param_value.shape:
+                        raise ValueError(f"Checkpoint shape {param_value.shape} does not match "
+                                         f"{orig_param_name_with_prefix} shape {attr_meta_map[attr].shape}")
+                    z3_info = self._zero3_param_metadata.get(attr) if self.compute_config.use_zero > 1 else None
+                    # ZeRO-3: read only this rank's chunk of the (possibly tensor-parallel) region
+                    content: torch.Tensor = slice_tensor(
+                        param_value, slicer, None if z3_info is None else (z3_info.start, z3_info.end))
                     if nchunks != 1:
                         content = content / nchunks
-                    if self.compute_config.use_zero <= 1 or self._zero3_param_metadata.get(attr, None) is None:
-                        trimmed_state_dict[prefix + attr] = content.to(device)
-                    else:
-                        z3_info = self._zero3_param_metadata[attr]
-                        start, end, chunk_size = z3_info.start, z3_info.end, z3_info.chunk_size
-                        if end - start < chunk_size:
-                            # need padding
-                            padding = chunk_size - (end - start)
-                            trimmed_state_dict[prefix + attr] = torch.nn.functional.pad(
-                                content.view(-1)[start:end].to(device),
-                                (0, padding),
-                                mode='constant',
-                                value=0.0,
-                            )
-                        else:
-                            trimmed_state_dict[prefix + attr] = content.reshape(-1)[start:end].to(device)
+                    content = content.to(device)
+                    if z3_info is not None and content.numel() < z3_info.chunk_size:
+                        # need padding
+                        padding = z3_info.chunk_size - content.numel()
+                        content = torch.nn.functional.pad(content, (0, padding), mode='constant', value=0.0)
+                    trimmed_state_dict[prefix + attr] = content
 
         return trimmed_state_dict
 
