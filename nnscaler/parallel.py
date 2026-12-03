@@ -1133,11 +1133,19 @@ def _gencode(
                     attach=True
                 )
         _compact_attr_meta_files(staging_dir, compute_config.runtime_ngpus)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus, compute_config.module_streams)
+        _publish_rank_modules(staging_dir, outdir, compute_config)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     return ret
+
+
+def _publish_rank_modules(staging_dir: Path, outdir: Path, config: ComputeConfig) -> None:
+    ModuleCodeGen.report_stream_rule_hits(
+        (staging_dir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(config.runtime_ngpus)),
+        config.module_streams,
+    )
+    _promote_codegen_outputs(staging_dir, outdir, config.runtime_ngpus)
 
 
 def _compact_attr_meta_files(staging_dir: Path, runtime_ngpus: int) -> int:
@@ -1161,9 +1169,7 @@ def _remove_legacy_attr_meta_files(outdir: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _promote_codegen_outputs(staging_dir: Path, outdir: Path, runtime_ngpus: int, stream_rules=()) -> None:
-    ModuleCodeGen.report_stream_rule_hits(
-        (staging_dir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(runtime_ngpus)), stream_rules)
+def _promote_codegen_outputs(staging_dir: Path, outdir: Path, runtime_ngpus: int) -> None:
     for rank in range(runtime_ngpus):
         filename = _GENCODE_FILE_TEMPLATE.format(rank)
         os.replace(staging_dir / filename, outdir / filename)
@@ -1362,7 +1368,7 @@ def _gencode_in_subprocesses(
         variants = compact_worker_metadata(staging_dir, rank_ranges, compute_config.runtime_ngpus)
         logger.info('Compacted %d worker metadata bundles covering %d ranks into %d unique variants in %.2f seconds',
                     len(rank_ranges), compute_config.runtime_ngpus, variants, time.monotonic() - metadata_started)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus, compute_config.module_streams)
+        _publish_rank_modules(staging_dir, outdir, compute_config)
         logger.info(
             'Multi-process codegen completed %d ranks with %d workers in %.2f seconds',
             compute_config.runtime_ngpus,
