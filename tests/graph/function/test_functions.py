@@ -433,6 +433,14 @@ def test_irobject_args_constant_folding_false():
     # a dynamic reduction of a loss decides whether the batch dim is kept, so its annotation becomes ? -> ?
     loss = F.CrossEntropy(T(2, 4), T(2, dtype=torch.long), reduction=O('none'))
     assert str(loss.anno) == '?^, ?^ -> ?^'
+    # shape-preserving ops with dynamic dim/dims freeze all dims instead of turning outputs into '?'
+    assert str(F.Flip(T(2, 4, 8), O((1, 2))).anno) == 'a^ b^ c^ -> a^ b^ c^'
+    assert str(F.Softmax(T(2, 4, 8), dim=O(-1)).anno) == 'a^ b^ c^ -> a^ b^ c^'
+    assert str(F.Sort(T(2, 4, 8), dim=O(-1)).anno) == 'a^ b^ c^ -> a^ b^ c^, a^ b^ c^'
+    # interpolate with a whole-container IRObject size or fractional/dynamic scale keeps N, C partitionable
+    assert str(F.Interpolate(T(2, 4, 8, 8), size=O((16, 16))).anno) == 'a b 8^ 8^ -> a b ?^ ?^'
+    assert str(F.Interpolate(T(2, 4, 8, 8), scale_factor=1.5).anno) == 'a b 8^ 8^ -> a b 12^ 12^'
+    assert str(F.Interpolate(T(2, 4, 8, 8), scale_factor=O(2.0)).anno) == 'a b 8^ 8^ -> a b ?^ ?^'
     # a dynamic return_indices can give the indices at runtime
     assert not isinstance(F.MaxPool2d(T(1, 2, 4, 4), 2, return_indices=O(False)), IRDimops)
     # new_* keep their options, default dtype=None to input.dtype, and preserve scalar size=()
@@ -564,11 +572,9 @@ def test_MaskedFill():
 
 
 def test_reduce_dim_kwargs():
-    # an int dim is normalized to a tuple, which the partitioned sub-ops keep
     t = IRFullTensor((2, 6, 4)).tosub()
-    assert F.Sum(t, dim=1).kwargs['dim'] == (1,)
-    assert F.Mean(t, dim=-1, keepdim=True).kwargs == {'dim': (2,), 'keepdim': True}
-    # a dim given by a (constant) IRObject is kept as is
+    assert F.Sum(t, dim=1).kwargs == {'dim': 1, 'keepdim': False}
+    assert F.Mean(t, dim=-1, keepdim=True).kwargs == {'dim': -1, 'keepdim': True}
     d = IRObject(value=1, is_constant=True)
     assert F.Sum(t, dim=d).kwargs['dim'].tid == d.tid
     assert F.Mean(t, dim=d).kwargs['dim'].tid == d.tid
@@ -656,6 +662,13 @@ def test_Len():
     t.dim_tracks[0].is_constant = False
     shape_out = F.ShapeAsTensor(t).outputs()[0]
     assert not shape_out.is_constant and shape_out.value_track.deps == [t.dim_tracks[0].value_id]
+
+    # Comparing a container holding a dynamic IRObject (e.g. `x.shape == (2, 4)`) unwraps and records its deps.
+    dyn_dim = IRObject(value=2, is_constant=False)
+    eq_out = F.CompareEQ((dyn_dim, 4), (2, 4), signature='_operator.eq').outputs()[0]
+    assert eq_out.value is True and not eq_out.is_constant and eq_out.value_track.deps == [dyn_dim.value_track.value_id]
+    ne_out = F.CompareNE((dyn_dim, 4), (2, 4), signature='_operator.ne').outputs()[0]
+    assert ne_out.value is False and not ne_out.is_constant and ne_out.value_track.deps == [dyn_dim.value_track.value_id]
 
 
 def test_Min():
