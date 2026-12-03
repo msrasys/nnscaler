@@ -47,11 +47,12 @@ from nnscaler.graph.schedule.predefined import PredefinedSched
 from nnscaler.graph.schedule.schedplan import SchedulePlan
 
 from nnscaler.ir.cten import IRObject, IRTensor, IR
-from nnscaler.ir.operator import IRBpOperation, IRDataOperation
+from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamZeroConfig
+from nnscaler.runtime.activation_config import CPUOffloadConfig
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.runtime.checkpoint_broadcast import broadcast_checkpoint_tensors
 from nnscaler.runtime.checkpoint import LazyTensor, load_from_rank_state_dicts, slice_tensor
@@ -220,7 +221,13 @@ class ComputeConfig:
     # ```
     user_config: Dict[str, Any] = field(default_factory=dict)
 
+    cpu_offload: Optional[CPUOffloadConfig] = None
+
     def __post_init__(self):
+        if isinstance(self.cpu_offload, dict):
+            object.__setattr__(self, 'cpu_offload', CPUOffloadConfig(**self.cpu_offload))
+        elif self.cpu_offload is not None and not isinstance(self.cpu_offload, CPUOffloadConfig):
+            raise TypeError('cpu_offload must be a CPUOffloadConfig or its serialized dict')
         if self.plan_ngpus <= 0:
             raise ValueError(f"plan_ngpus {self.plan_ngpus} must be > 0")
         if self.runtime_ngpus is None:
@@ -401,6 +408,14 @@ class ComputeConfig:
         if Path(file).exists():
             try:
                 cfg = torch.load(file, weights_only=False)
+                # Older serialized objects can see today's class default even
+                # though their generated code never recorded a schedule ABI.
+                saved = vars(cfg) if isinstance(cfg, cls) else cfg
+                cpu = saved.get('cpu_offload') if isinstance(saved, dict) else None
+                if cpu is not None:
+                    cpu_fields = cpu if isinstance(cpu, dict) else vars(cpu)
+                    if '_schedule_version' not in cpu_fields:
+                        cfg = dict(saved, cpu_offload=dict(cpu_fields, _schedule_version=0))
                 if isinstance(cfg, dict): # in old version, we save the object directly (not save as dict)
                     # this can raise if cfg has extra keys.
                     # which means some fields of ComputeConfig has been removed(we should avoid this).
@@ -1006,6 +1021,8 @@ def _gencode(
 
     # check assignment
     for node in graph.nodes(flatten=True):
+        if compute_config.cpu_offload is None and isinstance(node, IRFwOperation) and node.offload is not None:
+            raise ValueError('The policy selected CPU activation offload without ComputeConfig.cpu_offload')
         # skip graph anchor: will be removed
         # skip multiref and IRPyFunc: they will be managed by system
         if isinstance(node, IRGraphAnchor) or node.name == 'multiref':
@@ -1513,6 +1530,12 @@ def parallelize(
         (inspect.isclass(module_or_module_class) and issubclass(module_or_module_class, CubeModule))
     ):
         raise RuntimeError("Old style CubeModule is not supported")
+
+    # A caller may use a saved configuration to regenerate its old package.
+    offload = compute_config.cpu_offload
+    if offload is not None and offload._schedule_version != CPUOffloadConfig._schedule_version:
+        compute_config = replace(compute_config, cpu_offload=replace(
+            offload, _schedule_version=CPUOffloadConfig._schedule_version))
 
     if isinstance(pas_policy, str):
         if not pas_policy in _PREDEFINED_POLICIES:

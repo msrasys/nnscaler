@@ -261,7 +261,7 @@ class Executor:
 
     @staticmethod
     def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any],
-                 requires_grad=True, track_stream=True):
+                 requires_grad=True, track_stream=True, activation_offload=False):
         """
         Forward the sub-graph. Tracking defaults on for direct callers;
         generated single-stream plans explicitly pass ``track_stream=False``.
@@ -285,11 +285,31 @@ class Executor:
         input_dtensors = tuple(mapping[id(t)] if id(t) in mapping else t for t in input_tensors)
 
         saved_pairs = [(id(itensor), dtensor) for itensor, dtensor in zip(original_inputs, input_dtensors)]
-        Executor._detach.setdefault(name, []).append(saved_pairs)
+
+        if activation_offload:
+            from .cpu_offloading.module import mark_retained_scope_tensors
+            # Only these input-gradient boundaries survive the pruning below.
+            # Evicting their storage would add traffic without releasing memory.
+            mark_retained_scope_tensors(tuple(
+                t for tensor_id, t in saved_pairs if torch.is_tensor(t)
+                and (t.requires_grad or tensor_id in Executor._input_grad_callbacks)
+            ))
 
         with input_stream_lifetime(input_dtensors, track_stream) as opaque:
-            Executor._backward_owners.setdefault(name, []).append(tuple(opaque))
-            outputs = subgraph(*input_dtensors)
+            inputs_fifo = Executor._detach.setdefault(name, [])
+            owners_fifo = Executor._backward_owners.setdefault(name, [])
+            inputs_fifo.append(saved_pairs)
+            owners_fifo.append(tuple(opaque))
+            try:
+                outputs = subgraph(*input_dtensors)
+            except BaseException:
+                # This microbatch has no backward. Other in-flight forwards
+                # of the same stage still own their FIFO entries.
+                for i, entries in enumerate(inputs_fifo):
+                    if entries is saved_pairs:
+                        del inputs_fifo[i], owners_fifo[i]
+                        break
+                raise
         # Autograd/checkpointing own any constants needed by backward. The
         # executor keeps input-gradient/callback boundaries here. Opaque owners
         # are held separately until backward GPU completion, since autograd's

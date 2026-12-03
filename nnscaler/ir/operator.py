@@ -16,6 +16,9 @@ class IRFwOperation(IRCell):
     Forward operation
     """
 
+    # Saved-tensor region assigned by the policy. Older traces have no instance field.
+    offload: Optional[int] = None
+
     def __init__(self, name: str, signature: str,
                  inputs: List[IRObject], num_outputs: int,
                  *, constant_foldable=False, **kwargs):
@@ -155,6 +158,7 @@ class IRFwOperation(IRCell):
             cpy.set_kwarg(name, value)
         cpy._mirror = None
         cpy.recompute = self.recompute
+        cpy.offload = self.offload
         return cpy
 
     def __repr__(self) -> str:

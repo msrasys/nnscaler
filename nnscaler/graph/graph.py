@@ -1132,6 +1132,23 @@ class IRGraph(IRSegment):
                 fnode.recompute = recompute_group_id
         return True
 
+    def offload(self, nodes: Union[IRSegment, List[IRFwOperation]]) -> bool:
+        """Offload tensors saved for backward by forward operations in one segment."""
+        if isinstance(nodes, IRSegment):
+            if not nodes.isfw():
+                raise ValueError('Only a forward segment can be offloaded')
+            nodes = nodes.nodes()
+        if not nodes or any(not isinstance(node, IRFwOperation) for node in nodes):
+            raise ValueError('Offload requires a nonempty sequence of forward operations')
+        if len({self.segment(node) for node in nodes}) != 1:
+            raise ValueError('Offload regions cannot cross segment boundaries')
+        if any(node.offload is not None for node in nodes):
+            raise ValueError('An operation can belong to only one offload region')
+        group_id = IDGenerator().gen_cell_id()
+        for node in nodes:
+            node.offload = group_id
+        return True
+
     # =================== Helpers ====================
 
     def dumps(self) -> str:
@@ -1256,6 +1273,7 @@ class IRGraph(IRSegment):
         """
         if isinstance(src_node, IRFwOperation):
             dest_node.recompute = src_node.recompute
+            dest_node.offload = src_node.offload
         if isinstance(src_node.comment, str):
             dest_node.comment = src_node.comment
         if src_node.op_context is not None:

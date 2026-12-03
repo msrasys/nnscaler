@@ -1035,35 +1035,40 @@ class ModuleCodeGen(FuncEmission):
         """
         nodes : List[IRCell] = segment.nodes()
         lifetime = LifeCycle(nodes, segment.inputs(), segment.outputs())
-        rc_groups: List[List[IRCell]] = list(
-            more_itertools.split_when(nodes, lambda prev, curr: prev.recompute != curr.recompute))
-
+        # Checkpoint's inner hooks own intermediate activations. Only its inputs
+        # can be captured by an enclosing offload context, so keep it indivisible.
+        groups = list(more_itertools.split_when(nodes, lambda a, b: (
+            a.recompute != b.recompute or (a.recompute is None and a.offload != b.offload))))
+        last_offload = next((group for group in reversed(groups) if group[0].offload is not None), None)
         codes: List[str] = []
         unused_inputs = lifetime.release_tensors_after_line(-1)
         if unused_inputs:
             codes.append(self.emit_release(unused_inputs))
-        for rc_group in rc_groups:
-            assert len(rc_group) > 0
-            gid: Optional[int] = rc_group[0].recompute
-            if gid is None:
-                codes += self._emit_nodes(rc_group, lifetime, runtime_devid)
+        for group in groups:
+            recompute = group[0].recompute is not None
+            offload = group[0].offload is not None
+            if recompute and any((node.offload is not None) != offload for node in group):
+                raise ValueError(f'Offload selection must cover an entire recompute region (id {group[0].recompute})')
+            region = segment.create_segment(group) if recompute or offload else None
+            if recompute:
+                group_codes = self._emit_recompute(group, region.inputs(), region.outputs(), lifetime,
+                                                   runtime_devid, offload=offload)
             else:
-                # get recompute excution code
-                rc_segment = segment.create_segment(rc_group)
-                rc_codes = self._emit_recompute(rc_group,
-                    rc_segment.inputs(), rc_segment.outputs(), lifetime, runtime_devid)
-                codes += rc_codes
-                # release input tensors after exiting a RC group:
-                last_node = rc_group[-1]
-                line = lifetime.get_line(last_node)
-                if last_node != nodes[-1]: # skip if it is the last node
-                    # The checkpoint call has consumed the group's final node
-                    # too; its last-use inputs may now leave the outer scope.
-                    inputs_to_rel = [t for t in rc_segment.inputs() if lifetime.releasable_after_line(t, line + 1)]
-                    if len(inputs_to_rel) > 0:
-                        del_stmt = self.emit_release(inputs_to_rel)
-                        codes.append(del_stmt)
-
+                group_codes = self._emit_nodes(group, lifetime, runtime_devid)
+            if offload:
+                with Block(f'with self.cpu_offloading_hooks(tail={group is last_offload}) as _offload:') as hooks:
+                    hooks.insert_body(group_codes)
+                group_codes = hooks.code + [f'_offload.watch({self.tuple_name(region.outputs(), prefix_attr="self.")})']
+            codes.extend(group_codes)
+            if recompute and group[-1] != nodes[-1]:
+                after = lifetime.get_line(group[-1]) + 1
+                release = [tensor for tensor in region.inputs() if lifetime.releasable_after_line(tensor, after)]
+                if release:
+                    codes.append(self.emit_release(release))
+        if last_offload is not None:
+            with Block('with self.activation_offload_scope():') as scope:
+                scope.insert_body(codes)
+            codes = scope.code
         return codes
 
     def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int) -> List[str]:
@@ -1267,7 +1272,7 @@ class ModuleCodeGen(FuncEmission):
         return node_codes
 
     def _emit_recompute(self, nodes: Tuple[IRCell], inputs: List[IRSubTensor], outputs: List[IRSubTensor],
-                        lifecycle: LifeCycle, runtime_devid: int) -> List[str]:
+                        lifecycle: LifeCycle, runtime_devid: int, *, offload: bool = False) -> List[str]:
         """
         Emit code to define a Python function for Recomputing and invoke it
         e.g. (the lines are split into `List[str]`)
@@ -1321,8 +1326,9 @@ class ModuleCodeGen(FuncEmission):
             fb.insert_body(self._emit_nodes(nodes, lifecycle, runtime_devid))
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
+        checkpoint = '_offload.checkpoint' if offload else 'ckpt.checkpoint'
         codes.append(
-            f'{output_names_tuple} = ckpt.checkpoint(recompute, {input_names_tuple}, use_reentrant=False)'
+            f'{output_names_tuple} = {checkpoint}(recompute, {input_names_tuple}, use_reentrant=False)'
         )
 
         return codes

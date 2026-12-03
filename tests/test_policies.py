@@ -1662,3 +1662,135 @@ def test_codegen_fsdp(tmp_path):
     #     with self.save_params_hooks():
     #         return self.segment105_impl(x_49)
     assert True
+
+
+@replace_all_device_with('cpu')
+def test_offload_name_resolution_selects_the_same_module_invocations_as_types(tmp_path):
+    from nnscaler.graph.parser.converter import convert_model
+    from nnscaler.policies import apply_module_offload
+
+    graph = convert_model(ReusedRecomputeModel(), {'x': torch.ones(3)}, tmp_path, constant_folding=False)
+    ops = get_pas_ops(graph)
+    name = f'{ReusedRecomputeBlock.__module__}.{ReusedRecomputeBlock.__qualname__}'
+    for invalid in [('ReusedRecomputeBlock', 'Missing'), (ReusedRecomputeBlock, name)]:
+        with pytest.raises(ValueError, match='matches 0|Duplicate'):
+            apply_module_offload(graph, invalid)
+        assert all(op.offload is None for op in ops)
+    assert apply_module_offload(graph, torch.nn.Conv2d) == 0
+    regions = []
+    for selector in (ReusedRecomputeBlock, 'ReusedRecomputeBlock', [name]):
+        assert apply_module_offload(graph, selector) == 2
+        groups = {}
+        for op in ops:
+            if op.offload is not None:
+                groups.setdefault(op.offload, []).append(op)
+                op.offload = None
+        regions.append(list(groups.values()))
+    assert regions[0] == regions[1] == regions[2]
+
+
+def test_offload_names_are_unambiguous_in_this_graph():
+    from unittest.mock import Mock
+    from nnscaler.policies import apply_module_offload
+
+    left = type('Branch', (torch.nn.Module,), {'__module__': 'left'})
+    right = type('Branch', (torch.nn.Module,), {'__module__': 'right'})
+    nodes = [_FakeRecomputeNode(left, 'a'), _FakeRecomputeNode(right, 'b')]
+    graph = Mock()
+    graph.select.return_value = nodes
+    with pytest.raises(ValueError, match='Branch.*matches 2'):
+        apply_module_offload(graph, 'Branch')
+    graph.offload.assert_not_called()
+    assert apply_module_offload(graph, 'right.Branch') == 1
+    graph.offload.assert_called_once_with([nodes[1]])
+
+
+@replace_all_device_with('cpu')
+@pytest.mark.parametrize('selected', [True, False])
+def test_offload_codegen_partitions_and_schedules_selected_checkpoints(tmp_path, selected):
+    import ast
+    from nnscaler.policies import apply_module_offload
+
+    def policy(graph, cfg):
+        if cfg.cpu_offload is not None:
+            assert apply_module_offload(graph, FFNDropout) == 2
+        return list(megatron_ffn_policy_list(graph, cfg))
+
+    cfg = ComputeConfig(4, 4, use_end2end=True, cpu_offload={} if selected else None,
+                        pas_config={'pipeline_size': 2, 'pipeline_nmicros': 2})
+    parallelize(FnPolicyModuleList(), {'x': torch.randn(4, 4)}, policy,
+                cfg, gen_savedir=tmp_path, load_module=False)
+    files = sorted(tmp_path.rglob('gencode*.py'))
+    assert len(files) == 4
+    for path in files:
+        generated = ast.parse(path.read_text())
+        calls = [node for node in ast.walk(generated) if isinstance(node, ast.Call)]
+        assert any(ast.unparse(c.func) == 'model.activation_offload_schedule' for c in calls) == selected
+        assert any(ast.unparse(c.func) == '_offload.checkpoint' for c in calls) == selected
+        assert any(ast.unparse(c.func) == 'ckpt.checkpoint' for c in calls) != selected
+        for fn in (node for node in ast.walk(generated) if isinstance(node, ast.FunctionDef)
+                   and node.name in ('_train_step', '_infer_step')):
+            fwds = [node for node in ast.walk(fn) if isinstance(node, ast.Call)
+                    and ast.unparse(node.func) == 'nnscaler.runtime.executor.fexecute']
+            assert fwds
+            marked = [any(k.arg == 'activation_offload' and k.value.value for k in fwd.keywords) for fwd in fwds]
+            assert marked == [selected and fn.name == '_train_step'] * len(fwds)
+
+
+@replace_all_device_with('cpu')
+def test_partial_offload_preserves_checkpoint_boundary(tmp_path):
+    from tests.utils import raises_with_cause
+
+    def policy(graph, cfg):
+        nodes = get_pas_ops(graph)
+        graph.recompute(nodes)
+        graph.offload([next(node for node in nodes if node.recompute is not None)])
+        for node in nodes:
+            graph.assign(node, 0)
+        return graph
+
+    with raises_with_cause(ValueError, match='entire recompute region'):
+        parallelize(FnPolicyModule(), {'x': torch.randn(2, 4)}, policy,
+                    ComputeConfig(1, 1, cpu_offload={}), gen_savedir=tmp_path, load_module=False)
+
+
+@replace_all_device_with('cpu')
+def test_sparse_offload_keeps_other_virtual_stages_as_prefetch_opportunities(tmp_path):
+    import ast
+    from nnscaler.policies import OpPlan, get_layer_index
+
+    def policy(graph, cfg):
+        for node in get_pas_ops(graph):
+            if FFNDropout in node.module_class_chain:
+                layer = get_layer_index(node.fqn)
+                yield OpPlan(node, offload_id=0 if layer == 0 else -1, stage_id=layer // 2)
+
+    parallelize(FnPolicyModuleList(ffn_layers=8), {'x': torch.randn(4, 4)}, policy,
+                ComputeConfig(2, 2, use_end2end=True, cpu_offload={}, pas_config={
+                    'pipeline_nmicros': 4, 'pp_size': 2, 'pipeline_scheduler': '1f1b_interleaved',
+                }), gen_savedir=tmp_path, load_module=False)
+    files = sorted(tmp_path.rglob('gencode*.py'))
+    schedules = [node for path in files for node in ast.walk(ast.parse(path.read_text()))
+                 if isinstance(node, ast.Call) and ast.unparse(node.func) == 'model.activation_offload_schedule']
+    assert len(schedules) == 1  # Only rank 0 owns the selected layer.
+    entries = ast.literal_eval(schedules[0].args[0])
+    positions = ast.literal_eval(next(arg.value for arg in schedules[0].keywords if arg.arg == 'backward_positions'))
+    assert len(entries) == 4  # One saved scope per microbatch.
+    assert {backward for _, _, backward in entries} < set(positions)
+
+
+@replace_all_device_with('cpu')
+@pytest.mark.parametrize('selection', ['module', 'plan'])
+def test_selecting_offload_requires_explicit_cpu_config(tmp_path, selection):
+    from nnscaler.policies import OpPlan, apply_module_offload
+    from tests.utils import raises_with_cause
+
+    def policy(graph, cfg):
+        if selection == 'module':
+            apply_module_offload(graph, FFNDropout)
+            return [OpPlan(node) for node in get_pas_ops(graph)]
+        return [OpPlan(node, offload_id=0) for node in get_pas_ops(graph)]
+
+    with raises_with_cause(ValueError, match='without ComputeConfig.cpu_offload'):
+        parallelize(FnPolicyModuleList(), {'x': torch.randn(4, 4)}, policy,
+                    ComputeConfig(1, 1), gen_savedir=tmp_path, load_module=False)
