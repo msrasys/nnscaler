@@ -3,6 +3,7 @@
 
 import pytest
 
+import shutil
 import tempfile
 import torch
 import math
@@ -171,7 +172,7 @@ class AttentionModel(torch.nn.Module):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
-def test_follow_attention():
+def test_follow_attention(tmp_path):
     from nnscaler.ir.unique import IDGenerator
     IDGenerator().clear()
     bsz, seq_len, hidden_dim, num_heads = 2, 128, 512, 8
@@ -228,7 +229,8 @@ def test_follow_attention():
         '''
 
         pc_path = Path(os.path.dirname(__file__)) / 'test_attention_follow.yaml'
-        profile_dir = Path(os.path.dirname(__file__)) / './test_follow_attention_profile'
+        profile_dir = tmp_path / 'test_follow_attention_profile'
+        shutil.copytree(Path(os.path.dirname(__file__)) / 'test_follow_attention_profile', profile_dir)
         cfg = AutoDistConfig(partition_constraints_path=pc_path, mesh_col=2, profile_dir=profile_dir, memory_granularity=1024)
         model_graph = ModelGraph(ir_graph, cfg)
 

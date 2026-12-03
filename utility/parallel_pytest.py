@@ -31,6 +31,7 @@ from pathlib import Path
 import random
 import shutil
 import signal
+import site
 import socket
 import subprocess
 import sys
@@ -205,6 +206,9 @@ def main():
                     shutil.copytree(autodist_cache, home / '.cache' / 'nnscaler' / 'autodist')
                 home.mkdir(exist_ok=True)
                 env['HOME'] = str(home)
+                user_base = site.getuserbase()
+                if user_base:
+                    env.setdefault('PYTHONUSERBASE', user_base)
                 env.setdefault('CUDA_CACHE_PATH', str(Path.home() / '.nv' / 'ComputeCache'))
                 env.setdefault('TORCH_HOME', str(Path.home() / '.cache' / 'torch'))
                 env.setdefault('TRITON_CACHE_DIR', str(Path.home() / '.triton'))
@@ -229,6 +233,9 @@ def main():
                 status = 'timeout'
                 output.write(f'\nBatch killed after {args.batch_timeout}s timeout.\n')
             finally:
+                # Also tear down the process group when pytest exits on its own,
+                # so children outliving a crashed pytest cannot linger into retries.
+                kill_process_group(process)
                 with lock:
                     del processes[index]
         print(
@@ -251,6 +258,18 @@ def main():
                 )
         return status
 
+    class _Terminated(BaseException):
+        pass
+
+    terminated = False
+
+    def handle_sigterm(_signum, _frame):
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            raise _Terminated()
+
+    previous_sigterm = signal.signal(signal.SIGTERM, handle_sigterm)
     executor = ThreadPoolExecutor(max_workers=args.workers)
     futures = []
     failed = 0
@@ -263,7 +282,11 @@ def main():
     except KeyboardInterrupt:
         print('Interrupted; stopping pytest processes and distributed ranks.', file=sys.stderr)
         return 130
+    except _Terminated:
+        print('Terminated; stopping pytest processes and distributed ranks.', file=sys.stderr)
+        return 128 + signal.SIGTERM
     finally:
+        terminated = True
         stopping.set()
         for future in futures:
             future.cancel()
@@ -272,6 +295,7 @@ def main():
         for process in active:
             kill_process_group(process)
         executor.shutdown(wait=True, cancel_futures=True)
+        signal.signal(signal.SIGTERM, previous_sigterm)
 
     print(f'Finished: {len(batches) - failed} passed batches, {failed} failed batches. Logs: {log_dir}')
     if args.coverage:
