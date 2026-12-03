@@ -398,7 +398,7 @@ def test_question_mark_dims_constness():
 def test_split_1d_dynamic():
     class MyModule(torch.nn.Module):
         def forward(self, x: torch.Tensor):
-            return x.split([3, 3])
+            return x.split(3)
 
     # The anno of a 1-D dynamic split is '?^ -> ?^, ?^',
     # which is the same as tensor-level '?' and must not be skipped by the value tracker.
@@ -1525,10 +1525,18 @@ def test_split_dynamic_dim_by_dynamic_size():
             # the split size scales with the dim, so there are always 2 outputs
             return x.split(x.size(1) // 2, 1)
 
+    class ByDimAndOther(torch.nn.Module):
+        def forward(self, x: torch.Tensor, n: int):
+            # also depends on another dynamic n, so the number of outputs can change
+            return x.split(x.size(1) // n, 1)
+
     dummy_input = {'x': mark_dynamic(torch.randn(2, 8, 4), [1])}
     # the number of outputs depends on n, which is warned
     with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
         convert_model(BySize(), {**dummy_input, 'n': 4}, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' in log_stream.getvalue()
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        convert_model(ByDimAndOther(), {**dummy_input, 'n': 2}, attr_savedir=tempdir, constant_folding=False)
     assert 'has the traced number of outputs' in log_stream.getvalue()
     with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
         ir_graph = convert_model(ByDim(), dummy_input, attr_savedir=tempdir, constant_folding=False)
@@ -1540,11 +1548,22 @@ def test_split_dynamic_dim_by_dynamic_size():
             return x.split([x.size(1) - 4, 4], 1)
 
     # the dynamic section takes the change of the dim, so the constant section stays constant
-    with tempfile.TemporaryDirectory() as tempdir:
+    # and a plain list has a fixed number of outputs (no warning)
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
         ir_graph = convert_model(BySections(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' not in log_stream.getvalue()
     first, second = ir_graph.outputs()
     assert [dt.is_constant for dt in first.dim_tracks] == [True, False, True]
     assert [dt.is_constant for dt in second.dim_tracks] == [True, True, True]
+
+    class ByWholeSections(torch.nn.Module):
+        def forward(self, x: torch.Tensor, sections: list):
+            return x.split(sections, 1)
+
+    # a dynamic whole-container sections input can change length at runtime, so it warns
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(_function_logger) as log_stream:
+        convert_model(ByWholeSections(), {**dummy_input, 'sections': [4, 4]}, attr_savedir=tempdir, constant_folding=False)
+    assert 'has the traced number of outputs' in log_stream.getvalue()
 
 
 @replace_all_device_with('cpu')

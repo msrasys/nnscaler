@@ -48,7 +48,6 @@ Rules:
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
 import functools
 import inspect
-import re
 import string
 import copy
 import torch
@@ -485,9 +484,7 @@ def CubeLinspace(start: Union[int, IRObject], end: Union[int, IRObject], steps: 
     dimop = IRDimops(CubeLinspace, 'linspace', signature, [anno], [], rules, **kwargs)
     if isinstance(steps, IRObject):
         # the output length is `steps`, same as CubeArange with an IRObject end
-        output = IRFullTensor((steps_val,))
-        output.dim_tracks = [steps.value_track]
-        dimop.set_output(0, output)
+        _set_output_dim_tracks(dimop, [steps_val], {0: steps.value_track})
     dimop.output(0).parent.dtype = dtype_val
     return dimop
 
@@ -2340,11 +2337,17 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
         if tensor.shape[dim_val] % unwrap_split_size != 0:
             sections.append(tensor.shape[dim_val] % unwrap_split_size)
         size_deps = _dynamic_arg_objects(split_size_or_sections)
-        if not is_dyn_dim or (size_deps and not _is_computed_from(split_size_or_sections, dim_track)):
-            # The number of outputs changes with a dynamic split size,
-            # unless it scales with the (dynamic) dim, e.g. `x.size(1) // 2`.
-            _check_fixed_num_outputs('split', [split_size_or_sections], dim_val)
-        if is_dyn_dim and not size_deps:
+        if size_deps:
+            if not is_dyn_dim or not _is_computed_from(split_size_or_sections, dim_track):
+                # The number of outputs changes with a dynamic split size,
+                # unless it scales with the (dynamic) dim, e.g. `x.size(1) // 2`.
+                _check_fixed_num_outputs('split', [split_size_or_sections], dim_val)
+            # full chunks have the split size, the remainder depends on the dim as well
+            size_track = split_size_or_sections.value_track
+            out_tracks = [size_track] * (tensor.shape[dim_val] // unwrap_split_size)
+            if len(out_tracks) < len(sections):
+                out_tracks.append(ValueTrack.new([dim_track] + size_deps))
+        elif is_dyn_dim:
             # The number of outputs is fixed at trace time,
             # while it changes with a dynamic dim length for a constant split size.
             # It is only a warning: the dim may not change that much at runtime
@@ -2357,20 +2360,16 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
                 f"A split size computed from the dimension keeps the number, "
                 f"e.g. `x.split((x.size({dim_val}) + 1) // 2, {dim_val})` for 2 chunks."
             )
-        if size_deps:
-            # full chunks have the split size, the remainder depends on the dim as well
-            size_track = split_size_or_sections.value_track if isinstance(split_size_or_sections, IRObject) \
-                else ValueTrack.new(size_deps)
-            out_tracks = [size_track] * (tensor.shape[dim_val] // unwrap_split_size)
-            if len(out_tracks) < len(sections):
-                out_tracks.append(ValueTrack.new([dim_track] + size_deps))
     else:
         sections = list(unwrap_split_size)
         is_whole_ir = isinstance(split_size_or_sections, IRObject)
         if is_whole_ir:
+            # A dynamic whole-container sections object (e.g. a graph input list) can change length at runtime.
+            _check_fixed_num_outputs('split', [split_size_or_sections], dim_val)
             whole_deps = [split_size_or_sections] if not split_size_or_sections.is_constant else []
             out_tracks.extend(ValueTrack.new(whole_deps) if whole_deps else None for _ in sections)
         else:
+            # A plain list/tuple has a fixed number of outputs at compile time (len(sections)).
             for raw in split_size_or_sections:
                 if isinstance(raw, IRObject) and not raw.is_constant:
                     out_tracks.append(raw.value_track)  # the output has the length of this section
@@ -2381,14 +2380,11 @@ def Split(tensor, split_size_or_sections, dim = 0, signature = None):
     edim_in = ShapeAnno.create_shape_str(tensor.shape)
     edim_ous = [copy.copy(edim_in) for _ in sections]
     edim_in[dim_val] = '?' if is_dyn_dim else str(tensor.shape[dim_val])
-    # For a dynamic dim, a constant section keeps its length
-    # if a dynamic section takes the change of the dim (e.g. `x.split([x.size(1) - 4, 4], 1)`).
-    # Otherwise all outputs are dynamic:
-    # the chunks of a split size have a dynamic remainder,
-    # and constant sections of a dynamic dim may be computed at trace time.
-    const_sections = not isinstance(unwrap_split_size, int) and any(vt is not None for vt in out_tracks)
+    # For an integer split size on a dynamic dim, chunk lengths can shrink at runtime (e.g. remainder chunk).
+    # For a list/tuple of sections, each constant section keeps its exact length at runtime.
+    is_int_split = isinstance(unwrap_split_size, int)
     for edim_ou, dimlen, vt in zip(edim_ous, sections, out_tracks):
-        edim_ou[dim_val] = '?' if vt is not None or (is_dyn_dim and not const_sections) else str(dimlen)
+        edim_ou[dim_val] = '?' if vt is not None or (is_dyn_dim and is_int_split) else str(dimlen)
     anno = OpAnno.create_op_str([edim_in], edim_ous)
     op = IRDimops(Split, 'split', signature, [anno], [tensor], split_size_or_sections=split_size_or_sections, dim=dim)
     for idx, (dimlen, vt) in enumerate(zip(sections, out_tracks)):
@@ -2539,11 +2535,15 @@ def _exact_floordiv_syms(in_syms: List['_SymLen'], ou_syms: List['_SymLen']) -> 
             if isinstance(k, tuple) and k[0] == 'floordiv' and isinstance(k[2], int) and k[2] > 0 \
                     and isinstance(k[1], str) and k[1].startswith('#'):
                 vid = int(k[1][1:])
-                if vid in divisions and divisions[vid] != (k[2], k):
+                if vid not in divisions:
+                    divisions[vid] = (k[2], k)
+                elif divisions[vid] != (k[2], k):
                     conflicts.add(vid)
-                divisions[vid] = (k[2], k)
     for vid in conflicts:
         divisions.pop(vid)
+    # Bail out if `in_syms` already contains any division symbol `k`:
+    # the exact-division proof relies on substitution only shrinking `in_syms` (`d * (h // d) <= h`)
+    # against unshrunk `h // d` factors on the output side.
     if not divisions or any(k in sym.syms for sym in in_syms for _, k in divisions.values()):
         return in_syms, ou_syms
 
@@ -2659,13 +2659,8 @@ def _reshape_anno(
     ou_prefix = [reduce(mul, ou_shape[:j], 1) for j in range(n_ou + 1)]
 
     def _provable(i: int, j: int) -> bool:
-        # an unknown -1 only cancels out with the whole other side,
-        # so only the side without it can be compared
-        if not (neg1_unknown and neg1_idx < j) and _prefix(in_syms, i) == _prefix(ou_syms, j):
-            return True
-        if not (neg1_unknown and neg1_idx >= j) and _suffix(in_syms, i) == _suffix(ou_syms, j):
-            return True
-        return False
+        # `('neg1',)` never appears in `in_syms`, so any side containing an unknown -1 naturally compares False.
+        return _prefix(in_syms, i) == _prefix(ou_syms, j) or _suffix(in_syms, i) == _suffix(ou_syms, j)
 
     boundaries = [(0, 0)]
     for i in range(n_in + 1):
@@ -2677,11 +2672,29 @@ def _reshape_anno(
                 boundaries.append((i, j))
     assert boundaries[-1] == (n_in, n_ou)
 
+    neg1_constant = neg1_idx is not None and not is_ou_dyn[neg1_idx]
+
+    def rewritable(j: int) -> bool:
+        """Whether the size entry of output dim `j` can be rewritten for a partitioned length.
+
+        A number is divided, and a -1 infers the partitioned length.
+        A dynamic object is replaced by -1, which needs the other -1 (if any) to be a constant,
+        so that it can be replaced by its value.
+        A dynamic size object for the whole size is a single runtime value,
+        whose entries cannot be rewritten.
+        """
+        if is_whole_size_dynamic:
+            return False
+        d = entries[j]
+        if j == neg1_idx or not isinstance(d, IRObject) or d.is_constant:
+            return True
+        return neg1_idx is None or neg1_constant
+
     letters = iter(string.ascii_lowercase)
     in_anno: List[str] = []
     ou_anno: List[str] = []
-    # (input dim, output dim, identifier, traced length of the identifier) of each partitionable pair
-    pairs: List[Tuple[int, int, str, int]] = []
+    # (input dim, output dim) of each partitionable pair
+    pairs: List[Tuple[int, int]] = []
 
     def _plain_in(i: int) -> str:
         return '?' if is_in_dyn[i] else str(in_shape[i])
@@ -2689,6 +2702,8 @@ def _reshape_anno(
     def _plain_ou(j: int) -> str:
         return '?' if is_ou_dyn[j] else str(ou_shape[j])
 
+    # (i0, i1) and (j0, j1) are the boundaries of the current group of input and output dims respectively,
+    # which can be annotated independently within this group.
     for (i0, j0), (i1, j1) in zip(boundaries[:-1], boundaries[1:]):
         # skip constant 1's at the start of the group
         while i0 < i1 and not is_in_dyn[i0] and in_shape[i0] == 1:
@@ -2711,87 +2726,75 @@ def _reshape_anno(
             # Dynamic ones get frozen identifiers, so the output dim refers to them in its annotation
             # (`a b^ 4 -> (a b^ 4)`) and depends on them,
             # instead of a number that only holds for the traced length.
-            letter = next(letters)
+            can_split = rewritable(j0) and in_shape[i0] != 1
+            # Freeze identifiers that cannot be rewritten or are traced as 1 (still shared to relate dims).
+            letter = next(letters) if can_split else next(letters) + '^'
             rest_annos = [next(letters) + '^' if is_in_dyn[i] else str(in_shape[i]) for i in in_rest]
-            static_rest = reduce(mul, (in_shape[i] for i in in_rest if not is_in_dyn[i]), 1)
-            merged = [letter] + [a for a, i in zip(rest_annos, in_rest) if is_in_dyn[i]]
-            if static_rest != 1:
-                merged.append(str(static_rest))
+            # Merge only adjacent static dims (dropping 1's) so the hidden dim keeps the exact input dim order.
+            merged = [letter]
+            static_run = 1
+            for a, i in zip(rest_annos, in_rest):
+                if is_in_dyn[i]:
+                    if static_run != 1:
+                        merged.append(str(static_run))
+                        static_run = 1
+                    merged.append(a)
+                else:
+                    static_run *= in_shape[i]
+            if static_run != 1:
+                merged.append(str(static_run))
             in_anno.extend([letter] + rest_annos)
             ou_anno.append(f"({' '.join(merged)})")
-            pairs.append((i0, j0, letter, in_shape[i0]))
+            if can_split:
+                pairs.append((i0, j0))
             continue
 
         # rule 2: the provable ratio of the first dims,
-        # from the first dims themselves, or from the rest of the group (which has the inverse ratio)
+        # from the first dims themselves, or from the rest of the group (which has the inverse ratio).
+        # `ratio = (in_inner, out_inner)`: inner factors of the input / output first dims
+        # when factored around a shared identifier `letter` (at least one is 1),
+        # e.g. `(6, 1)` gives `(a 6) -> a`, `(1, 6)` gives `a -> (a 6)`.
         ratio = None
         if len(in_rest) == 0 and len(ou_rest) == 0:
             ratio = (1, 1)
         else:
-            if not (neg1_unknown and neg1_idx == j0):
-                first_in, first_ou = in_syms[i0], ou_syms[j0]
-            elif not (neg1_unknown and neg1_idx in ou_rest):
+            if neg1_unknown and neg1_idx == j0:
                 first_in = _SymLen.prod(ou_syms[j] for j in ou_rest)
                 first_ou = _SymLen.prod(in_syms[i] for i in in_rest)
             else:
-                first_in = first_ou = None
-            if first_in is not None:
-                larger = first_in / first_ou
-                smaller = first_ou / first_in
-                if larger is not None and larger.is_constant:
-                    ratio = (larger.coef, 1)
-                elif smaller is not None and smaller.is_constant:
-                    ratio = (1, smaller.coef)
-                elif larger is not None and in_shape[i0] > ou_shape[j0]:
-                    # The first input dim splits into the first output dim times a dynamic length,
-                    # e.g. `(b * s, d) -> (b, s, d)`, annotated as `(a 6) d -> a ? d` with s traced as 6.
-                    # The traced number only gives the inner length of the input dim at trace time:
-                    # the tracker does not change input dims,
-                    # and the dynamic output dims are '?' with their own tracks (see `ou_tracks`),
-                    # so no constant is derived from it.
-                    # Partitioning `a` splits the input dim into contiguous parts at runtime as well.
-                    # The other direction would need a dynamic inner length on the output dim,
-                    # which the tracker would take as a constant.
-                    ratio = (in_shape[i0] // ou_shape[j0], 1)
+                first_in, first_ou = in_syms[i0], ou_syms[j0]
+            larger = first_in / first_ou
+            smaller = first_ou / first_in
+            if larger is not None and larger.is_constant:
+                ratio = (larger.coef, 1)
+            elif smaller is not None and smaller.is_constant:
+                ratio = (1, smaller.coef)
+            elif larger is not None and in_shape[i0] > ou_shape[j0]:
+                # The first input dim splits into the first output dim times a dynamic length,
+                # e.g. `(b * s, d) -> (b, s, d)`, annotated as `(a 6) d -> a ? d` with s traced as 6.
+                # The traced number only gives the inner length of the input dim at trace time:
+                # the tracker does not change input dims,
+                # and the dynamic output dims are '?' with their own tracks (see `ou_tracks`),
+                # so no constant is derived from it.
+                # Partitioning `a` splits the input dim into contiguous parts at runtime as well.
+                # The other direction would need a dynamic inner length on the output dim,
+                # which the tracker would take as a constant.
+                ratio = (in_shape[i0] // ou_shape[j0], 1)
         if ratio is None:
             in_anno.extend(_plain_in(i) for i in range(i0, i1))
             ou_anno.extend(_plain_ou(j) for j in range(j0, j1))
             continue
-        letter = next(letters)
+        can_split = rewritable(j0) and (in_shape[i0] // ratio[0]) != 1
+        letter = next(letters) if can_split else next(letters) + '^'
         in_anno.append(letter if ratio[0] == 1 else f'({letter} {ratio[0]})')
         ou_anno.append(letter if ratio[1] == 1 else f'({letter} {ratio[1]})')
-        pairs.append((i0, j0, letter, in_shape[i0] // ratio[0]))
+        if can_split:
+            pairs.append((i0, j0))
         in_anno.extend(_plain_in(i) for i in in_rest)
         ou_anno.extend(_plain_ou(j) for j in ou_rest)
 
-    neg1_constant = neg1_idx is not None and not is_ou_dyn[neg1_idx]
-
-    def rewritable(j: int) -> bool:
-        """Whether the size entry of output dim `j` can be rewritten for a partitioned length.
-
-        A number is divided, and a -1 infers the partitioned length.
-        A dynamic object is replaced by -1, which needs the other -1 (if any) to be a constant,
-        so that it can be replaced by its value.
-        A dynamic size object for the whole size is a single runtime value,
-        whose entries cannot be rewritten.
-        """
-        if is_whole_size_dynamic:
-            return False
-        d = entries[j]
-        if j == neg1_idx or not isinstance(d, IRObject) or d.is_constant:
-            return True
-        return neg1_idx is None or neg1_constant
-
     rules: List[TransformRule] = []
-    for i, j, letter, length in pairs:
-        if not rewritable(j) or length == 1:
-            # An identifier traced as 1 (e.g. a dynamic dim traced as 1) cannot be partitioned at trace time;
-            # it is still shared to relate the input and output dims.
-            pattern = re.compile(rf'(?<![\w]){letter}(?![\w^])')
-            in_anno = [pattern.sub(letter + '^', a) for a in in_anno]
-            ou_anno = [pattern.sub(letter + '^', a) for a in ou_anno]
-            continue
-
+    for i, j in pairs:
         def modifier(kwargs: Dict, idx, dim, num: int, subnode_idx: int, j=j) -> Dict:
             kwargs = dict(**kwargs)
             new_size = list(_reshape_size_entries(kwargs[kwarg_name])[0])
@@ -2824,13 +2827,13 @@ def _reshape_anno(
     for j, d in enumerate(entries):
         if isinstance(d, IRObject) and not d.is_constant and j != neg1_idx:
             ou_tracks[j] = d.value_track
-        elif is_ou_dyn[j] and not (neg1_unknown and j == neg1_idx) and not is_whole_size_dynamic:
+        elif is_ou_dyn[j] and not is_whole_size_dynamic:
             sym = ou_syms[j]
-            if sym.coef == 1 and len(sym.syms) == 1 and next(iter(sym.syms.values())) == 1 \
-                    and next(iter(sym.syms)) in in_tracks_by_id:
-                ou_tracks[j] = in_tracks_by_id[next(iter(sym.syms))]
-            elif isinstance(sym.to_expr(), (str, tuple)):
-                ou_tracks[j] = ValueTrack(is_constant=False, sym_expr=sym.to_expr())
+            items = list(sym.syms.items())
+            if sym.coef == 1 and len(items) == 1 and items[0][1] == 1 and items[0][0] in in_tracks_by_id:
+                ou_tracks[j] = in_tracks_by_id[items[0][0]]
+            elif isinstance(expr := sym.to_expr(), (str, tuple)):
+                ou_tracks[j] = ValueTrack(is_constant=False, sym_expr=expr)
     anno = OpAnno.create_op_str([in_anno], [ou_anno])
     return anno, rules, ou_tracks, ou_shape
 
@@ -2931,9 +2934,7 @@ def Squeeze(input, dim=None, signature = None):
         else:
             edim_ou.append(edim_in[idx])
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    # keep a dim containing IRObjects as given, same as other ops
-    out_dim = dim if IR.contains_object(dim) else dims_val
-    return IRDimops(Squeeze, 'squeeze', signature, [anno], [input], dim=out_dim)
+    return IRDimops(Squeeze, 'squeeze', signature, [anno], [input], dim=dim)
 
 
 @_ignore_anno_if_dynamic('dim')
@@ -2950,8 +2951,7 @@ def Unsqueeze(input, dim, signature = None):
         dim_val += len(edim_ou) + 1
     edim_ou.insert(dim_val, '1')
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
-    out_dim = dim if isinstance(dim, IRObject) else dim_val
-    return IRDimops(Unsqueeze, 'unsqueeze', signature, [anno], [input], dim=out_dim)
+    return IRDimops(Unsqueeze, 'unsqueeze', signature, [anno], [input], dim=dim)
 
 
 def TypeAs(input: IRTensor, tensor: IRTensor, signature = None):
@@ -3073,22 +3073,21 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
     op = IRDimops(Pad, 'pad', signature, [anno], [input], pad=pad, mode=mode, value=value)
     if any(is_dyn_out):
         out_shape = list(input.shape)
+        tracks = {}
         for i, (pad_l, pad_r) in enumerate(pad_vals):
             out_shape[pad_start + i] += pad_l + pad_r
-        output = IRFullTensor(tuple(out_shape))
-        for i, (pad_l, pad_r) in enumerate(pad_vals):
-            dt = pad_in_tracks[i]
             if not is_dyn_out[i]:
-                output.set_dim_track(pad_start + i, ValueTrack.new([], is_constant=True))
-            elif not pad_deps[i] and pad_l + pad_r == 0:
+                continue
+            dt = pad_in_tracks[i]
+            if not pad_deps[i] and pad_l + pad_r == 0:
                 # padded by constant zeros: same length as the input dim
-                output.set_dim_track(pad_start + i, dt)
+                tracks[pad_start + i] = dt
             else:
                 vt = ValueTrack.new([dt] + pad_deps[i])
                 if not pad_deps[i]:
                     _set_sym_expr(vt, SymExpr.op('add', SymExpr.dim(input, pad_start + i), pad_l + pad_r))
-                output.set_dim_track(pad_start + i, vt)
-        op.set_output(0, output)
+                tracks[pad_start + i] = vt
+        return _set_output_dim_tracks(op, out_shape, tracks)
     return op
 
 
@@ -3164,12 +3163,10 @@ def CubeCat(*tensors, dim=0, signature = None):
     if has_dyn_cat:
         out_shape = list(tensors[0].shape)
         out_shape[dim_val] = sum(dimlens)
-        output = IRFullTensor(tuple(out_shape))
         expr = 0
         for t in tensors:
             expr = SymExpr.op('add', expr, SymExpr.dim(t, dim_val))
-        output.set_dim_track(dim_val, _set_sym_expr(ValueTrack.new(cat_tracks), expr))
-        op.set_output(0, output)
+        return _set_output_dim_tracks(op, out_shape, {dim_val: _set_sym_expr(ValueTrack.new(cat_tracks), expr)})
     return op
 
 
@@ -3222,13 +3219,16 @@ def Stack(tensors, dim=0, out=None, signature = None):
 
 
 def _is_computed_from(obj: Any, track: ValueTrack) -> bool:
-    """Whether an IRObject is computed from the value of `track`, e.g. `x.size(1) // 2` from the dim 1 of x."""
+    """Whether an IRObject is computed solely from `track` (and constants), e.g. `x.size(1) // 2` from dim 1 of x."""
     if not IR.is_object(obj):
         return False
     vt = obj.value_track
-    if vt.value_id == track.value_id or track.value_id in (vt.deps or []):
+    if vt.value_id == track.value_id:
         return True
-    return SymExpr.refers_to(vt.sym_expr, {track.value_id})
+    if vt.sym_expr is not None:
+        track_ids = SymExpr.referred_ids(track.sym_expr) if track.sym_expr is not None else {track.value_id}
+        return SymExpr.referred_ids(vt.sym_expr) == track_ids
+    return vt.deps == [track.value_id]
 
 
 def _check_fixed_num_outputs(op_name: str, count_args: List[Any], dim_val: int):
@@ -3279,9 +3279,7 @@ def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     output_shape[dim_val] = input.shape[dim_val] // chunks_val
     dim_vt = ValueTrack.new([chunks, input.dim_tracks[dim_val]])
     for d in range(chunks_val):
-        output = IRFullTensor(output_shape)
-        output.set_dim_track(dim_val, dim_vt)
-        ret.set_output(d, output)
+        _set_output_dim_tracks(ret, output_shape, {dim_val: dim_vt}, d)
 
     return ret
 
@@ -3566,10 +3564,10 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
     op = IRDimops(FullSlice, 'fullslice', signature, [anno], [tensor] + slicers,
                   data_dependent_shape=data_dependent_shape)
     if not output_shape_unkonwn and dynamic_sliced_dims:
-        output = IRFullTensor(tuple(out_shape_known))
-        for out_dim, deps, expr in dynamic_sliced_dims:
-            output.set_dim_track(out_dim, _set_sym_expr(ValueTrack.new(deps), expr))
-        op.set_output(0, output)
+        return _set_output_dim_tracks(op, out_shape_known, {
+            out_dim: _set_sym_expr(ValueTrack.new(deps), expr)
+            for out_dim, deps, expr in dynamic_sliced_dims
+        })
     return op
 
 
@@ -3608,9 +3606,9 @@ def Slice(tensor: torch.Tensor, dim, start, end, step, signature = None):
     if is_dyn_slice:
         out_shape = list(tensor.shape)
         out_shape[dim_val] = out_dim_len
-        output = IRFullTensor(tuple(out_shape))
-        output.set_dim_track(dim_val, ValueTrack.new([tensor.dim_tracks[dim_val]] + slice_deps))
-        op.set_output(0, output)
+        return _set_output_dim_tracks(
+            op, out_shape, {dim_val: ValueTrack.new([tensor.dim_tracks[dim_val]] + slice_deps)}
+        )
     return op
 
 
@@ -3728,10 +3726,8 @@ def Flatten(input, start_dim=0, end_dim=-1, signature = None):
     oshape.append(ishape[start_val:end_val + 1])
     oshape.extend(ishape[end_val + 1:])
     anno = OpAnno.create_op_str([ishape], [oshape])
-    out_start = start_dim if isinstance(start_dim, IRObject) else start_val
-    out_end = end_dim if isinstance(end_dim, IRObject) else end_val
     return IRDimops(Flatten, 'flatten', signature, [anno], [input],
-                    start_dim=out_start, end_dim=out_end)
+                    start_dim=start_dim, end_dim=end_dim)
 
 
 @_freeze_anno_if_dynamic('dims')
@@ -5121,12 +5117,7 @@ def Unfold(input: IRTensor, kernel_size, dilation=1, padding=0, stride=1, signat
         anno = f'N C {H_anno} {W_anno} -> N (C {kernel_area}) {L_anno}'
     op = IRDimops(
         Unfold, 'unfold', signature, [anno], [input],
-        # keep an argument containing IRObjects (e.g. `(k, 3)` with a dynamic k) as given,
-        # instead of baking its traced values
-        kernel_size=kernel_size if IR.contains_object(kernel_size) else ks,
-        dilation=dilation if IR.contains_object(dilation) else dil,
-        padding=padding if IR.contains_object(padding) else pad,
-        stride=stride if IR.contains_object(stride) else st,
+        kernel_size=kernel_size, dilation=dilation, padding=padding, stride=stride,
     )
     L_track = ValueTrack.new(list(input.dim_tracks[2:]) + _dynamic_arg_objects(*size_args)) if is_dyn_L else None
     C_track = ValueTrack.new([input.dim_tracks[1]] + kernel_deps) if kernel_deps else None

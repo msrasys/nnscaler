@@ -702,6 +702,15 @@ class SymExpr:
         return (op, lhs, rhs)
 
     @classmethod
+    def referred_ids(cls, expr: Any) -> set[int]:
+        """All track `value_id`s referred to by `expr`."""
+        if isinstance(expr, str) and expr.startswith('#'):
+            return {int(expr[1:])}
+        if isinstance(expr, tuple):
+            return cls.referred_ids(expr[1]) | cls.referred_ids(expr[2])
+        return set()
+
+    @classmethod
     def refers_to(cls, expr: Any, value_ids: set[int]) -> bool:
         """Whether a `sym_expr` refers to any of the tracks."""
         if isinstance(expr, str) and expr.startswith('#'):
