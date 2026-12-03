@@ -2,6 +2,7 @@
 #  Licensed under the MIT License.
 
 import pytest
+import shutil
 import tempfile
 import torch
 import os
@@ -13,7 +14,7 @@ from nnscaler.autodist.spmd_solver import SPMDSolver
 from tests.autodist.spmd_solver.test_follow import AttentionModel
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
-def test_weight_comm_time():
+def test_weight_comm_time(tmp_path):
     from nnscaler.ir.unique import IDGenerator
     IDGenerator().clear()
 
@@ -35,7 +36,8 @@ def test_weight_comm_time():
         print(ir_graph.nodes())
 
     pc_path = Path(os.path.dirname(__file__)) / 'test_weight_comm_time.yaml'
-    profile_dir = Path(os.path.dirname(__file__)) / './test_follow_attention_profile'
+    profile_dir = tmp_path / 'test_follow_attention_profile'
+    shutil.copytree(Path(os.path.dirname(__file__)) / 'test_follow_attention_profile', profile_dir)
     cfg = AutoDistConfig(partition_constraints_path = pc_path, mesh_col = 4, memory_granularity = 1024, profile_dir = profile_dir)
     model_graph = ModelGraph(ir_graph, cfg)
 
