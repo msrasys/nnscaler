@@ -90,20 +90,23 @@ def test_pending_completion_uses_rebound_input_and_is_single_use():
 
 
 @replace_all_device_with('cpu', force=True)
-def test_caller_window_does_not_reorder_attention_dropout(tmp_path):
-    class Attention(torch.nn.Module):
+@pytest.mark.parametrize('op', ['attention_dropout', 'randint_like'])
+def test_caller_window_does_not_reorder_random_draws(tmp_path, op):
+    class RandomBranch(torch.nn.Module):
         def forward(self, x):
+            if op == 'randint_like':
+                return x * torch.randint_like(x, 0, 2)
             return torch.nn.functional.scaled_dot_product_attention(x, x, x, dropout_p=0.5)
 
     class Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.side = Attention()
+            self.main = RandomBranch()
+            self.side = RandomBranch()
 
         def forward(self, x):
             a = submitted_sin(x)
-            main = torch.nn.functional.scaled_dot_product_attention(a, a, a, dropout_p=0.5)
-            return main + self.side(x)
+            return self.main(a) + self.side(x)
 
     rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin')
     with pytest.raises(RuntimeError, match='Code generation failed') as error:

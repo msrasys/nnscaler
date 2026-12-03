@@ -15,6 +15,7 @@ from typing import Optional, Union
 import json
 import os
 
+from nnscaler.graph.tracer.torch_fx_patcher import torch_random_functions
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.ir.cten import IRObject, IRTensor
 from nnscaler.ir.adapter import IRAdapter
@@ -27,6 +28,9 @@ from nnscaler.ir.adapter.prim import (
     VChunkPrim,
     SplitAllGatherPrim,
 )
+
+
+_RANDOM_OP_NAMES = {'dropout', *(op.__name__ for op in torch_random_functions)}
 
 
 @dataclass(frozen=True)
@@ -50,7 +54,7 @@ class ModuleStreamRule:
     accumulate_weight_grads: bool = False
     cuda_graph: Union[bool, str] = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 46, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 47, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
@@ -193,9 +197,7 @@ def _unsafe(node):
         # SDPA draws dropout masks even in eval mode. Only a known zero is pure.
         dropout = node.kwargs.get('dropout_p', 0.0)
         return type(dropout) not in (int, float, bool) or dropout != 0
-    return _may_write(node) or name in (
-        'dropout', 'rand', 'randn', 'rand_like', 'randn_like', 'bernoulli', 'multinomial',
-    )
+    return _may_write(node) or name in _RANDOM_OP_NAMES
 
 
 def _may_write(node):
