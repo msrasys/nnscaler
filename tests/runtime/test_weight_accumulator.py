@@ -74,6 +74,31 @@ def test_deferred_pruned_weights_release_inputs_without_running_callbacks():
     assert order == ['communication'] and w.grad is None and not region.tasks
 
 
+def test_failed_backward_releases_deferred_weights_and_can_retry():
+    x = torch.randn(5, 4, requires_grad=True)
+    w = torch.nn.Parameter(torch.randn(4, 6))
+    order = []
+    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
+    controlled = region.after_backward(x)
+    with region.backward_point():
+        h = CommunicationAnchor.apply(controlled, order)
+    with region.operator():
+        y = fragment(h, w, order)
+
+    def abort(grad):
+        assert any(task.pending for task in region.tasks.values())
+        raise RuntimeError('failed before weight publication')
+
+    hook = h.register_hook(abort)
+    with pytest.raises(RuntimeError, match='failed before weight publication'):
+        torch.autograd.grad(y.sum(), (x, w), retain_graph=True)
+    hook.remove()
+    assert not region.tasks and not order
+    actual = torch.autograd.grad(y.sum(), (x, w))
+    expected = torch.autograd.grad(((x * 2) @ w).sum(), (x, w))
+    torch.testing.assert_close(actual, expected)
+
+
 @pytest.mark.parametrize('requested', ['input', 'weight', 'both'])
 def test_caller_submits_only_live_weights_before_result_wait(requested):
     class Anchor(torch.autograd.Function):

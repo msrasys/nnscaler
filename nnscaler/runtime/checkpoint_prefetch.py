@@ -18,7 +18,7 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from .backward import BackwardLaunchPoint
 from .checkpoint_stream import forward_replay_scope
-from .stream import input_stream_lifetime, hold_owners_through_backward, wait_on_other_stream
+from .stream import input_stream_lifetime, hold_owners_through_backward, queue_backward_cleanup, wait_on_other_stream
 
 _budgets = {}
 _budgets_lock = RLock()
@@ -503,15 +503,7 @@ class Prefetch(BackwardLaunchPoint):
             self.validated_gids.discard(gid)
             self.joined = {key for key in self.joined if key[0] != gid}
 
-        # The engine drops queued callbacks if a backward node raises. Run the
-        # same idempotent cleanup when the engine drops its callback, so a
-        # retained checkpoint can retry and its reservation cannot leak.
-        def on_graph_end():
-            finalize()
-
-        finalize = weakref.finalize(on_graph_end, cleanup)
-        finalize.atexit = False
-        torch.autograd.Variable._execution_engine.queue_callback(on_graph_end)
+        queue_backward_cleanup(cleanup)
 
     def release_after_consumer(self, gid):
         # Native checkpoint unpack dropped the last cached holder. The current

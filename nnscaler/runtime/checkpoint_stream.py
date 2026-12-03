@@ -14,7 +14,7 @@ from threading import local
 
 import torch
 
-from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward
+from .stream import _get_module_stream, input_stream_lifetime, hold_owners_through_backward, queue_backward_cleanup
 
 
 _forward_replay_inputs = ContextVar('nnscaler_forward_replay_inputs', default=())
@@ -143,7 +143,7 @@ class _State:
                 self.replays.pop(gid, None)
                 self.cleanup_tasks.discard(gid)
 
-            torch.autograd.Variable._execution_engine.queue_callback(cleanup)
+            queue_backward_cleanup(cleanup)
 
     def consume(self, tensor, gid):
         done, first, joined = self.replays[gid]

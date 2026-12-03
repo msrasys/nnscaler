@@ -19,6 +19,7 @@ from .stream import (
     parameter_gradient_stream,
     parameter_gradient_stream_name,
     parameter_uses_module_stream,
+    queue_backward_cleanup,
 )
 from .utils import get_grad_dtype
 
@@ -332,7 +333,7 @@ class WeightGradientAccumulator:
                     hook.remove()
                 task.hooks.clear()
 
-            torch.autograd.Variable._execution_engine.queue_callback(cleanup)
+            queue_backward_cleanup(cleanup)
         return gid, self.tasks[gid]
 
     def _parameter_buffer(self, index, task):

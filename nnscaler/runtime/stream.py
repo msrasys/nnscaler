@@ -77,11 +77,6 @@ def wait_on_other_stream(consumer, event, producer):
         consumer.wait_event(event)
 
 
-def has_module_streams():
-    """Whether this process has used opt-in intra-module streams."""
-    return bool(_module_streams)
-
-
 def _get_module_stream(device, name):
     with _module_streams_lock:
         key = (device, name)
@@ -118,6 +113,16 @@ def parameter_gradient_stream_name(param):
     return entry[1] if entry is not None and entry[0]() is param else None
 
 
+def queue_backward_cleanup(cleanup):
+    """Release task-owned state when autograd completes or drops callbacks on error."""
+    def on_graph_end():
+        finalize()
+
+    finalize = weakref.finalize(on_graph_end, cleanup)
+    finalize.atexit = False
+    torch.autograd.Variable._execution_engine.queue_callback(on_graph_end)
+
+
 def hold_owners_through_backward(owners, streams):
     """Keep opaque storage through the graph task and its queued CUDA work."""
     owners, streams = tuple(owners), tuple(streams)
@@ -133,7 +138,7 @@ def hold_owners_through_backward(owners, streams):
         with _holds_lock:
             _pending_holds.extend(holds)
 
-    torch.autograd.Variable._execution_engine.queue_callback(after_backward)
+    queue_backward_cleanup(after_backward)
 
 
 @contextmanager
