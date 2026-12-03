@@ -66,15 +66,10 @@ streams and the caller, and retains opaque owners, may return
 `AsyncResult(..., manages_lifetime=True)` to avoid redundant traversal. This is
 an explicit backend ownership contract; other operators keep the default guard.
 
-For registered async operators, after-launch rules emit submission first, then
-the independent module, then completion. The compiler keeps inputs alive across
-these phases and validates that the module does not consume unfinished outputs.
-An exception in the module still joins submitted work before releasing storage.
-
-Use `stream='default'` with `launch_after` to run a branch on the current
-computation stream between the backend submission and its result wait. This
-mode uses the backend's communication stream and works with eager branches.
-The branch can resume after another async operation when it has a split.
+With `stream='default'` and `launch_after`, the caller submits the backend
+operation, runs the independent branch, then joins the result. The compiler
+checks that the branch does not consume unfinished outputs. If the branch
+raises, the runtime joins submitted work before releasing storage.
 
 `operators` optionally selects signature globs inside a module invocation.
 Exclusive local layout adapters and builtin metadata reads follow that branch;
@@ -142,7 +137,7 @@ waits for the reconstructed tensors and protects their storage lifetime.
 For backward overlap with async communication, use a caller-stream prefetch
 rule. It can reuse a registered checkpoint tail with `recompute_saved_state=True`.
 
-## Runtime branch API
+## Checkpoint prefetch
 
 An existing checkpoint can also replay at a later registered async operator:
 
@@ -172,6 +167,8 @@ For backward prefetch, the backend calls the captured launch point's
 before waiting for communication results. This also supports an aggregate launch
 point shared with other backward branches.
 
+## Runtime branch API
+
 Custom backends can manage their own phases through `ModuleStreams`:
 
 ```python
@@ -189,7 +186,7 @@ Forks wait for their input producers; joins use the individual region's event.
 `stream(name)` returns a shared named stream on the current device.
 `handoff(name, tensors)` orders that stream after the current producer and
 places tensor backward edges there without adding GPU arithmetic.
-`after_backward(value, dependencies, point=None)` adds control edges carrying
+`nnscaler.after_backward(value, dependencies, point=None)` adds control edges carrying
 no tensor gradients, avoiding a premature wait on an asynchronous consumer.
 
 Declare an operator that manages internal streams with

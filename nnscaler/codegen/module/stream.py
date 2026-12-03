@@ -76,7 +76,7 @@ def emit_module_streams(codegen, segment, runtime_devid, plan):
     if not regions and not weight_names and not prefetch_names:
         return codegen._emit_segment_nodes(segment, nodes, runtime_devid, stream_plan=plan)
 
-    codegen.execplan.mark_module_streams()
+    codegen.rank_has_module_streams = True
     deferred = plan.deferred
     finish_after, pending_names = {}, {}
     lifetime_nodes = list(nodes)

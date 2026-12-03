@@ -50,7 +50,7 @@ class ModuleStreamRule:
     accumulate_weight_grads: bool = False
     cuda_graph: Union[bool, str] = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 45, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 46, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
@@ -371,7 +371,9 @@ def plan_module_streams(nodes, outputs, rules):
                     raise ValueError(f'{path}: module stream launch must not move computation later')
                 # Noncontiguous operator selections move each node to this boundary.
                 # A later member can cross a write even when the first one does not.
-                begin, end = destination, positions[chunk[-1]]
+                # After-launch captures readiness before the anchor. Its writes
+                # can race the branch just like a write in the crossed interval.
+                begin, end = destination - int(after), positions[chunk[-1]]
                 barriers = [
                     n
                     for n in nodes[begin:end]

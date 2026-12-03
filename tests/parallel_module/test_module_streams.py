@@ -219,6 +219,21 @@ def test_scheduled_executor_leaves_managed_module_tracking_local(tmp_path, worke
 
 
 @replace_all_device_with('cpu', force=True)
+@pytest.mark.parametrize('workers', [1, 2])
+def test_module_stream_placement_is_local_to_the_pipeline_rank(tmp_path, workers):
+    from .test_collective_layout_model import PipelineMLP, pipeline_policy
+
+    config = ComputeConfig(2, 2, use_end2end=True, module_streams=(ModuleStreamRule('layers.0'),),
+                           pas_config={'pipeline_size': 2, 'pipeline_nmicros': 2, 'pipeline_scheduler': '1f1b'})
+    parallelize(PipelineMLP(2), {'sample': {'x': torch.ones(4, 8)}}, pipeline_policy, config,
+                gen_savedir=tmp_path, load_module=False, codegen_workers=workers)
+    for rank in range(2):
+        source = next(tmp_path.rglob(f'gencode{rank}.py')).read_text()
+        assert f'use_multi_streams = {rank == 0}' in source
+        assert 'track_stream_inputs = False' in source
+
+
+@replace_all_device_with('cpu', force=True)
 def test_internal_layout_adapters_follow_their_branch(tmp_path):
     from nnscaler.policies import fn
 
@@ -960,6 +975,25 @@ def test_named_reader_joins_before_caller_mutates_input_alias(tmp_path):
     source = next(tmp_path.rglob('gencode0.py')).read_text()
     body = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
     assert body.index('= torch.sin(') < body.index('_module_streams.join(') < body.index('= torch.nn.functional.relu(')
+
+
+@replace_all_device_with('cpu', force=True)
+def test_after_launch_reader_cannot_overlap_anchor_that_mutates_an_alias(tmp_path):
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.side = torch.nn.Linear(4, 4)
+
+        def forward(self, x):
+            y = x.clone()
+            changed = torch.nn.functional.relu(y.reshape(2, 4), inplace=True)
+            return self.side(y) + changed
+
+    rule = ModuleStreamRule('side', launch_after='torch.nn.functional.relu')
+    with pytest.raises(RuntimeError, match='Code generation failed') as exc:
+        parallelize(Model(), {'x': torch.randn(2, 4)}, 'dp', ComputeConfig(1, 1, module_streams=(rule,)),
+                    gen_savedir=tmp_path, load_module=False)
+    assert 'cannot move a module across a mutation' in str(exc.value.__cause__)
 
 
 def test_reports_only_globally_missing_placements(tmp_path, caplog):

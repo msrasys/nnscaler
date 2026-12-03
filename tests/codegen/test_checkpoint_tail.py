@@ -90,7 +90,6 @@ def build(monkeypatch, callback, *, extra_output=False, duplicate=False, stream=
     emitter.backend_requirements = BackendRequirements({}, checkpoint_tail.registered_checkpoint_tails())
     emitter.stream_rule_hits = Counter()
     stream_plan = SimpleNamespace(weights={}, checkpoints={0: CheckpointPlacement((rule,))})
-    emitter.execplan = SimpleNamespace(mark_module_streams=lambda: None)
     lines = emitter._emit_recompute(nodes, inputs, outputs, LifeCycle(nodes, inputs, outputs), 0, prefetch=prefetch, stream_plan=stream_plan)
     source = '\n'.join(['def run(' + ', '.join(map(emitter.tensor_name, inputs)) + '):',
                         *['    ' + line for line in lines],
@@ -204,7 +203,7 @@ def test_caller_rebuild_preserves_single_stream_execution_plan(monkeypatch):
     module, schedule, plan = build(monkeypatch, lambda *args: False, stream='default', full=True)
     assert 'nnscaler.runtime.checkpoint_tail.run(' in module
     assert 'context_fn=' not in module
-    assert not plan.use_multi_streams and not plan.track_stream_inputs
+    assert not plan.use_multi_streams
     assert 'module_parameter_streams = {}' in module
     assert 'module_stream_parameters = []' in module
     assert 'nnscaler.runtime.stream.ModuleStreams(' not in module

@@ -121,7 +121,7 @@ class ModuleCodeGen(FuncEmission):
         # are registered when the generated module imports each operator.
         self.async_op_capabilities = registered_async_ops()
         self.checkpoint_tails = registered_checkpoint_tails()
-        if any(fnmatchcase(node.signature, pattern)
+        if CompileFlag.multi_stream_ops and any(fnmatchcase(node.signature, pattern)
                for node in execplan.graph.select(ntype=IRFwOperation)
                for pattern in CompileFlag.multi_stream_ops):
             # Decide before rank-specific emission and worker serialization so
@@ -585,6 +585,7 @@ class ModuleCodeGen(FuncEmission):
         """
         self.backend_requirements = BackendRequirements(self.async_op_capabilities, self.checkpoint_tails)
         self.stream_rule_hits = Counter()
+        self.rank_has_module_streams = False
         gencode = copy.copy(self.init_code)
         node_args: List[List[str]] = list()
         gen_nodes: List[IRCell] = list()
@@ -702,8 +703,8 @@ class ModuleCodeGen(FuncEmission):
 
             cb.insert_body(f'use_scheduler = {graph_sched is not None}')
             cb.insert_body(f'nmicros_per_scheduler_step = {graph_sched.nmicros if graph_sched is not None else 1}')
-            cb.insert_body(f'use_multi_streams = {self.execplan.use_multi_streams}')
-            cb.insert_body(f'track_stream_inputs = {self.execplan.track_stream_inputs}')
+            cb.insert_body(f'use_multi_streams = {self.execplan.use_multi_streams or self.rank_has_module_streams}')
+            cb.insert_body(f'track_stream_inputs = {self.execplan.use_multi_streams}')
             cb.insert_body(f'cuda_sync_required = {self.execplan.cuda_sync_required}')
             parameter_streams = {name: next(iter(streams)) for name, streams in self.module_parameter_uses.items()
                                  if len(streams) == 1 and None not in streams}
@@ -1239,7 +1240,7 @@ class ModuleCodeGen(FuncEmission):
                         if isinstance(t, IRTensor) and t.is_param() and t.requires_grad
                     ))
                     if parameters:
-                        self.execplan.mark_module_streams()
+                        self.rank_has_module_streams = True
                         region = (weight_regions or {}).get(node)
                         direct = placement.direct
                         scope = (f'{region}.operator()' if region else
@@ -1447,7 +1448,7 @@ class ModuleCodeGen(FuncEmission):
         codes = [''] + fb.code + ['']
         context = ''
         if stream is not None and (stream != 'default' or prefetch is not None):
-            self.execplan.mark_module_streams()
+            self.rank_has_module_streams = True
             dependencies = list(dict.fromkeys([*inputs, *[obj for node in nodes for obj in node.iobjs() if obj.is_attr()]]))
             dependencies = self.tuple_name(dependencies, prefix_attr='self.')
             if prefetch is not None:
