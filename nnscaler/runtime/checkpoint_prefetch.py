@@ -8,6 +8,7 @@ borrowed from another forward invocation. GPU users join a forward prefetch at
 the end of its segment, and all cached values retain normal allocator tracking.
 """
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from threading import local, Lock, RLock
 import weakref
 
@@ -33,13 +34,9 @@ def require_prefetch_hook_inspection():
 
 def device_budget(device, limit):
     with _budgets_lock:
-        budget = _budgets.setdefault(device, Budget(limit))
-        budget.poll()
-        if budget.limit != limit:
-            if budget.used:
-                raise ValueError('Live checkpoint prefetches on a device must use the same budget')
-            budget.limit = limit
-        return budget
+        if device not in _budgets:
+            _budgets[device] = _ReservationPool()
+        return Budget(limit, _budgets[device])
 
 
 def tensors(values):
@@ -65,9 +62,10 @@ def frame_from_hook(hook):
     raise RuntimeError('Prefetch requires the installed non-reentrant checkpoint hook')
 
 
-class Budget:
-    def __init__(self, limit):
-        self.limit, self.used, self.peak = limit, 0, 0
+class _ReservationPool:
+    """Bytes outstanding on one device, including GPU consumers still in flight."""
+    def __init__(self):
+        self.used = self.peak = 0
         self.pending = []
         self.lock = RLock()
 
@@ -83,23 +81,49 @@ class Budget:
                     remaining.append((event, size))
             self.pending = remaining
 
+
+@dataclass(frozen=True)
+class Budget:
+    """An invocation's fixed admission limit against the shared device pool."""
+    limit: int
+    pool: _ReservationPool = field(default_factory=_ReservationPool)
+
+    @property
+    def used(self):
+        return self.pool.used
+
+    @property
+    def peak(self):
+        return self.pool.peak
+
+    def poll(self, wait=False):
+        self.pool.poll(wait)
+
     def reserve(self, size):
-        with self.lock:
-            self.poll()
-            if self.used + size > self.limit:
+        pool = self.pool
+        with pool.lock:
+            pool.poll()
+            if pool.used + size > self.limit:
                 return None
-            self.used += size
-            self.peak = max(self.peak, self.used)
-            return Lease(self, size)
+            pool.used += size
+            pool.peak = max(pool.peak, pool.used)
+            return Lease(pool, size)
 
 
 class Lease:
-    def __init__(self, budget, size):
-        self.budget, self.size, self.event = budget, size, None
+    def __init__(self, pool, size):
+        self.pool, self.size, self.event = pool, size, None
         self.finalizer = None
 
+    def shrink(self, size):
+        with self.pool.lock:
+            if not 0 <= size <= self.size:
+                raise RuntimeError('Checkpoint replay grew its saved storage footprint; prefetch budget cannot be honored')
+            self.pool.used -= self.size - size
+            self.size = size
+
     def release(self, event=None):
-        with self.budget.lock:
+        with self.pool.lock:
             if self.finalizer is not None:
                 self.finalizer.detach()
                 self.finalizer = None
@@ -107,9 +131,9 @@ class Lease:
                 return
             event = event or self.event
             if event is None:
-                self.budget.used -= self.size
+                self.pool.used -= self.size
             else:
-                self.budget.pending.append((event, self.size))
+                self.pool.pending.append((event, self.size))
             self.size = 0
 
     def __del__(self):
@@ -138,8 +162,8 @@ class Prefetch(BackwardLaunchPoint):
         self.stats = dict(launched=0, budget_skips=0, reused=0, estimated_bytes=0, retained_bytes=0, consumer_releases=0)
         self.supported = True
         self.lock = Lock()
-        self.prepared_args = None
-        self.prepared_versions = ()
+        self.replay_inputs = ()
+        self.input_versions = ()
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -163,12 +187,15 @@ class Prefetch(BackwardLaunchPoint):
             raise ValueError('Prefetch requires one device')
         self.device = next(iter(devices)) if devices else torch.device('cpu')
         self.cuda = self.device.type == 'cuda'
-        self.inputs = inputs
+        self.has_outer_hooks = hooks is not None
+        if self.cuda:
+            operands = inputs if isinstance(inputs, (tuple, list)) else (inputs,)
+            self.input_owner_ids = {id(value) for value in operands if not isinstance(value, torch.Tensor)}
         if isinstance(self.budget, int):
             self.budget = device_budget(self.device, self.budget)
         if self.cuda and torch.cuda.is_current_stream_capturing():
             raise RuntimeError('Checkpoint prefetch requires eager execution')
-        return self.forward_context(), Reusable(self.recompute_context)
+        return self.forward_context(inputs), Reusable(self.recompute_context)
 
     def record_ready(self):
         if self.cuda:
@@ -177,7 +204,7 @@ class Prefetch(BackwardLaunchPoint):
             self.ready = True
 
     @contextmanager
-    def forward_context(self):
+    def forward_context(self, inputs):
         hooks = torch._C._autograd._top_saved_tensors_default_hooks(False)
         if hooks is None:
             raise RuntimeError('Missing checkpoint hooks')
@@ -185,11 +212,12 @@ class Prefetch(BackwardLaunchPoint):
         frame = frame_from_hook(pack)
         self.frame_ref = weakref.ref(frame)
         self.estimate = 0
-        input_storage = set()
+        input_storage = {}
         saved_storage = {}
-        for value in tensors(self.inputs):
+        for value in tensors(inputs):
             try:
-                input_storage.add(value.untyped_storage()._cdata)
+                storage = value.untyped_storage()
+                input_storage[storage._cdata] = StorageWeakRef(storage)
             except (RuntimeError, NotImplementedError):
                 self.supported = False
         self.input_storage = input_storage
@@ -201,9 +229,13 @@ class Prefetch(BackwardLaunchPoint):
             # cause distinct activations to be mistaken for one allocation.
             try:
                 storage = value.untyped_storage()
-                if value.device == self.device and storage._cdata not in input_storage:
+                if value.device == self.device:
                     key = storage._cdata
-                    if key not in saved_storage:
+                    if key in input_storage:
+                        # Outer hooks can restore aliased arguments as independent buffers.
+                        if self.has_outer_hooks:
+                            self.estimate += storage.nbytes()
+                    elif key not in saved_storage:
                         saved_storage[key] = StorageWeakRef(storage)
                         self.estimate += storage.nbytes()
             except (RuntimeError, NotImplementedError):
@@ -229,7 +261,8 @@ class Prefetch(BackwardLaunchPoint):
                     # Ordinary checkpoint replay checks these versions at its
                     # first backward unpack. Prefetch ran earlier, so retain
                     # that check when its cache is actually consumed.
-                    frame.input_saver.grad_fn.saved_tensors
+                    if not self.has_outer_hooks:
+                        frame.input_saver.grad_fn.saved_tensors
                 except BaseException:
                     key = self.token if self.prefetched else gid
                     self.clear(frame, key)
@@ -247,9 +280,9 @@ class Prefetch(BackwardLaunchPoint):
             if gid in self.gids:
                 if self.cuda:
                     caller = torch.cuda.current_stream(self.device)
-                    if (gid, caller.cuda_stream) not in self.joined:
+                    if (gid, caller) not in self.joined:
                         wait_on_other_stream(caller, self.done, self.done_stream)
-                        self.joined.add((gid, caller.cuda_stream))
+                        self.joined.add((gid, caller))
                 value = unpack(holder)
                 if gid not in self.validated_gids:
                     self.validated_gids.add(gid)
@@ -268,9 +301,7 @@ class Prefetch(BackwardLaunchPoint):
         if self.cuda:
             self.forward_done = torch.cuda.Event()
             self.forward_done.record(self.forward_stream)
-        ctx = frame.input_saver.grad_fn
-        self.prepared_args = ctx.get_args(ctx.saved_tensors)
-        self.prepared_versions = tuple((value, value._version) for value in tensors(self.inputs))
+        self.input_versions = tuple((weakref.ref(value), value._version) for value in tensors(inputs))
 
     @staticmethod
     def graph_id():
@@ -297,7 +328,10 @@ class Prefetch(BackwardLaunchPoint):
                 value.record_stream(caller)
             return pack(value)
 
-        with torch.cuda.stream(caller), input_stream_lifetime(self.inputs, True) as owners:
+        # Replay reads the tensors restored by the checkpoint's input saver.
+        # It may also use closed-over parameters supplied to contexts().
+        dependencies = tuple(value for ref, _ in self.input_versions if (value := ref()) is not None)
+        with torch.cuda.stream(caller), input_stream_lifetime((self.replay_inputs, dependencies), True) as owners:
             if torch._C._current_graph_task_id() >= 0:
                 hold_owners_through_backward(owners, (caller,))
             else:
@@ -319,7 +353,7 @@ class Prefetch(BackwardLaunchPoint):
             self.lock.release()
 
     def validate_input_versions(self):
-        if any(value._version != version for value, version in self.prepared_versions):
+        if any(value._version != version for ref, version in self.input_versions if (value := ref()) is not None):
             raise RuntimeError('Checkpoint inputs were modified by an inplace operation before replay')
 
     def _prefetch(self):
@@ -352,12 +386,14 @@ class Prefetch(BackwardLaunchPoint):
             self.ready_stream = torch.cuda.current_stream(self.device)
             self.ready = self.ready_stream.record_event()
         try:
-            if self.prepared_args is None:
-                ctx = frame.input_saver.grad_fn
-                args = ctx.get_args(ctx.saved_tensors)
-            else:
-                self.validate_input_versions()
-                args, self.prepared_args = self.prepared_args, None
+            self.validate_input_versions()
+            ctx = frame.input_saver.grad_fn
+            args = ctx.get_args(ctx.saved_tensors)
+            if self.cuda:
+                # The input saver also carries compiler-only objects (e.g. dW
+                # regions), which own their buffers and require no stream hold.
+                self.replay_inputs = tuple(v for v in args if isinstance(v, torch.Tensor)
+                                           or type(v) in (dict, list, tuple) or id(v) in self.input_owner_ids)
             try:
                 with ckpt._recomputation_hook(weakref.ref(frame), key), torch.enable_grad():
                     run = getattr(ckpt, '_run_fn_with_dynamo_disabled', lambda fn, *args: fn(*args))
@@ -376,11 +412,16 @@ class Prefetch(BackwardLaunchPoint):
                 if value.device == self.device and storage._cdata not in self.input_storage:
                     storages[storage._cdata] = storage.nbytes()
             actual_bytes = sum(storages.values())
-            if actual_bytes > lease.size:
-                raise RuntimeError('Checkpoint replay grew its saved storage footprint; prefetch budget cannot be honored')
-            with self.budget.lock:
-                self.budget.used -= lease.size - actual_bytes
-                lease.size = actual_bytes
+            if self.has_outer_hooks and actual_bytes > lease.size:
+                # A hook may unpack a view of a much larger allocation. Drop
+                # this speculative state; the ordinary checkpoint can replay it.
+                self.clear(frame, key)
+                lease.release(self.done)
+                self.lease = None
+                self.opaque.clear()
+                self.stats['budget_skips'] += 1
+                return False
+            lease.shrink(actual_bytes)
             self.stats['retained_bytes'] = actual_bytes
             lease.event = self.done
             self.stats['launched'] += 1
@@ -395,8 +436,10 @@ class Prefetch(BackwardLaunchPoint):
                 wait_on_other_stream(torch.cuda.current_stream(self.device), self.done, self.done_stream)
             lease.release(self.done)
             self.lease = None
+            self.opaque.clear()
             raise
         finally:
+            self.replay_inputs = ()
             self.replaying = False
         return True
 
@@ -431,8 +474,9 @@ class Prefetch(BackwardLaunchPoint):
             lease.finalizer.detach()
             lease.finalizer = None
         self.active_leases[gid] = lease
+        stream = torch.cuda.current_stream(self.device) if self.cuda else None
         if self.cuda:
-            hold_owners_through_backward(self.opaque, (torch.cuda.current_stream(self.device),))
+            hold_owners_through_backward(self.opaque, (stream,))
         self.opaque.clear()
 
         def cleanup():
@@ -446,17 +490,28 @@ class Prefetch(BackwardLaunchPoint):
                 self.clear(frame, gid)
             event = None
             if lease is not None and self.cuda:
-                caller = torch.cuda.current_stream(self.device)
-                wait_on_other_stream(caller, self.done, self.done_stream)
-                event = torch.cuda.Event()
-                event.record(caller)
+                # The engine need not join consumer streams on an aborted task.
+                # Fence each stream on which cached values were handed out.
+                wait_on_other_stream(stream, self.done, self.done_stream)
+                for task, consumer in self.joined:
+                    if task == gid and consumer != stream:
+                        stream.wait_event(consumer.record_event())
+                event = stream.record_event()
             if lease is not None:
                 lease.release(event)
             self.gids.discard(gid)
             self.validated_gids.discard(gid)
             self.joined = {key for key in self.joined if key[0] != gid}
 
-        torch.autograd.Variable._execution_engine.queue_callback(cleanup)
+        # The engine drops queued callbacks if a backward node raises. Run the
+        # same idempotent cleanup when the engine drops its callback, so a
+        # retained checkpoint can retry and its reservation cannot leak.
+        def on_graph_end():
+            finalize()
+
+        finalize = weakref.finalize(on_graph_end, cleanup)
+        finalize.atexit = False
+        torch.autograd.Variable._execution_engine.queue_callback(on_graph_end)
 
     def release_after_consumer(self, gid):
         # Native checkpoint unpack dropped the last cached holder. The current

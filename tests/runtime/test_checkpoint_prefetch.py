@@ -1,4 +1,5 @@
 import gc
+import weakref
 
 import pytest
 import torch
@@ -69,6 +70,118 @@ def test_budget_falls_back_to_normal_recompute():
     y.sum().backward()
     assert len(calls) == 2
     assert point.budget.used == 0
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('limit,expected_prefetch', [(1, False), (1024, True)])
+def test_saved_input_hooks_restore_only_when_replay_is_admitted(limit, expected_prefetch, device):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    x = torch.linspace(-1, 1, 16, device=device, requires_grad=True)
+    activation = x * 2
+    original = StorageWeakRef(activation.untyped_storage())
+    point = Prefetch('default', Budget(limit))
+    restored = []
+
+    def pack(value):
+        return value.device, value.detach().to('cpu', copy=True)
+
+    def unpack(stored):
+        target, cpu = stored
+        value = cpu.to(target, copy=True)
+        if value.numel():
+            restored.append(weakref.ref(value))
+        return value
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+        y = checkpoint(lambda v: v.sin().square(), activation, use_reentrant=False,
+                       context_fn=lambda: point.contexts((activation,)))
+    del activation
+    assert original.expired()
+    assert restored == []
+    assert point.prefetch() == expected_prefetch
+    assert len(restored) == int(expected_prefetch)
+    y.sum().backward()
+    torch.testing.assert_close(x.grad, 4 * (2 * x).sin() * (2 * x).cos())
+    assert len(restored) == 1 and restored[0]() is None
+    point.budget.poll(wait=True)
+    assert point.budget.used == 0
+
+
+@pytest.mark.parametrize('padding,admitted', [(0, True), (256, False)])
+def test_saved_input_hooks_can_restore_aliases_in_new_storage(padding, admitted):
+    x = torch.linspace(0, 1, 16, requires_grad=True)
+    view = x.view_as(x)
+    point = Prefetch('default', Budget(256))
+
+    def restore(tensor):
+        restored = torch.empty(tensor.numel() + padding)[:tensor.numel()].view_as(tensor)
+        return restored.copy_(tensor)
+
+    with torch.autograd.graph.saved_tensors_hooks(lambda v: v.detach().clone(), restore):
+        out = checkpoint(lambda a, b: a.sin() * b.cos(), x, view, use_reentrant=False,
+                         context_fn=lambda: point.contexts((x, view)))
+    assert point.prefetch() == admitted
+    assert point.budget.used == (256 if admitted else 0)
+    out.sum().backward()
+    torch.testing.assert_close(x.grad, (2 * x).cos())
+    assert point.budget.used == 0
+
+
+def test_device_budget_limit_is_local_and_reservations_are_shared():
+    def model(limit):
+        v = torch.linspace(0, 1, 16, requires_grad=True)
+        p = Prefetch('default', limit)
+        out = checkpoint(lambda t: t.sin().square(), v, use_reentrant=False,
+                         context_fn=lambda: p.contexts((v,)))
+        return p, out
+
+    tiny, tiny_out = model(4)
+    other, other_out = model(1024)
+    one_layer, one_layer_out = model(64)
+    assert not tiny.prefetch()  # A later policy cannot raise this point's 4-byte limit.
+    assert other.prefetch()
+    assert not one_layer.prefetch()  # The same device already has 64 bytes in flight.
+    other_out.sum().backward()
+    assert one_layer.prefetch()
+    one_layer_out.sum().backward()
+    tiny_out.sum().backward()
+    assert tiny.budget.used == one_layer.budget.used == other.budget.used == 0
+
+
+def test_failed_backward_releases_reservation_and_retained_graph_can_retry():
+    class FailOnce(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            ctx.point = nnscaler.capture_async_backward()
+            ctx.fail = True
+            return value.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            ctx.point.record_ready()
+            ctx.point.submitted()
+            if ctx.fail:
+                ctx.fail = False
+                raise RuntimeError('failed after checkpoint prefetch')
+            return grad
+
+    x = torch.linspace(0, 1, 16, requires_grad=True)
+    activation = 2 * x
+    original = weakref.ref(activation)
+    point = Prefetch('default', Budget(1024))
+    y = checkpoint(lambda t: t.sin().square(), activation, use_reentrant=False,
+                   context_fn=lambda: point.contexts((activation,)))
+    with point:
+        output = FailOnce.apply(y)
+    del activation, y
+    with pytest.raises(RuntimeError, match='failed after checkpoint prefetch'):
+        output.sum().backward(retain_graph=True)
+    assert not point.gids and point.budget.used == 0
+    output.sum().backward()
+    torch.testing.assert_close(x.grad, 4 * (2 * x).sin() * (2 * x).cos())
+    assert original() is None and point.budget.used == 0
 
 
 def test_caller_backward_reuses_one_layer_budget_in_a_single_graph_task():
@@ -371,7 +484,7 @@ def test_prefetch_preserves_cross_stream_waits_and_budget_event(monkeypatch, dev
     monkeypatch.setattr(torch.cuda, 'Event', Event)
     point = Prefetch('default', 1024)
     point.cuda = point.replaying = True
-    point.inputs, point.device = (), caller.device
+    point.device = caller.device
     point.forward_done, point.ready = 'forward', 'ready'
     point.forward_stream = point.ready_stream = source
     with torch.autograd.graph.saved_tensors_hooks(lambda v: v, lambda v: v):
