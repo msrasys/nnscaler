@@ -429,24 +429,21 @@ class ComputeConfig:
         if Path(file).exists():
             try:
                 cfg = torch.load(file, weights_only=False)
-                if isinstance(cfg, dict): # in old version, we save the object directly (not save as dict)
-                    # this can raise if cfg has extra keys.
-                    # which means some fields of ComputeConfig has been removed(we should avoid this).
-                    # in this case, we just return None.
-                    # Loading a saved config must preserve the compiler ABI
-                    # that actually produced its code. Normal construction
-                    # intentionally normalizes user/YAML rules to today's ABI.
-                    cfg.setdefault('module_streams', ())
-                    cfg.setdefault('multi_stream_ops', ())
-                    cfg.setdefault('max_pending_backward_tasks', 0)
-                    result = cls(**cfg)
-                    for saved, rule in zip(cfg['module_streams'], result.module_streams):
-                        version = (saved.get('_codegen_version') if isinstance(saved, dict)
-                                   else getattr(saved, '_codegen_version', None))
-                        object.__setattr__(rule, '_codegen_version', version)
-                    return result
-                normalize_module_stream_rules(getattr(cfg, 'module_streams', ()))
-                return cfg
+                if isinstance(cfg, cls):
+                    # Older packages pickled the object directly. Unpickling
+                    # bypasses __init__, leaving any newly added fields absent.
+                    cfg = vars(cfg).copy()
+                cfg.setdefault('module_streams', ())
+                cfg.setdefault('multi_stream_ops', ())
+                cfg.setdefault('max_pending_backward_tasks', 0)
+                result = cls(**cfg)
+                # Preserve the ABI that produced this package. User/YAML rules
+                # supplied to a new config use the current compiler ABI.
+                for saved, rule in zip(cfg['module_streams'], result.module_streams):
+                    version = (saved.get('_codegen_version') if isinstance(saved, dict)
+                               else getattr(saved, '_codegen_version', None))
+                    object.__setattr__(rule, '_codegen_version', version)
+                return result
             except Exception as e:
                 if not return_none_on_error:
                     raise

@@ -38,6 +38,18 @@ def package(tmp_path, config, legacy=False):
     return folder
 
 
+def test_match_reuses_pickled_config_from_before_module_streams(tmp_path, monkeypatch):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config, legacy=True)
+    legacy = replace(config)
+    for field in ('module_streams', 'multi_stream_ops', 'max_pending_backward_tasks'):
+        object.__delattr__(legacy, field)
+    torch.save(legacy, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    monkeypatch.setenv('NNSCALER_MODULE_STREAMS', '[{"module": "other"}]')
+    _, reusable = _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+    assert reusable
+
+
 def test_retired_stream_package_follows_match_and_regenerate_policies(tmp_path, caplog):
     config = ComputeConfig(1, 1)
     folder = package(tmp_path, config)
