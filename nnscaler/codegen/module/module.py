@@ -160,10 +160,6 @@ class ModuleCodeGen(FuncEmission):
             'import nnscaler', 'import nnscaler.flags',
             'import nnscaler.runtime.function',
             'import nnscaler.runtime.device',
-            'import nnscaler.runtime.stream',
-            'import nnscaler.runtime.backward',
-            'import nnscaler.runtime.checkpoint_stream',
-            'import nnscaler.runtime.checkpoint_prefetch',
             'import _operator', 'from numpy import inf', 'import builtins', '',
             f'runtime_version = {runtime_version!r}', '', ''
         ]
@@ -695,6 +691,7 @@ class ModuleCodeGen(FuncEmission):
                 pickle.dump(attr_meta_map, outfile_attr_meta_map)
 
         # generate full code
+        uses_streams = self.execplan.use_multi_streams or self.rank_has_module_streams
         with ClassBlock(
             class_name='GenModel',
             derived=[f'nnscaler.runtime.module.{"ParallelModule" if as_parallel_module else "CubeModule"}']
@@ -703,15 +700,17 @@ class ModuleCodeGen(FuncEmission):
 
             cb.insert_body(f'use_scheduler = {graph_sched is not None}')
             cb.insert_body(f'nmicros_per_scheduler_step = {graph_sched.nmicros if graph_sched is not None else 1}')
-            cb.insert_body(f'use_multi_streams = {self.execplan.use_multi_streams or self.rank_has_module_streams}')
-            cb.insert_body(f'track_stream_inputs = {self.execplan.use_multi_streams}')
+            cb.insert_body(f'use_multi_streams = {uses_streams}')
             cb.insert_body(f'cuda_sync_required = {self.execplan.cuda_sync_required}')
-            parameter_streams = {name: next(iter(streams)) for name, streams in self.module_parameter_uses.items()
-                                 if len(streams) == 1 and None not in streams}
-            cb.insert_body(f'module_parameter_streams = {parameter_streams!r}')
-            tracked_parameters = sorted(name for name, streams in self.module_parameter_uses.items()
-                                        if any(stream is not None for stream in streams))
-            cb.insert_body(f'module_stream_parameters = {tracked_parameters!r}')
+            if uses_streams:
+                cb.insert_body(f'track_stream_inputs = {self.execplan.use_multi_streams}')
+            if self.rank_has_module_streams:
+                parameter_streams = {name: next(iter(streams)) for name, streams in self.module_parameter_uses.items()
+                                     if len(streams) == 1 and None not in streams}
+                cb.insert_body(f'module_parameter_streams = {parameter_streams!r}')
+                tracked_parameters = sorted(name for name, streams in self.module_parameter_uses.items()
+                                            if any(stream is not None for stream in streams))
+                cb.insert_body(f'module_stream_parameters = {tracked_parameters!r}')
 
             if as_parallel_module:
                 cb.insert_body(f'rank = {device}')  # save rank in class level
@@ -803,8 +802,14 @@ class ModuleCodeGen(FuncEmission):
                     cb.insert_body(fb.code)
 
         manifest = self.backend_requirements.header()
+        if uses_streams or CompileFlag.max_pending_backward_tasks:
+            gencode.append('import nnscaler.runtime.stream')
+        if self.rank_has_module_streams:
+            gencode.extend(('import nnscaler.runtime.backward', 'import nnscaler.runtime.checkpoint_stream',
+                            'import nnscaler.runtime.checkpoint_prefetch'))
         if manifest:
             gencode.insert(0, manifest)
+            gencode.append('import nnscaler.runtime.checkpoint_tail')
             gencode.append(self.backend_requirements.load_check())
         if CompileFlag.module_streams:
             counts = [self.stream_rule_hits[r] for r in CompileFlag.module_streams]

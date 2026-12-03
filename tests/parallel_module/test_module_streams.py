@@ -230,7 +230,20 @@ def test_module_stream_placement_is_local_to_the_pipeline_rank(tmp_path, workers
     for rank in range(2):
         source = next(tmp_path.rglob(f'gencode{rank}.py')).read_text()
         assert f'use_multi_streams = {rank == 0}' in source
-        assert 'track_stream_inputs = False' in source
+        assert ('track_stream_inputs = False' in source) == (rank == 0)
+        assert ('import nnscaler.runtime.stream\n' in source) == (rank == 0)
+        assert ('module_stream_parameters =' in source) == (rank == 0)
+
+
+@replace_all_device_with('cpu', force=True)
+def test_queue_without_module_rules_imports_only_the_queue_runtime(tmp_path):
+    parallelize(EndToEndFork(), {'data': torch.randn(4, 8)}, 'data',
+                ComputeConfig(1, 1, use_end2end=True, max_pending_backward_tasks=1),
+                gen_savedir=tmp_path, load_module=False)
+    code = next(tmp_path.rglob('gencode0.py')).read_text()
+    assert 'with nnscaler.runtime.stream.cuda_task_queue(1):' in code
+    assert 'import nnscaler.runtime.stream\n' in code
+    assert 'import nnscaler.runtime.checkpoint_prefetch' not in code
 
 
 @replace_all_device_with('cpu', force=True)
@@ -920,6 +933,8 @@ def test_internal_stream_operator_scheduled_lifetimes(tmp_path, workers, checkpo
         code = path.read_text()
         assert f'use_multi_streams = {matched}' in code
         assert f'track_stream={matched}' in code
+        assert ('import nnscaler.runtime.stream\n' in code) == matched
+        assert 'import nnscaler.runtime.checkpoint_prefetch' not in code
         assert 'with nnscaler.runtime.stream.ModuleStreams()' not in code
 
 

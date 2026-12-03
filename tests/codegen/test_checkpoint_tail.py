@@ -202,10 +202,12 @@ def test_caller_rebuild_preserves_single_stream_execution_plan(monkeypatch):
     monkeypatch.setattr(CompileFlag, 'max_pending_backward_tasks', 0)
     module, schedule, plan = build(monkeypatch, lambda *args: False, stream='default', full=True)
     assert 'nnscaler.runtime.checkpoint_tail.run(' in module
+    assert 'import nnscaler.runtime.checkpoint_tail\n' in module
     assert 'context_fn=' not in module
     assert not plan.use_multi_streams
-    assert 'module_parameter_streams = {}' in module
-    assert 'module_stream_parameters = []' in module
+    assert 'module_parameter_streams =' not in module
+    assert 'module_stream_parameters =' not in module
+    assert 'import nnscaler.runtime.checkpoint_prefetch' not in module
     assert 'nnscaler.runtime.stream.ModuleStreams(' not in module
     assert 'nnscaler.runtime.checkpoint_stream.contexts(' not in module
     assert 'cuda_task_queue(' not in schedule
