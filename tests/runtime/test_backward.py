@@ -141,3 +141,13 @@ def test_backward_submit_exception_still_joins_transport():
     with pytest.raises(RuntimeError, match='failed independent computation'):
         finish_async_backward(Failed(()), lambda: calls.append('wait'), ())
     assert calls == ['wait']
+
+
+def test_synchronous_fallback_rejects_an_active_backward_window():
+    from nnscaler.runtime.backward import BackwardLaunchPoint, require_async_backend
+
+    require_async_backend('example')
+    with BackwardLaunchPoint(()):
+        with pytest.raises(RuntimeError, match='requires the example asynchronous backend'):
+            require_async_backend('example')
+    require_async_backend('example')

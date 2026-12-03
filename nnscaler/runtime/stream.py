@@ -162,10 +162,25 @@ class AsyncOperators:
         self.pending_ops.append(pending)
         return pending
 
-    def __exit__(self, exc_type, exc_value, traceback):
-        for pending in self.pending_ops:
-            pending.close()
+    @staticmethod
+    def _finish_each(items, close, error):
+        for item in items:
+            try:
+                close(item)
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+        return error
+
+    def _finish(self, error):
+        error = self._finish_each(self.pending_ops, lambda op: op.close(), error)
         self.pending_ops.clear()
+        return error
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        error = self._finish(exc_value)
+        if exc_value is None and error is not None:
+            raise error
 
 
 class ModuleStreams(AsyncOperators):
@@ -273,16 +288,20 @@ class ModuleStreams(AsyncOperators):
             self.caller.wait_event(self.events[key])
             self.joined.add(key)
 
-    def __exit__(self, exc_type, exc_value, traceback):
-        super().__exit__(exc_type, exc_value, traceback)
-        for key in self.events:
-            self.join(key)
-        if exc_type is not None:
-            for stream in self.streams - {self.caller}:
-                self.caller.wait_stream(stream)
-        with input_stream_lifetime(self.owners, True):
-            pass
-        self.owners.clear()
+    def _finish(self, error):
+        error = super()._finish(error)
+        error = self._finish_each(self.events, self.join, error)
+        if error is not None:
+            self._finish_each(self.streams - {self.caller}, self.caller.wait_stream, error)
+        try:
+            with input_stream_lifetime(self.owners, True):
+                pass
+        except BaseException as exc:
+            if error is None:
+                error = exc
+        finally:
+            self.owners.clear()
+        return error
 
 
 def drain_stream_holds(*, wait=False):

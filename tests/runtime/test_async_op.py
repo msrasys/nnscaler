@@ -7,7 +7,7 @@ import torch
 from nnscaler import AsyncResult, ModuleStreams, register_async_op
 from nnscaler.runtime.stream import drain_stream_holds
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 
 
 class PreparedSquare(torch.autograd.Function):
@@ -24,6 +24,7 @@ class PreparedSquare(torch.autograd.Function):
 
 @pytest.mark.parametrize('fail', [False, True])
 @pytest.mark.parametrize('managed', [False, True])
+@requires_cuda
 def test_async_submission_precedes_side_compute_and_closes_on_error(fail, managed):
     x = torch.randn(1 << 16, device='cuda', requires_grad=True)
     expected = x.detach().clone().requires_grad_()
@@ -93,6 +94,7 @@ def test_async_submission_precedes_side_compute_and_closes_on_error(fail, manage
 
 
 @pytest.mark.parametrize('managed', [False, True])
+@requires_cuda
 def test_async_storage_survives_foreign_stream_reuse(managed):
     producer, caller, private = (torch.cuda.Stream() for _ in range(3))
     size = 1 << 20
@@ -135,3 +137,69 @@ def test_async_storage_survives_foreign_stream_reuse(managed):
     torch.cuda.synchronize()
     torch.testing.assert_close(result, torch.full_like(result, 10), rtol=0, atol=0)
     drain_stream_holds(wait=True)
+
+
+@pytest.mark.parametrize('body_error', [False, True])
+def test_failed_wait_still_drains_all_siblings(body_error, monkeypatch):
+    from nnscaler.runtime.async_op import _operators
+    from nnscaler.runtime.stream import AsyncOperators
+
+    waits = []
+
+    def op(name):
+        def operation():
+            pass
+
+        def wait():
+            waits.append(name)
+            if name == 'failed':
+                raise RuntimeError('failed wait')
+
+        # Make this test's local backend registrations temporary.
+        monkeypatch.setitem(_operators, f'{operation.__module__}.{operation.__name__}', (False, 1))
+        register_async_op(operation, submit=lambda: AsyncResult(None, wait), complete=lambda _: None)
+        return operation
+
+    with pytest.raises(RuntimeError, match='original body failure' if body_error else 'failed wait'):
+        with AsyncOperators() as scope:
+            first = scope.submit(op('failed'))
+            second = scope.submit(op('healthy'))
+            if body_error:
+                raise RuntimeError('original body failure')
+            first.complete()
+    assert waits == ['failed', 'healthy']
+    assert first._closed and second._closed
+    assert not scope.pending_ops
+
+
+def test_module_exit_drains_other_events_and_streams_on_join_failure(monkeypatch):
+    from contextlib import contextmanager
+    from nnscaler.runtime import stream
+
+    waits = []
+
+    class Caller:
+        def wait_event(self, event):
+            waits.append(event)
+            if event == 'bad':
+                raise RuntimeError('failed event join')
+
+        def wait_stream(self, other):
+            waits.append(other)
+
+    @contextmanager
+    def guard(owners, enabled):
+        assert owners == ['retained owner'] and enabled
+        waits.append('release')
+        yield ()
+
+    caller = Caller()
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: caller)
+    monkeypatch.setattr(stream, 'input_stream_lifetime', guard)
+    with pytest.raises(RuntimeError, match='failed event join'):
+        with ModuleStreams() as scope:
+            scope.events.update(a='bad', b='good')
+            scope.streams.add('side stream')
+            scope.owners.append('retained owner')
+    assert waits == ['bad', 'good', 'side stream', 'release']
+    assert scope.owners == []

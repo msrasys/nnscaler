@@ -301,6 +301,12 @@ def finish_async_backward(point, wait, gradients):
             wait()
 
 
+def require_async_backend(backend):
+    """Call from a synchronous fallback before running a scheduled backward anchor."""
+    if getattr(_active, 'backward', None) is not None:
+        raise RuntimeError(f'The scheduled backward window requires the {backend} asynchronous backend')
+
+
 def capture_async_backward():
     """Capture during backend forward; record_ready() before backward submission."""
     point = getattr(_active, 'backward', None)

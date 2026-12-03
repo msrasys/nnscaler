@@ -89,7 +89,7 @@ def complete_ready_anchor(prepared, x):
     return ReadyAnchor.apply(x, prepared)
 
 
-register_async_op(ready_anchor, submit=submit_ready_anchor, complete=complete_ready_anchor)
+register_async_op(ready_anchor, submit=submit_ready_anchor, complete=complete_ready_anchor, supports_backward=True)
 
 
 class AnchoredModel(CooperativeModel):

@@ -3,23 +3,16 @@
 
 """Emit dependency-checked module branches and their CUDA stream boundaries."""
 
-import ast
-import copy
 from collections import defaultdict
 
 from nnscaler.codegen.lifecycle import LifeCycle
 from nnscaler.codegen.syntax.blocks import Block
-from nnscaler.flags import CompileFlag
-from nnscaler.graph.schedule.checkpoint_prefetch import plan_checkpoint_prefetch
-from nnscaler.graph.schedule.module_streams import (
-    plan_module_streams, weight_gradient_stream, direct_weight_gradients,
-)
-from nnscaler.graph.schedule.weight_backward import plan_weight_backward
 from nnscaler.ir.adapter import IRAdapter
 from nnscaler.ir.cten import IRTensor
 
 
-def _record_parameter_streams(codegen, nodes, regions):
+def _record_parameter_streams(codegen, plan):
+    nodes, regions = plan.nodes, plan.regions
     streams = {node: region.stream for region in regions.values() for node in region.nodes}
     for node in nodes:
         origins = set()
@@ -29,10 +22,11 @@ def _record_parameter_streams(codegen, nodes, regions):
             origins.update(codegen.module_parameter_origins.get(value, ()))
         multiref = node.name == 'multiref' and node.kwargs.get('clone_level', 0) == 0
         if not multiref:
-            gradient_stream = weight_gradient_stream(node, CompileFlag.module_streams)
+            weight = plan.weights.get(node)
+            gradient_stream = weight.stream if weight else None
             # Only a cooperative dW has exclusive control of gradient writes.
             # An ordinary caller-stream use must still disqualify a tied leaf.
-            if gradient_stream == 'default' and not direct_weight_gradients(node, CompileFlag.module_streams):
+            if gradient_stream == 'default' and not weight.direct:
                 gradient_stream = None
             forward_stream = streams.get(node)
             affinity = gradient_stream or (None if forward_stream == 'default' else forward_stream)
@@ -62,45 +56,28 @@ def _record_parameter_streams(codegen, nodes, regions):
                 codegen.module_parameter_origins[output] = origins
 
 
-def emit_module_streams(codegen, segment, runtime_devid):
-    nodes, regions, joins = plan_module_streams(segment.nodes(), segment.oobjs(), CompileFlag.module_streams)
-    weight_plans = plan_weight_backward(nodes, CompileFlag.module_streams)
-    weight_names = {node: f'_weight_region_{i}' for i, node in enumerate(weight_plans)}
+def emit_module_streams(codegen, segment, runtime_devid, plan):
+    nodes, regions, joins = plan.nodes, plan.regions, plan.joins
+    _record_parameter_streams(codegen, plan)
+    weight_names = {}
     weight_anchors = defaultdict(list)
-    for node, (anchor, stream) in weight_plans.items():
-        if anchor.signature not in codegen.async_op_signatures:
-            raise ValueError('Weight backward anchors require a registered async operator')
-        if any(node in region.nodes or anchor in region.nodes for region in regions.values()):
-            raise ValueError('Weight backward anchors and cooperative operators cannot also move forward streams')
-        weight_anchors[anchor].append(node)
-    ready_at = defaultdict(list)
-    prefetch_plans = plan_checkpoint_prefetch(nodes, CompileFlag.module_streams)
-    prefetch_names = {plan.gid: plan.key for plan in prefetch_plans}
-    prefetch_forward = defaultdict(list)
-    for plan in prefetch_plans:
-        if plan.anchor.signature not in codegen.async_op_signatures:
-            raise ValueError('Checkpoint prefetch requires a registered async operator')
-        if any(plan.anchor in region.nodes or any(node.recompute == plan.gid for node in region.nodes)
-               for region in regions.values()):
-            raise ValueError('Checkpoint prefetch cannot also move its checkpoint or anchor forward')
-        if plan.rule.recompute_prefetch_phase == 'forward':
-            prefetch_forward[plan.anchor].append(plan.key)
-        else:
-            ready_at[plan.anchor].append(plan.key)
-    _record_parameter_streams(codegen, nodes, regions)
-    if not regions and not weight_plans and not prefetch_plans:
-        return codegen._emit_segment_nodes(segment, nodes, runtime_devid)
+    for node, placement in plan.weights.items():
+        if placement.anchor is not None:
+            weight_names[node] = f'_weight_region_{len(weight_names)}'
+            weight_anchors[placement.anchor].append(node)
+    ready_at, prefetch_forward = defaultdict(list), defaultdict(list)
+    prefetch_names = {}
+    for gid, checkpoint in plan.checkpoints.items():
+        rule = checkpoint.prefetch_rule
+        if rule is not None:
+            key = prefetch_names[gid] = f'_checkpoint_prefetch_{len(prefetch_names)}'
+            launches = prefetch_forward if rule.recompute_prefetch_phase == 'forward' else ready_at
+            launches[checkpoint.anchor].append(key)
+    if not regions and not weight_names and not prefetch_names:
+        return codegen._emit_segment_nodes(segment, nodes, runtime_devid, stream_plan=plan)
 
     codegen.execplan.mark_module_streams()
-    deferred = defaultdict(list)
-    for region in regions.values():
-        anchor = region.ready_before
-        if anchor is not None and anchor.signature in codegen.async_op_signatures:
-            deferred[anchor].append(region)
-        elif region.stream == 'default':
-            raise ValueError('Caller-stream branches require a registered async operator after launch')
-    for anchor in prefetch_forward:
-        deferred.setdefault(anchor, [])
+    deferred = plan.deferred
     finish_after, pending_names = {}, {}
     lifetime_nodes = list(nodes)
     for index, (anchor, after_regions) in enumerate(deferred.items()):
@@ -143,15 +120,16 @@ def emit_module_streams(codegen, segment, runtime_devid):
             lifetime,
             release_unused=False,
             weight_regions=weight_names,
-            checkpoint_prefetch=prefetch_names,
+            checkpoint_prefetch=prefetch_names, stream_plan=plan,
         )
 
     body = []
-    for plan in prefetch_plans:
+    for gid, key in prefetch_names.items():
+        rule = plan.checkpoints[gid].prefetch_rule
         body.extend([
-            f'{plan.key} = nnscaler.runtime.checkpoint_prefetch.Prefetch('
-            f'{plan.rule.stream!r}, {plan.rule.recompute_prefetch_bytes})',
-            f'_prefetch_regions.append({plan.key})',
+            f'{key} = nnscaler.runtime.checkpoint_prefetch.Prefetch('
+            f'{rule.stream!r}, {rule.recompute_prefetch_bytes})',
+            f'_prefetch_regions.append({key})',
         ])
     unused = lifetime.release_tensors_after_line(-1)
     if unused:
@@ -162,43 +140,7 @@ def emit_module_streams(codegen, segment, runtime_devid):
 
     def async_code(node, *, submit):
         if node not in async_codes:
-            # Preserve ordinary argument emission, pre/post hooks, grad/autocast
-            # contexts, metadata unpacking and lifetime releases exactly once.
-            tree = ast.parse('\n'.join(emit([node])))
-            calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
-                     and ast.unparse(n.func) == node.signature]
-            if len(calls) != 1:
-                raise ValueError('Async operators require one direct emitted operator call')
-            call = calls[0]
-            if any(isinstance(n, ast.Call) for arg in [*call.args, *[k.value for k in call.keywords]]
-                   for n in ast.walk(arg)):
-                raise ValueError('Async operator arguments must be values, not nested function calls')
-            name = pending_names[node]
-            start = copy.deepcopy(call)
-            start.args.insert(0, start.func)
-            start.func = ast.parse('_module_streams.submit', mode='eval').body
-            statement = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=start)
-            call.func = ast.Attribute(value=ast.Name(id=name, ctx=ast.Load()), attr='complete', ctx=ast.Load())
-
-            def split(statements):
-                for i, current in enumerate(statements):
-                    if call in ast.walk(current):
-                        if isinstance(current, ast.With):
-                            before, after = split(current.body)
-                            return (
-                                statements[:i] + [ast.With(items=copy.deepcopy(current.items), body=before)],
-                                [ast.With(items=copy.deepcopy(current.items), body=after)] + statements[i + 1:],
-                            )
-                        if isinstance(current, (ast.Assign, ast.Expr)):
-                            return statements[:i] + [statement], statements[i:]
-                        raise ValueError('Async operator emission must be an assignment in ordinary contexts')
-                raise ValueError('Async operator call was not found')
-
-            before, after = split(tree.body)
-            async_codes[node] = tuple(
-                ast.unparse(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))).splitlines()
-                for body in (before, after)
-            )
+            async_codes[node] = codegen._emit_async_node(node, pending_names[node], runtime_devid, lifetime)
         return async_codes[node][0 if submit else 1]
 
     def emit_anchor(node, *, prepared=False):
@@ -208,12 +150,12 @@ def emit_module_streams(codegen, segment, runtime_devid):
         contexts = list(ready_at.get(node, ()))
         for weight_node in weight_anchors.get(node, ()):
             name = weight_names[weight_node]
-            _, stream = weight_plans[weight_node]
+            weight = plan.weights[weight_node]
             parameters = tuple(dict.fromkeys(v for v in weight_node.iobjs()
                                if isinstance(v, IRTensor) and v.is_param() and v.requires_grad))
-            body.append(f'{name} = nnscaler.WeightGradientAccumulator({stream!r}, '
+            body.append(f'{name} = nnscaler.WeightGradientAccumulator({weight.stream!r}, '
                         f'{names(parameters)}, defer_until_backward=True, '
-                        f'direct_parameter_grads={direct_weight_gradients(weight_node, CompileFlag.module_streams)!r})')
+                        f'direct_parameter_grads={weight.direct!r})')
             body.append(f'_weight_regions.append({name})')
             value = next(v for v in node.iobjs()
                          if isinstance(v, IRTensor) and v.requires_grad and not v.is_attr())
@@ -221,8 +163,6 @@ def emit_module_streams(codegen, segment, runtime_devid):
             body.append(f'{value} = {name}.after_backward({value})')
             contexts.append(f'{name}.backward_point()')
         if retained:
-            if node.signature not in codegen.async_op_signatures:
-                raise ValueError('Caller backward windows require a registered async operator')
             dependencies = '(' + ', '.join(f'*{name}' for name in retained) + ',)'
             contexts.append(f'nnscaler.runtime.backward.CallerBackwardWindow({dependencies})')
         codes = async_code(node, submit=False) if prepared else emit([node])
@@ -298,11 +238,11 @@ def emit_module_streams(codegen, segment, runtime_devid):
         with Block(f'with nnscaler.runtime.stream.{scope}() as _module_streams:') as block:
             block.insert_body(body)
         body = block.code
-    if weight_plans:
+    if weight_names:
         with Block('with nnscaler.runtime.weight_accumulator.weight_backward_scopes() as _weight_regions:') as block:
             block.insert_body(body)
         body = block.code
-    if prefetch_plans:
+    if prefetch_names:
         with Block('with nnscaler.runtime.checkpoint_prefetch.prefetch_scopes() as _prefetch_regions:') as block:
             block.insert_body(body)
         body = block.code

@@ -22,6 +22,10 @@ config = ComputeConfig(
 
 `module` matches qualified module paths. Launch anchors are signature globs
 inside the enclosing invocation; repeated calls have independent boundaries.
+For a whole module or checkpoint the search starts at its parent. Operator
+selectors and cooperative weight gradients also search the selected invocation.
+If a scope has no candidate, the planner searches its enclosing invocation. The
+first scope containing candidates must contain a unique matching anchor.
 `split_before` names a child relative to the selected module. Omit the split and
 resume fields to move a whole branch. `launch_after`/`resume_after` capture input
 readiness before their anchors and submit the branch afterwards. Without a
@@ -32,7 +36,8 @@ For communication operators, register a submission/binding implementation:
 ```python
 from nnscaler import AsyncResult, register_async_op
 
-register_async_op(dispatch, submit=enqueue_dispatch, complete=bind_dispatch)
+register_async_op(dispatch, submit=enqueue_dispatch, complete=bind_dispatch,
+                  supports_backward=True, abi=1)
 ```
 
 `enqueue_dispatch(*args, **kwargs)` returns `AsyncResult(prepared, wait)`. It
@@ -45,6 +50,15 @@ during submission; the transport's controlled input edge is bound at completion.
 Such preparation can change autograd's ready-queue order. Its binding can use
 `runtime.backward.prioritize_backward` with the original input boundaries to
 keep the caller's backward submission ahead of the side branch.
+
+The registration defaults to forward submission. A backend implementing the
+backward launch protocol below declares `supports_backward=True`. A synchronous
+fallback for a scheduled backward anchor can call
+`runtime.backward.require_async_backend("backend name")` before executing.
+Increment `abi` when a backend changes the interface expected by generated
+code. Each rank records the capabilities used by its schedule and checks them
+on cache reuse and module load. `MATCH` reports incompatible registrations
+and `MOO` regenerates the schedule.
 
 By default NNScaler also guards submitted inputs and payloads until the join.
 A backend that already records **all** input/output storage on its private
@@ -66,6 +80,20 @@ The branch can resume after another async operation when it has a split.
 Exclusive local layout adapters and builtin metadata reads follow that branch;
 other producer computations do not move implicitly. Operator selection cannot
 split a module or select a recomputation region.
+
+Code generation reports how many placements each rule produced across all
+ranks. A rule absent on one pipeline stage can still match on another. A
+warning identifies a rule that produces no placement anywhere; such a rule
+leaves ordinary execution intact. Each generated
+rank file records its counts in policy order in the `nnscaler stream rule hits`
+header. Split forward chunks count as separate placements.
+
+When a selector picks discontiguous operators, the planner checks the complete
+interval crossed by the moved operators for mutations and other unsafe
+operations. The caller joins a named-stream reader before a later in-place
+write that could alias its inputs, including a write through a view. This
+conservative join also covers writes whose storage identity is unknown at
+compile time.
 
 Rules can also be supplied as JSON through `NNSCALER_MODULE_STREAMS`. Resolved
 rules and their compiler ABI are serialized in the compute configuration and
@@ -130,8 +158,9 @@ NNScaler checks this capability when configuring a rule with `recompute_prefetch
 Remove the prefetch rule to keep ordinary on-demand checkpoint replay on older builds.
 
 The phase is `forward` or `backward`. Replay keeps the original checkpoint
-operations and belongs to the same forward invocation. All prefetch rules share
-one per-device byte budget; exhausted budgets retain ordinary lazy replay.
+operations and belongs to the same forward invocation. Prefetches on each device
+share a byte counter. Each policy keeps its own fixed admission limit against
+that counter. An exhausted budget leaves saved inputs packed for ordinary lazy replay.
 `stream='default'` runs replay on the caller before installing the backend's
 result wait. Forward prefetches join before
 the segment returns; saved inputs and parameters retain their version checks.
@@ -240,9 +269,3 @@ branches or weight gradients with an async backward anchor. Replace
 `recompute_ready_on` with `recompute_prefetch_on` and
 `recompute_prefetch_phase='backward'` on the caller. Regenerate the compiled
 package after changing its module-stream rules.
-
-## DeepEP configuration
-
-`nnscaler.runtime.deepep.get_config_override(ranks, operation)` validates and
-returns optional `NNSCALER_DEEPEP_CONFIG` overrides. Backends apply the returned
-config explicitly; NNScaler does not replace methods in the installed library.

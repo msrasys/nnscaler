@@ -56,7 +56,7 @@ def complete(value, x):
     return apply_async_backward(Anchor, x, value)
 
 
-register_async_op(prefetch_anchor, submit=submit, complete=complete)
+register_async_op(prefetch_anchor, submit=submit, complete=complete, supports_backward=True)
 
 
 class Block(torch.nn.Module):

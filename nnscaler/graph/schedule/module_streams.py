@@ -50,7 +50,7 @@ class ModuleStreamRule:
     accumulate_weight_grads: bool = False
     cuda_graph: Union[bool, str] = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 44, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 45, init=False, repr=False)
 
     def __post_init__(self):
         for name in ('module', 'stream'):
@@ -182,6 +182,7 @@ class ModuleStreamRegion:
     caller_outputs: tuple = ()
     overlap_backward: bool = False
     backward_anchor: object = None
+    rule: Optional[ModuleStreamRule] = None
 
 
 def _unsafe(node):
@@ -192,23 +193,15 @@ def _unsafe(node):
         # SDPA draws dropout masks even in eval mode. Only a known zero is pure.
         dropout = node.kwargs.get('dropout_p', 0.0)
         return type(dropout) not in (int, float, bool) or dropout != 0
-    return (
-        node.kwargs.get('inplace', False)
-        or (name.endswith('_') and not name.startswith('__'))
-        or name
-        in (
-            '__setitem__',
-            'setitem',
-            'dropout',
-            'batch_norm',
-            'rand',
-            'randn',
-            'rand_like',
-            'randn_like',
-            'bernoulli',
-            'multinomial',
-        )
+    return _may_write(node) or name in (
+        'dropout', 'rand', 'randn', 'rand_like', 'randn_like', 'bernoulli', 'multinomial',
     )
+
+
+def _may_write(node):
+    name = node.signature.rsplit('.', 1)[-1]
+    return (node.kwargs.get('inplace', False) or (name.endswith('_') and not name.startswith('__'))
+            or name in ('__setitem__', 'setitem', 'batch_norm'))
 
 
 def _local_adapter(node):
@@ -245,6 +238,29 @@ def _local_container_read(node):
     return (type(value) is dict and type(key) in (str, int)) or (type(value) in (list, tuple) and type(key) is int)
 
 
+def matching_module(node, pattern):
+    """Innermost matching module in this traced invocation."""
+    return next((path for path in reversed(node.module_stack or {}) if fnmatchcase(path, pattern)), None)
+
+
+def resolve_anchor(nodes, site, path, pattern, excluded, *, include_selected, action):
+    """Find a unique anchor in the nearest enclosing invocation where it exists."""
+    stack = list(site.module_stack)
+    parents = list(reversed(stack[:stack.index(path) + int(include_selected)]))
+    if not parents or parents[-1] != '':
+        parents.append('')
+    for parent in parents:
+        call = (site.module_call_stack or {}).get(parent)
+        candidates = [node for node in nodes if node not in excluded and fnmatchcase(node.signature, pattern)
+                      and (not parent or parent in (node.module_stack or {}))
+                      and (call is None or (node.module_call_stack or {}).get(parent) == call)]
+        if candidates:
+            break
+    if len(candidates) != 1:
+        raise ValueError(f'{path}: expected one {action} anchor {pattern!r}, found {len(candidates)}')
+    return candidates[0]
+
+
 def plan_module_streams(nodes, outputs, rules):
     """Return reordered nodes, side regions and consumer joins; never mutate IR.
 
@@ -270,30 +286,19 @@ def plan_module_streams(nodes, outputs, rules):
         if rule.recompute_only or rule.weight_backward_only:
             continue
         invocations = defaultdict(list)
-        scopes = {}
         for node in nodes:
             if rule.operators is not None and not any(
                 fnmatchcase(node.signature, pattern) for pattern in rule.operators
             ):
                 continue
-            stack = list((node.module_stack or {}).keys())
-            matches = [path for path in stack if fnmatchcase(path, rule.module)]
-            if not matches:
-                continue
-            path = matches[-1]
-            calls = node.module_call_stack or {}
-            key = (path, calls.get(path))
-            invocations[key].append(node)
-            # Operator branches have no dedicated child module. Their anchor
-            # belongs to this invocation, not to an enclosing loop containing
-            # other invocations with the same operator signatures.
-            parent = (
-                path if rule.operators is not None else (stack[stack.index(path) - 1] if stack.index(path) else '')
-            )
-            scopes[key] = (parent, calls.get(parent))
+            path = matching_module(node, rule.module)
+            if path is not None:
+                key = (path, (node.module_call_stack or {}).get(path))
+                invocations[key].append(node)
 
         for invocation, branch in invocations.items():
             path, _ = invocation
+            site = branch[0]
             original_branch = set(branch)
             if any(n in selected for n in branch):
                 raise ValueError(f'Overlapping module stream rules for {path}')
@@ -338,22 +343,10 @@ def plan_module_streams(nodes, outputs, rules):
                     raise ValueError(f'No nonempty split at {rule.split_before!r} in {path}')
                 chunks = [branch[:split], branch[split:]]
 
-            parent, call = scopes[invocation]
             backward_override = None
             if rule.backward_on is not None:
-                candidates = [
-                    n
-                    for n in nodes
-                    if n not in branch
-                    and fnmatchcase(n.signature, rule.backward_on)
-                    and (not parent or parent in (n.module_stack or {}))
-                    and (call is None or (n.module_call_stack or {}).get(parent) == call)
-                ]
-                if len(candidates) != 1:
-                    raise ValueError(
-                        f'{path}: expected one backward anchor {rule.backward_on!r}, found {len(candidates)}'
-                    )
-                backward_override = candidates[0]
+                backward_override = resolve_anchor(nodes, site, path, rule.backward_on, branch_set,
+                                                   include_selected=rule.operators is not None, action='backward')
                 if backward_override.recompute is not None:
                     raise ValueError(f'{path}: backward anchor must remain outside checkpoints')
             anchors = (
@@ -365,26 +358,20 @@ def plan_module_streams(nodes, outputs, rules):
                 ready_before = None
                 backward_anchor = backward_override
                 if anchor:
-                    candidates = [
-                        n
-                        for n in nodes
-                        if n not in branch
-                        and fnmatchcase(n.signature, anchor)
-                        and (not parent or parent in (n.module_stack or {}))
-                        and (call is None or (n.module_call_stack or {}).get(parent) == call)
-                    ]
-                    if len(candidates) != 1:
-                        raise ValueError(f'{path}: expected one launch anchor {anchor!r}, found {len(candidates)}')
-                    destination = positions[candidates[0]] + int(after)
-                    ready_before = candidates[0] if after else None
+                    target = resolve_anchor(nodes, site, path, anchor, branch_set,
+                                            include_selected=rule.operators is not None, action='launch')
+                    destination = positions[target] + int(after)
+                    ready_before = target if after else None
                     if backward_override is None:
-                        backward_anchor = candidates[0] if rule.overlap_backward else None
+                        backward_anchor = target if rule.overlap_backward else None
                 # Already-available synthesized inputs need not move with the
                 # module. Preserve their original position and other users.
                 chunk = [n for n in chunk if n in original_branch or positions[n] >= destination]
                 if destination > positions[chunk[0]]:
                     raise ValueError(f'{path}: module stream launch must not move computation later')
-                begin, end = sorted((destination, positions[chunk[0]]))
+                # Noncontiguous operator selections move each node to this boundary.
+                # A later member can cross a write even when the first one does not.
+                begin, end = destination, positions[chunk[-1]]
                 barriers = [
                     n
                     for n in nodes[begin:end]
@@ -432,7 +419,7 @@ def plan_module_streams(nodes, outputs, rules):
                     region_outputs,
                     ready_before,
                     overlap_backward=rule.overlap_backward and any(obj.requires_grad for obj in region_outputs),
-                    backward_anchor=backward_anchor,
+                    backward_anchor=backward_anchor, rule=rule,
                 )
                 regions[key] = region
                 placements[destination].append(region)
@@ -489,15 +476,18 @@ def plan_module_streams(nodes, outputs, rules):
                 )
     joins = defaultdict(list)
     for region in regions.values():
-        for node in ordered:
+        for node in ordered[new_positions[region.nodes[-1]] + 1:]:
             consumer_region = owners.get(node)
-            if consumer_region is region:
+            if consumer_region is not None and consumer_region.stream == region.stream:
                 continue
-            if any(producers.get(obj) in region.nodes for obj in node.iobjs()):
-                if consumer_region is None or consumer_region.stream != region.stream:
-                    target = node if consumer_region is None else consumer_region.nodes[0]
-                    joins[target].append(region.key)
-                    break
+            consumes_output = any(producers.get(obj) in region.nodes for obj in node.iobjs())
+            # Without a proof that storage is disjoint, an in-place caller write
+            # may alias a tensor the side stream still reads (e.g. reshape(multiref(x))).
+            aliases_reader = region.stream != 'default' and isinstance(node, IRFwOperation) and _may_write(node)
+            if consumes_output or aliases_reader:
+                target = node if consumer_region is None else consumer_region.nodes[0]
+                joins[target].append(region.key)
+                break
     return ordered, regions, dict(joins)
 
 
@@ -518,59 +508,35 @@ def has_backward_path(node, targets, producers):
     return False
 
 
-def weight_rule_path(node, rule):
-    """Return the innermost matching module with a differentiable parameter use."""
-    if not rule.weight_backward_only or not any(fnmatchcase(node.signature, p) for p in rule.operators):
-        return None
-    if (not any(isinstance(v, IRTensor) and v.requires_grad for v in node.oobjs())
-            or not any(isinstance(v, IRTensor) and v.is_param() and v.requires_grad for v in node.iobjs())):
-        return None
-    return next((path for path in reversed(node.module_stack or {}) if fnmatchcase(path, rule.module)), None)
-
-
-def _weight_rules(node, rules):
-    return (rule for rule in rules if weight_rule_path(node, rule) is not None)
-
-
-def weight_gradient_stream(node, rules):
-    """Select a cooperative operator's dW stream without moving forward work."""
-    streams = {rule.stream for rule in _weight_rules(node, rules)}
-    if len(streams) > 1:
-        raise ValueError('Conflicting weight-gradient streams for an operator')
-    return next(iter(streams), None)
-
-
-def direct_weight_gradients(node, rules):
-    modes = {rule.accumulate_weight_grads for rule in _weight_rules(node, rules)}
-    if len(modes) > 1:
-        raise ValueError('Conflicting weight-gradient accumulation rules')
-    return next(iter(modes), False)
-
-
-def checkpoint_stream(nodes, rules):
-    """Select a whole checkpoint; never silently move part of a larger region."""
-    selected = None
+def checkpoint_rules(nodes, rules):
+    """Select complete checkpoint regions and check their purity once."""
+    selected = []
     named = [node for node in nodes if node.module_stack is not None]
-    for rule in normalize_module_stream_rules(rules):
+    for rule in rules:
         if not rule.recompute_only:
             continue
-        matches = [any(fnmatchcase(path, rule.module) for path in node.module_stack) for node in named]
+        matches = [matching_module(node, rule.module) is not None for node in named]
         if not any(matches):
             continue
         if not all(matches):
             raise ValueError('A recompute stream rule must cover the whole checkpoint region')
+        if selected and selected[0].stream != rule.stream:
+            raise ValueError('Conflicting recompute streams for one checkpoint')
+        if selected and rule.stream == 'default' and selected[0].recompute_saved_state != rule.recompute_saved_state:
+            raise ValueError('Caller-stream state rebuilding cannot share its checkpoint with prefetch')
+        selected.append(rule)
+    if selected:
         local_updates = _local_dict_updates(nodes)
         unsafe = [node for node in nodes if _unsafe(node) and not _local_adapter(node) and node not in local_updates]
         if unsafe:
             signatures = ', '.join(dict.fromkeys(node.signature for node in unsafe))
             raise ValueError(f'Recompute streams require pure operations and local adapters: {signatures}')
-        if selected is not None:
-            if selected.stream != rule.stream:
-                raise ValueError('Conflicting recompute streams for one checkpoint')
-            if rule.stream == 'default' and selected.recompute_saved_state != rule.recompute_saved_state:
-                raise ValueError('Caller-stream state rebuilding cannot share its checkpoint with prefetch')
-        selected = rule
-    return selected.stream if selected is not None else None
+    return tuple(selected)
+
+
+def checkpoint_stream(nodes, rules):
+    selected = checkpoint_rules(nodes, normalize_module_stream_rules(rules))
+    return selected[0].stream if selected else None
 
 
 def _local_dict_updates(nodes):

@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from collections import Counter
 from types import SimpleNamespace
 import sys
 
@@ -16,11 +17,13 @@ from nnscaler.codegen.schedule.schedule import ScheduleCodeGen
 from nnscaler.execplan import ExecutionPlan
 from nnscaler.flags import CompileFlag
 from nnscaler.graph.graph import IRGraph
+from nnscaler.graph.schedule.checkpoint_prefetch import CheckpointPlacement
 from nnscaler.graph.schedule.module_streams import checkpoint_stream
 from nnscaler.graph.segment import IRSegment
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.runtime import checkpoint_tail
+from nnscaler.runtime.stream_manifest import BackendRequirements
 
 
 class _Product(torch.autograd.Function):
@@ -84,9 +87,11 @@ def build(monkeypatch, callback, *, extra_output=False, duplicate=False, stream=
     emitter = ModuleCodeGen.__new__(ModuleCodeGen)
     FuncEmission.__init__(emitter)
     emitter.plan_ndevs = emitter.runtime_ndevs = 1
-    emitter.checkpoint_tails = checkpoint_tail.registered_checkpoint_tails()
+    emitter.backend_requirements = BackendRequirements({}, checkpoint_tail.registered_checkpoint_tails())
+    emitter.stream_rule_hits = Counter()
+    stream_plan = SimpleNamespace(weights={}, checkpoints={0: CheckpointPlacement((rule,))})
     emitter.execplan = SimpleNamespace(mark_module_streams=lambda: None)
-    lines = emitter._emit_recompute(nodes, inputs, outputs, LifeCycle(nodes, inputs, outputs), 0, prefetch=prefetch)
+    lines = emitter._emit_recompute(nodes, inputs, outputs, LifeCycle(nodes, inputs, outputs), 0, prefetch=prefetch, stream_plan=stream_plan)
     source = '\n'.join(['def run(' + ', '.join(map(emitter.tensor_name, inputs)) + '):',
                         *['    ' + line for line in lines],
                         '    return ' + emitter.tensor_name(result)])

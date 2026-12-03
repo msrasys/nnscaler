@@ -55,6 +55,7 @@ from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamZeroConfig
 from nnscaler.runtime.device import DeviceGroup
+from nnscaler.runtime.stream_manifest import verify_backend_file, verify_backend_requirements
 from nnscaler.runtime.checkpoint_broadcast import broadcast_checkpoint_tensors
 from nnscaler.runtime.gnorm import calcuate_gnorm, clip_grads
 from nnscaler.runtime.module import (
@@ -821,7 +822,14 @@ def _prepare_and_check_reusable(
                 and len(existing_output_files) == len(candidate)
                 for candidate in (compact_expected_output_files, legacy_expected_output_files)
             )
-            if is_config_match and output_files_match:
+            backend_mismatch = None
+            if is_config_match and output_files_match and compute_config.module_streams:
+                try:
+                    for rank in range(compute_config.runtime_ngpus):
+                        verify_backend_file(outdir / _GENCODE_FILE_TEMPLATE.format(rank))
+                except ValueError as exc:
+                    backend_mismatch = f'rank {rank}: {exc}'
+            if is_config_match and output_files_match and backend_mismatch is None:
                 reusable = True  # everything is matched.
             elif is_config_match \
                 and all(f.suffix != '.py'  for f in existing_output_files):
@@ -839,6 +847,8 @@ def _prepare_and_check_reusable(
                     old_config, compute_config, is_config_match,
                     existing_output_files,
                     (compact_expected_output_files, legacy_expected_output_files))
+                if backend_mismatch:
+                    details += ' ' + backend_mismatch
                 raise RuntimeError(f'Output directory {outdir} is not empty. '
                                    f'And the existing files do not match with current config. '
                                    f'{details} '
@@ -1123,7 +1133,7 @@ def _gencode(
                     attach=True
                 )
         _compact_attr_meta_files(staging_dir, compute_config.runtime_ngpus)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus)
+        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus, compute_config.module_streams)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -1151,7 +1161,9 @@ def _remove_legacy_attr_meta_files(outdir: Path) -> None:
             path.unlink(missing_ok=True)
 
 
-def _promote_codegen_outputs(staging_dir: Path, outdir: Path, runtime_ngpus: int) -> None:
+def _promote_codegen_outputs(staging_dir: Path, outdir: Path, runtime_ngpus: int, stream_rules=()) -> None:
+    ModuleCodeGen.report_stream_rule_hits(
+        (staging_dir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(runtime_ngpus)), stream_rules)
     for rank in range(runtime_ngpus):
         filename = _GENCODE_FILE_TEMPLATE.format(rank)
         os.replace(staging_dir / filename, outdir / filename)
@@ -1350,7 +1362,7 @@ def _gencode_in_subprocesses(
         variants = compact_worker_metadata(staging_dir, rank_ranges, compute_config.runtime_ngpus)
         logger.info('Compacted %d worker metadata bundles covering %d ranks into %d unique variants in %.2f seconds',
                     len(rank_ranges), compute_config.runtime_ngpus, variants, time.monotonic() - metadata_started)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus)
+        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus, compute_config.module_streams)
         logger.info(
             'Multi-process codegen completed %d ranks with %d workers in %.2f seconds',
             compute_config.runtime_ngpus,
@@ -1394,9 +1406,14 @@ def _load_parallel_module_class(
     """
     rank = torch.distributed.get_rank() if rank is None else rank
     namespace, _ = _prepare_namespace(gen_savedir, module_class, instance_name)
-    gen_imported = importlib.import_module(
-        f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
-    )
+    module_name = f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
+    already_loaded = module_name in sys.modules
+    gen_imported = importlib.import_module(module_name)
+    if already_loaded:
+        # Python does not rerun an already imported rank's top-level check.
+        required = getattr(gen_imported, 'stream_backend_requirements', None)
+        if required is not None:
+            verify_backend_requirements(required)
     parallel_module_class = gen_imported.GenModel
     # rewrite class name and module name
     parallel_module_class.__name__ = module_class.__name__

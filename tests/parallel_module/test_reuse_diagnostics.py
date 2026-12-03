@@ -179,3 +179,25 @@ def test_graph_reuse_preserves_trace_for_relocated_vision_checkpoint(tmp_path):
         tmp_path, Model, current, 'test', ReuseType.GRAPH) == (folder, False)
     assert graph_file.read_bytes() == b'saved trace'
     assert not (folder / 'gencode0.py').exists()
+
+
+def test_saved_tail_manifest_detects_added_extension_and_changed_abi(monkeypatch, tmp_path):
+    from nnscaler.runtime import checkpoint_tail
+    from nnscaler.runtime.stream_manifest import BackendRequirements, verify_backend_file
+
+    key = ('backend.producer', 'backend.consumer')
+    manifest = BackendRequirements({}, {})
+    assert manifest.checkpoint_tail(key) is None
+    path = tmp_path / 'gencode0.py'
+    path.write_text(manifest.header() + '\n')
+    verify_backend_file(path)
+    monkeypatch.setitem(checkpoint_tail._tails, key, (0, lambda *args: False, 2))
+    with pytest.raises(ValueError, match='checkpoint tail'):
+        verify_backend_file(path)
+    manifest = BackendRequirements({}, checkpoint_tail.registered_checkpoint_tails())
+    assert manifest.checkpoint_tail(key) == 0
+    path.write_text(manifest.header() + '\n')
+    verify_backend_file(path)
+    monkeypatch.setitem(checkpoint_tail._tails, key, (0, lambda *args: False, 3))
+    with pytest.raises(ValueError, match='checkpoint tail'):
+        verify_backend_file(path)

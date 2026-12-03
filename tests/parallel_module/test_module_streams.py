@@ -906,3 +906,69 @@ def test_internal_stream_operator_scheduled_lifetimes(tmp_path, workers, checkpo
         assert f'use_multi_streams = {matched}' in code
         assert f'track_stream={matched}' in code
         assert 'with nnscaler.runtime.stream.ModuleStreams()' not in code
+
+
+@replace_all_device_with('cpu', force=True)
+def test_noncontiguous_selected_operators_cannot_cross_view_mutation(tmp_path):
+    class Side(torch.nn.Module):
+        def forward(self, x):
+            y = x.clone()
+            anchor = dispatch_anchor(y)
+            first = torch.cos(y)
+            changed = torch.nn.functional.relu(y.reshape(2, 4), inplace=True)
+            last = torch.tanh(y)
+            return anchor + first + changed + last
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.side = Side()
+            self.out = torch.nn.Linear(4, 1, bias=False)
+
+        def forward(self, x):
+            return self.out(self.side(x))
+
+    rule = ModuleStreamRule('side', stream='aux', operators=('torch.cos', 'torch.tanh'),
+                            launch_after='*.dispatch_anchor')
+    with pytest.raises(RuntimeError, match='Code generation failed') as exc:
+        parallelize(Model(), {'x': torch.randn(2, 4)}, 'dp', ComputeConfig(1, 1, module_streams=(rule,)),
+                    gen_savedir=tmp_path, load_module=False)
+    assert 'cannot move a module across a mutation' in str(exc.value.__cause__)
+
+
+@replace_all_device_with('cpu', force=True)
+def test_named_reader_joins_before_caller_mutates_input_alias(tmp_path):
+    class Side(torch.nn.Module):
+        def forward(self, x):
+            return torch.sin(x)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.side = Side()
+            self.out = torch.nn.Linear(4, 1, bias=False)
+
+        def forward(self, x):
+            y = x.clone()
+            side = self.side(y)
+            changed = torch.nn.functional.relu(y.reshape(2, 4), inplace=True)
+            return self.out(side + changed)
+
+    rule = ModuleStreamRule('side', stream='aux')
+    parallelize(Model(), {'x': torch.randn(2, 4)}, 'dp', ComputeConfig(1, 1, module_streams=(rule,)),
+                gen_savedir=tmp_path, load_module=False)
+    source = next(tmp_path.rglob('gencode0.py')).read_text()
+    body = '\n'.join(line for line in source.splitlines() if not line.lstrip().startswith('#'))
+    assert body.index('= torch.sin(') < body.index('_module_streams.join(') < body.index('= torch.nn.functional.relu(')
+
+
+def test_reports_only_globally_missing_placements(tmp_path, caplog):
+    from nnscaler.codegen.module.module import ModuleCodeGen
+
+    rules = (ModuleStreamRule('side'), ModuleStreamRule('typo'))
+    files = [tmp_path/'rank0.py', tmp_path/'rank1.py']
+    files[0].write_text('# nnscaler stream rule hits: [0, 0]\n')
+    files[1].write_text('# another manifest\n# nnscaler stream rule hits: [3, 0]\n')
+    ModuleCodeGen.report_stream_rule_hits(files, rules)
+    missing = [r.message for r in caplog.records if 'no placement on any rank' in r.message]
+    assert len(missing) == 1 and 'typo' in missing[0]

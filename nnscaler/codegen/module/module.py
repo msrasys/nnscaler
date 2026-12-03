@@ -5,6 +5,8 @@ from typing import List, Optional, Tuple, Dict, Any, Literal, Set, BinaryIO, Uni
 from os import PathLike
 import more_itertools
 import logging
+from collections import Counter
+import json
 import copy
 import torch
 import numpy as np
@@ -33,9 +35,10 @@ from nnscaler.codegen.syntax.blocks import ClassBlock, ForBlock, FunctionBlock, 
 from nnscaler.codegen.emit import FuncEmission
 from nnscaler.codegen.module.autograd import AutogradAdapterCodeGen
 from nnscaler.codegen.lifecycle import LifeCycle
-from nnscaler.graph.schedule.module_streams import checkpoint_stream, weight_gradient_stream, direct_weight_gradients
+from nnscaler.graph.schedule.stream_plan import SegmentStreamPlan
 from nnscaler.codegen.module.stream import emit_module_streams
 from nnscaler.runtime.async_op import registered_async_ops
+from nnscaler.runtime.stream_manifest import BackendRequirements
 from nnscaler.runtime.checkpoint_tail import registered_checkpoint_tails
 from nnscaler.codegen.module.checkpoint_tail import emit_checkpoint_tail
 
@@ -45,6 +48,7 @@ from nnscaler import __version__ as runtime_version
 
 
 _logger = logging.getLogger(__name__)
+_STREAM_HITS_HEADER = '# nnscaler stream rule hits: '
 
 
 class ModuleCodeGen(FuncEmission):
@@ -115,7 +119,7 @@ class ModuleCodeGen(FuncEmission):
         self.execplan: ExecutionPlan = execplan
         # Only names are needed in codegen workers. Runtime implementations
         # are registered when the generated module imports each operator.
-        self.async_op_signatures = frozenset(registered_async_ops())
+        self.async_op_capabilities = registered_async_ops()
         self.checkpoint_tails = registered_checkpoint_tails()
         if any(fnmatchcase(node.signature, pattern)
                for node in execplan.graph.select(ntype=IRFwOperation)
@@ -579,6 +583,8 @@ class ModuleCodeGen(FuncEmission):
         Returns:
             generated code
         """
+        self.backend_requirements = BackendRequirements(self.async_op_capabilities, self.checkpoint_tails)
+        self.stream_rule_hits = Counter()
         gencode = copy.copy(self.init_code)
         node_args: List[List[str]] = list()
         gen_nodes: List[IRCell] = list()
@@ -795,6 +801,13 @@ class ModuleCodeGen(FuncEmission):
                         fb.insert_body(f'raise NotImplementedError("{msg}")')
                     cb.insert_body(fb.code)
 
+        manifest = self.backend_requirements.header()
+        if manifest:
+            gencode.insert(0, manifest)
+            gencode.append(self.backend_requirements.load_check())
+        if CompileFlag.module_streams:
+            counts = [self.stream_rule_hits[r] for r in CompileFlag.module_streams]
+            gencode.insert(1 if manifest else 0, _STREAM_HITS_HEADER + json.dumps(counts))
         gencode += cb.code
         gencode += ['']
 
@@ -807,6 +820,31 @@ class ModuleCodeGen(FuncEmission):
         # clear used buffer
         self.clear()
         return code
+
+    @staticmethod
+    def report_stream_rule_hits(rank_files, rules):
+        """Aggregate emitted placements after all codegen workers finish."""
+        if not rules:
+            return
+        rank_hits = []
+        for path in rank_files:
+            with path.open() as stream:
+                # The optional backend requirements manifest precedes this header.
+                line = stream.readline()
+                if not line.startswith(_STREAM_HITS_HEADER):
+                    line = stream.readline()
+            if not line.startswith(_STREAM_HITS_HEADER):
+                raise RuntimeError(f'Missing module stream rule hit counts in {path.name}')
+            counts = json.loads(line[len(_STREAM_HITS_HEADER):])
+            if len(counts) != len(rules):
+                raise RuntimeError(f'Invalid module stream rule hit counts in {path.name}')
+            rank_hits.append(counts)
+        for rule, counts in zip(rules, zip(*rank_hits)):
+            if any(counts):
+                _logger.info('Module stream rule %s: %d emitted placements across %d ranks',
+                             rule, sum(counts), sum(count > 0 for count in counts))
+            else:
+                _logger.warning('Module stream rule produced no placement on any rank: %s', rule)
 
     def _generate_forward(self, node, forward_args):
         # the orignal names of inputs
@@ -1066,11 +1104,13 @@ class ModuleCodeGen(FuncEmission):
         - NONE
         """
         if CompileFlag.module_streams:
-            return emit_module_streams(self, segment, runtime_devid)
+            plan = SegmentStreamPlan.resolve(segment, CompileFlag.module_streams, self.backend_requirements)
+            self.stream_rule_hits.update(plan.hits)
+            return emit_module_streams(self, segment, runtime_devid, plan)
         return self._emit_segment_nodes(segment, list(segment.nodes()), runtime_devid)
 
     def _emit_segment_nodes(self, segment, nodes, runtime_devid, lifetime=None, *, release_unused=True,
-                            weight_regions=None, checkpoint_prefetch=None):
+                            weight_regions=None, checkpoint_prefetch=None, stream_plan=None):
         """Emit ordinary nodes/checkpoints with a caller-provided lifetime plan."""
         lifetime = lifetime or LifeCycle(nodes, segment.inputs(), segment.outputs())
         rc_groups: List[List[IRCell]] = list(
@@ -1085,14 +1125,14 @@ class ModuleCodeGen(FuncEmission):
             assert len(rc_group) > 0
             gid: Optional[int] = rc_group[0].recompute
             if gid is None:
-                codes += self._emit_nodes(rc_group, lifetime, runtime_devid, weight_regions=weight_regions)
+                codes += self._emit_nodes(rc_group, lifetime, runtime_devid, weight_regions=weight_regions, stream_plan=stream_plan)
             else:
                 # get recompute excution code
                 rc_segment = segment.create_segment(rc_group)
                 rc_codes = self._emit_recompute(rc_group,
                     rc_segment.inputs(), rc_segment.outputs(), lifetime, runtime_devid,
                     weight_regions=weight_regions,
-                    prefetch=(checkpoint_prefetch or {}).get(gid))
+                    prefetch=(checkpoint_prefetch or {}).get(gid), stream_plan=stream_plan)
                 codes += rc_codes
                 # release input tensors after exiting a RC group:
                 last_node = rc_group[-1]
@@ -1107,7 +1147,53 @@ class ModuleCodeGen(FuncEmission):
 
         return codes
 
-    def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int, *, weight_regions=None) -> List[str]:
+    @staticmethod
+    def _node_context(node: IRCell):
+        # Consider to emit torch.no_grad and torch.autocast context manager.
+        #
+        # There have two kinds of return values:
+        #     1. str, "", an empty str means there is no need to add context manager, current node is under default context.
+        #     2. str, "with xxx as yyy, aaa as bbb:", current node is under a specific context, need to add context manager.
+        assert node.op_context is not None
+        grad_mode = GradMode(**node.op_context["grad_mode"])
+        autocast_info = AutocastInfo(**node.op_context["autocast_info"])
+        if grad_mode.grad_mode and autocast_info.nesting == 0:
+            return ""
+        else:
+            ctx_managers = []
+            if grad_mode.inference_mode:
+                ctx_managers.append("torch.inference_mode()")
+            elif grad_mode.no_grad_mode:
+                ctx_managers.append("torch.no_grad()")
+
+            # NOTE: assume all tensor on cuda device, just care about cuda autocast now
+            if autocast_info.nesting > 0:
+                ctx_managers.append(f"torch.autocast(device_type='cuda', dtype={autocast_info.cuda_dtype!r}, enabled={autocast_info.cuda_enabled!r}, cache_enabled={autocast_info.cache_enabled!r})")
+            else:
+                assert autocast_info.nesting == 0, f'get autocast nesting state: {autocast_info.nesting}'
+            code = "with " + ", ".join(ctx_managers) + ":"
+            return code
+
+    @staticmethod
+    def _under_context(ctx_code, codes):
+        if ctx_code != "" and codes:
+            with Block(ctx_code) as cblock:
+                cblock.insert_body(codes)
+            # [''] to make a new line, make the generated code pretty
+            return [''] + cblock.code + ['']
+        else:
+            return codes
+
+    def _emit_async_node(self, node, pending, runtime_devid, lifetime):
+        submit, complete = self._fnode_parts(node, runtime_devid, self.plan_ndevs, self.runtime_ndevs,
+                                             'self.', pending=pending)
+        unused = lifetime.release_tensors_after_node(node)
+        if unused:
+            complete.append(self.emit_release(unused))
+        context = self._node_context(node) if node.op_context is not None else ''
+        return self._under_context(context, submit), self._under_context(context, complete)
+
+    def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int, *, weight_regions=None, stream_plan=None) -> List[str]:
         """
         Emit code to invoke operations and adapter,
         e.g. (the lines are split into `List[str]`)
@@ -1130,32 +1216,6 @@ class ModuleCodeGen(FuncEmission):
                 # otherwise the node is created by nnscaler.
                 return False
 
-        def emit_context_manager(node: IRCell):
-            # Consider to emit torch.no_grad and torch.autocast context manager.
-            #
-            # There have two kinds of return values:
-            #     1. str, "", an empty str means there is no need to add context manager, current node is under default context.
-            #     2. str, "with xxx as yyy, aaa as bbb:", current node is under a specific context, need to add context manager.
-            assert node.op_context is not None
-            grad_mode = GradMode(**node.op_context["grad_mode"])
-            autocast_info = AutocastInfo(**node.op_context["autocast_info"])
-            if grad_mode.grad_mode and autocast_info.nesting == 0:
-                return ""
-            else:
-                ctx_managers = []
-                if grad_mode.inference_mode:
-                    ctx_managers.append("torch.inference_mode()")
-                elif grad_mode.no_grad_mode:
-                    ctx_managers.append("torch.no_grad()")
-
-                # NOTE: assume all tensor on cuda device, just care about cuda autocast now
-                if autocast_info.nesting > 0:
-                    ctx_managers.append(f"torch.autocast(device_type='cuda', dtype={autocast_info.cuda_dtype!r}, enabled={autocast_info.cuda_enabled!r}, cache_enabled={autocast_info.cache_enabled!r})")
-                else:
-                    assert autocast_info.nesting == 0, f'get autocast nesting state: {autocast_info.nesting}'
-                code = "with " + ", ".join(ctx_managers) + ":"
-                return code
-
         def emit_node(node, node_idx):
             node_code = []
             # execute
@@ -1172,8 +1232,8 @@ class ModuleCodeGen(FuncEmission):
                     node.kwargs['clone_level'] = 1
 
                 code = self.emit_fnode(node, runtime_devid=runtime_devid, plan_ndevs=self.plan_ndevs, runtime_ndevs=self.runtime_ndevs, prefix_attr='self.')
-                weight_stream = weight_gradient_stream(node, CompileFlag.module_streams)
-                if weight_stream:
+                placement = stream_plan.weights.get(node) if stream_plan else None
+                if placement:
                     parameters = list(dict.fromkeys(
                         self.tensor_name(t, prefix_attr='self.') for t in node.iobjs()
                         if isinstance(t, IRTensor) and t.is_param() and t.requires_grad
@@ -1181,9 +1241,9 @@ class ModuleCodeGen(FuncEmission):
                     if parameters:
                         self.execplan.mark_module_streams()
                         region = (weight_regions or {}).get(node)
-                        direct = direct_weight_gradients(node, CompileFlag.module_streams)
+                        direct = placement.direct
                         scope = (f'{region}.operator()' if region else
-                                 f'nnscaler.WeightGradientAccumulator({weight_stream!r}, ({", ".join(parameters)}, ), '
+                                 f'nnscaler.WeightGradientAccumulator({placement.stream!r}, ({", ".join(parameters)}, ), '
                                  f'direct_parameter_grads={direct!r})')
                         with Block(f'with {scope}:') as block:
                             block.insert_body(code)
@@ -1242,23 +1302,14 @@ class ModuleCodeGen(FuncEmission):
                 node_code.append(self.emit_release(tensors_to_del))
             return node_code
 
-        def insert_codes_under_ctx(ctx_code, codes):
-            if ctx_code != "" and codes:
-                with Block(ctx_code) as cblock:
-                    cblock.insert_body(codes)
-                # [''] to make a new line, make the generated code pretty
-                return [''] + cblock.code + ['']
-            else:
-                return codes
-
         node_codes = []
         current_context_manager_code = ""
         current_codes = []
         for node_idx, node in enumerate(nodes):
             if has_op_context_info(node):
-                new_context_manager_code = emit_context_manager(node)
+                new_context_manager_code = self._node_context(node)
                 if current_context_manager_code != new_context_manager_code:
-                    node_codes += insert_codes_under_ctx(current_context_manager_code, current_codes)
+                    node_codes += self._under_context(current_context_manager_code, current_codes)
                     current_codes = emit_node(node, node_idx)
                     current_context_manager_code = new_context_manager_code
                 else:
@@ -1315,16 +1366,16 @@ class ModuleCodeGen(FuncEmission):
                 # For torch.no_grad and torch.inference_mode, the overhead is not significant, so we can ignore it.
                 #
                 # TODO: all inserted nodes should have its op context field.
-                node_codes += insert_codes_under_ctx(current_context_manager_code, current_codes)
+                node_codes += self._under_context(current_context_manager_code, current_codes)
                 node_codes += emit_node(node, node_idx)
                 current_codes = []
-        node_codes += insert_codes_under_ctx(current_context_manager_code, current_codes)
+        node_codes += self._under_context(current_context_manager_code, current_codes)
 
         return node_codes
 
     def _emit_recompute(self, nodes: Tuple[IRCell], inputs: List[IRSubTensor], outputs: List[IRSubTensor],
                         lifecycle: LifeCycle, runtime_devid: int, *, weight_regions=None,
-                        prefetch=None) -> List[str]:
+                        prefetch=None, stream_plan=None) -> List[str]:
         """
         Emit code to define a Python function for Recomputing and invoke it
         e.g. (the lines are split into `List[str]`)
@@ -1364,7 +1415,16 @@ class ModuleCodeGen(FuncEmission):
         # that the variable is not defined (because it has been 'del'-ed).
 
         captures = list(dict.fromkeys(weight_regions[node] for node in nodes if node in (weight_regions or {})))
-        tail = emit_checkpoint_tail(self, nodes, outputs)
+        placement = stream_plan.checkpoints.get(nodes[0].recompute) if stream_plan else None
+        tail = None
+        stream = None
+        if placement is not None:
+            stream = placement.rules[0].stream
+            if any(rule.recompute_saved_state for rule in placement.rules):
+                tail = emit_checkpoint_tail(self, nodes, outputs)
+            for rule in placement.rules:
+                if rule.stream != 'default' or rule.recompute_prefetch_on or (rule.recompute_saved_state and tail):
+                    self.stream_rule_hits[rule] += 1
         # Explicit arguments keep each invocation's region alive through replay.
         arguments = input_names + captures + (['*, _rebuilding'] if tail else [])
         with FunctionBlock('recompute', arguments, False) as fb:
@@ -1379,13 +1439,12 @@ class ModuleCodeGen(FuncEmission):
             # for ncode in ModuleCodeGen._emit_nodes(nodes, lifecycle):
             #     fb.insert_body(ncode)
             if tail:
-                fb.insert_body(self._emit_nodes(nodes[:-2], lifecycle, runtime_devid, weight_regions=weight_regions))
+                fb.insert_body(self._emit_nodes(nodes[:-2], lifecycle, runtime_devid, weight_regions=weight_regions, stream_plan=stream_plan))
                 fb.insert_body(tail)
             fb.insert_body(self._emit_nodes(nodes[-2:] if tail else nodes, lifecycle, runtime_devid,
-                                           weight_regions=weight_regions))
+                                           weight_regions=weight_regions, stream_plan=stream_plan))
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
-        stream = checkpoint_stream(nodes, CompileFlag.module_streams)
         context = ''
         if stream is not None and (stream != 'default' or prefetch is not None):
             self.execplan.mark_module_streams()

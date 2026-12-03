@@ -10,6 +10,7 @@ import torch
 from nnscaler import AsyncResult, ComputeConfig, ModuleStreamRule, parallelize, register_async_op, register_op
 from nnscaler.parallel import _load_parallel_module_class
 from nnscaler.runtime.async_op import PendingOp
+from nnscaler.runtime.backward import apply_async_backward, capture_async_backward, finish_async_backward
 from ..utils import new_empty, replace_all_device_with
 from .test_module_streams import Branch, SerialStreams, auxiliary_statistics
 
@@ -18,12 +19,15 @@ class PreparedSin(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, value):
         ctx.save_for_backward(x)
+        ctx.point = capture_async_backward()
         return value
 
     @staticmethod
     def backward(ctx, grad):
         x, = ctx.saved_tensors
-        return grad * x.cos(), None
+        if ctx.point is not None:
+            ctx.point.record_ready()
+        return finish_async_backward(ctx.point, lambda: None, (grad * x.cos(), None))
 
 
 @register_op('a b -> a b')
@@ -38,10 +42,10 @@ def submit_sin(x):
 
 
 def complete_sin(value, x):
-    return PreparedSin.apply(x, value)
+    return apply_async_backward(PreparedSin, x, value)
 
 
-register_async_op(submitted_sin, submit=submit_sin, complete=complete_sin)
+register_async_op(submitted_sin, submit=submit_sin, complete=complete_sin, supports_backward=True)
 
 
 class AsyncModel(torch.nn.Module):
@@ -267,3 +271,55 @@ def test_generated_async_binding_cuda_with_live_forwards(tmp_path):
         nnscaler.uninit()
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+@replace_all_device_with('cpu', force=True)
+def test_backward_window_rejects_forward_only_backend_at_codegen(tmp_path, monkeypatch):
+    from nnscaler.runtime.async_op import _operators
+    monkeypatch.setitem(_operators, f'{submitted_sin.__module__}.{submitted_sin.__name__}', (False, 1))
+    rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin',
+                            overlap_backward=True, backward_on='*.submitted_sin')
+    with pytest.raises(RuntimeError, match='Code generation failed') as error:
+        parallelize(AsyncModel(), {'x': torch.randn(4, 8, requires_grad=True)}, 'dp',
+                    ComputeConfig(1, 1, module_streams=(rule,)), gen_savedir=tmp_path, load_module=False)
+    assert 'supports_backward=True' in str(error.value.__cause__)
+
+
+@replace_all_device_with('cpu', force=True)
+def test_cached_backend_checks_only_required_abi_and_phases(tmp_path, monkeypatch):
+    from nnscaler.parallel import ReuseType
+    from nnscaler.runtime.async_op import _operators
+
+    signature = f'{submitted_sin.__module__}.{submitted_sin.__name__}'
+    rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin')
+    config = ComputeConfig(1, 1, module_streams=(rule,))
+    model = AsyncModel()
+    kwargs = dict(gen_savedir=tmp_path, instance_name='backend_manifest', load_module=False)
+
+    def generate(reuse):
+        parallelize(model, {'x': torch.ones(4, 8)}, 'dp', config, reuse=reuse, **kwargs)
+
+    generate(ReuseType.OVERRIDE)
+    path, = tmp_path.rglob('gencode0.py')
+    old = path.read_bytes()
+    monkeypatch.setitem(_operators, signature, (False, 1))
+    generate(ReuseType.MATCH)
+    assert path.read_bytes() == old  # The backward capability is unused.
+
+    monkeypatch.setitem(_operators, signature, (True, 2))
+    with pytest.raises(RuntimeError, match='Code generation failed') as exc:
+        generate(ReuseType.MATCH)
+    assert 'registered backend' in str(exc.value.__cause__)
+    generate(ReuseType.MOO)
+    assert path.read_bytes() != old
+    def load():
+        return _load_parallel_module_class(AsyncModel, gen_savedir=tmp_path, instance_name='backend_manifest', rank=0)
+
+    monkeypatch.delitem(_operators, signature)
+    with pytest.raises(ValueError, match='registered backend'):
+        load()
+    monkeypatch.setitem(_operators, signature, (False, 2))
+    load()
+    monkeypatch.delitem(_operators, signature)
+    with pytest.raises(ValueError, match='registered backend'):
+        load()  # importlib has already cached the module.

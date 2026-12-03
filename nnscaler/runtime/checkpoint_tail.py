@@ -12,7 +12,7 @@ from torch.utils.checkpoint import checkpoint
 _tails = {}
 
 
-def register_checkpoint_tail(producer, consumer, *, input_index=0, rebuild):
+def register_checkpoint_tail(producer, consumer, *, input_index=0, rebuild, abi=1):
     """Register a saved-state implementation for the terminal edge A -> B.
 
     rebuild(a_args, a_kwargs, b_args, b_kwargs) receives None at B's positional
@@ -21,21 +21,24 @@ def register_checkpoint_tail(producer, consumer, *, input_index=0, rebuild):
     same values, and return True. A callback can decline an unsupported input
     by returning False *before* doing work or saving anything. The usual pair
     then executes. Both operators must be pure and use ordinary call emission.
+    Bump abi when the saved-state interface expected by generated code changes.
     """
     if not all(callable(fn) for fn in (producer, consumer, rebuild)):
         raise TypeError('Checkpoint tail operators and rebuild must be callable')
     if type(input_index) is not int or input_index < 0:
         raise ValueError('input_index must be a nonnegative positional argument index')
+    if type(abi) is not int or abi < 1:
+        raise ValueError('Checkpoint tail abi must be a positive integer')
     key = tuple(f'{op.__module__}.{op.__name__}' for op in (producer, consumer))
     existing = _tails.get(key)
-    if existing is not None and existing != (input_index, rebuild):
+    if existing is not None and existing != (input_index, rebuild, abi):
         raise ValueError(f'Checkpoint tail already registered for {key}')
-    _tails[key] = (input_index, rebuild)
+    _tails[key] = (input_index, rebuild, abi)
 
 
 def registered_checkpoint_tails():
     # Codegen workers only need the IR signatures and the proven edge.
-    return {key: value[0] for key, value in _tails.items()}
+    return {key: (index, abi) for key, (index, _, abi) in _tails.items()}
 
 
 def rebuild(key, index, producer_args, producer_kwargs, consumer_args, consumer_kwargs):
