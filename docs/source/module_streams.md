@@ -201,11 +201,12 @@ and explicit scheduler streams keep the conservative executor protection.
 
 ## Cooperative weight gradients
 
-Cooperative operators can also be selected by the compiler:
+A weight-gradient rule can select a single operator within the same module
+whose checkpoint is selected for replay.
 
 ```python
 ModuleStreamRule(
-    '*.expert.compute', operators='*.expert_ffn',
+    '*.expert', operators='*.expert_ffn',
     stream='default', weight_backward_only=True, backward_on='*.dispatch',
 )
 ```
