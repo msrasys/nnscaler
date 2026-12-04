@@ -763,6 +763,16 @@ class ValueTrack:
     # None means unknown
     sym_expr: Optional[Any] = field(default=None, repr=False)
 
+    @property
+    def is_provable_constant(self) -> bool:
+        """Whether this track is proved constant with no dependencies (`is_constant and deps == []`).
+
+        A freshly created output track defaults to `is_constant=True, deps=None` before `ValueTracker`
+        resolves it, so `is_constant` alone does not distinguish a root constant (static input dim,
+        parameter/buffer dim, or numeric annotation) from an unresolved default.
+        """
+        return self.is_constant and self.deps == []
+
     def with_no_dep(self) -> 'ValueTrack':
         """
         Initialize this ValueTrack with no dependencies.

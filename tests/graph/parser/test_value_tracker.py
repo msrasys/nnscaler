@@ -1062,8 +1062,8 @@ def test_static_through_non_shape_objects():
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(MyModule(), {'x': mark_dynamic(torch.randn(4, 6, 8), [0])},
                                  attr_savedir=tempdir, constant_folding=False)
-    getitem = [n for n in ir_graph.nodes() if n.signature == '_operator.getitem'][0]
-    assert not getitem.output(0).dim_tracks[0].is_constant
+    aminmax = [n for n in ir_graph.nodes() if n.signature == 'torch.aminmax'][0]
+    assert not aminmax.output(0)[0].dim_tracks[0].is_constant
 
 
 @replace_all_device_with('cpu')

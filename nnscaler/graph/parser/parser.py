@@ -328,13 +328,10 @@ class FxModuleParser:
                     _logger.warning(warning_msg)
                     is_constant = False
                 output = self.frame.get_var(node.name)
-                if not isinstance(output, IRObject):
-                    # avoid nested IRObject
-                    output = IRObject(name=node.name, value=output, is_constant=is_constant)
-                elif not isinstance(output, IRTensor):
-                    # make sure is_constant is set correctly
-                    # IRTensor is always non-constant
-                    output.is_constant = is_constant
+                for obj in IR.get_objects(output):
+                    if IR.is_object(obj):
+                        # make sure is_constant is set correctly; IRTensor is always non-constant
+                        obj.is_constant = is_constant
                 ir_node = IRPyFunc(fsig, input_vals, [output], **kwargs)
 
         if not isinstance(ir_node, IRCell):
@@ -661,7 +658,7 @@ class FxModuleParser:
         # note: some python operations like torch.Tensor.size() doesn't return
         # an IRTensor, thus cannot be considered as a pytorch autograd operator.
         return signature.startswith('torch.') and \
-               isinstance(self.frame.get_var(node.name), IRFullTensor)
+               IR.contains_object(self.frame.get_var(node.name), lambda o: isinstance(o, IRFullTensor))
 
     @classmethod
     def _is_custom_autograd_op(cls, node: torch.fx.Node) -> bool:
