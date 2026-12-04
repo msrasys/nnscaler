@@ -40,4 +40,4 @@ Download the [synthetic trace](traces/checkpoint-restoration.json.gz) and open i
 | `14af32ce` | Replay finished reading the sentinel 101.743 ms before the restore write began. | −152 |
 | `18a10d36` | Replay began reading 0.992 µs after the restore write completed. | 24 |
 
-For `(2*x).square()` at `x = 3`, the derivative is 24. Select the fixed `cudaEventRecord` and `cudaStreamWaitEvent` slices carrying event ID 12, instance 3, to inspect the new caller-to-replay dependency. The trace retains 12 actual GPU kernels, four device copies, 28 CUDA API calls and eight synthetic ranges. The delay reproduces the race and is not a training-performance measurement.
+For `(2*x).square()` at `x = 3`, the derivative is 24. Select the fixed `cudaEventRecordWithFlags` and `cudaStreamWaitEvent` slices carrying event ID 12, instance 3, to inspect the new caller-to-replay dependency. The trace retains 12 actual GPU kernels, four device copies, 28 CUDA API calls and eight synthetic ranges. The delay reproduces the race and is not a training-performance measurement.
