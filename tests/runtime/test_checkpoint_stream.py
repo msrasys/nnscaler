@@ -77,6 +77,31 @@ def test_named_checkpoint_rejects_retired_backward_ready():
 
 
 @requires_cuda
+def test_recompute_waits_for_inputs_restored_by_outer_hooks():
+    x = torch.full((4096,), 3., device='cuda', requires_grad=True)
+    restored = torch.full_like(x, -19.)
+    replay = _get_module_stream(x.device, 'checkpoint_restore')
+    replay.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(replay):
+        warm = (x.detach() * 2).square()
+    torch.cuda.synchronize()
+    del warm
+
+    def unpack(packed):
+        if not packed.is_cuda:  # PyTorch's checkpoint input saver also packs a dummy.
+            return packed
+        torch.cuda._sleep(200_000_000)
+        restored.copy_(packed)
+        return restored
+
+    with torch.autograd.graph.saved_tensors_hooks(torch.Tensor.detach, unpack):
+        result = checkpoint(lambda value: (value * 2).square(), x, use_reentrant=False,
+                            context_fn=lambda: contexts('checkpoint_restore', (x,)))
+    result.sum().backward()
+    torch.testing.assert_close(x.grad, torch.full_like(x, 24.), rtol=0, atol=0)
+
+
+@requires_cuda
 def test_recompute_overlaps_pending_gradient_and_preserves_gradients():
     torch.manual_seed(7)
     x = torch.randn(16, 16, device='cuda', requires_grad=True)

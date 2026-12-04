@@ -8,6 +8,7 @@ import torch
 
 from nnscaler import ModuleStreamRule
 from nnscaler.graph.function.pyfunc import IRPyFunc
+from nnscaler.graph.schedule.checkpoint_prefetch import plan_checkpoints
 from nnscaler.graph.schedule.module_streams import checkpoint_stream
 from nnscaler.ir.cten import IRObject
 from nnscaler.ir.tensor import IRFullTensor
@@ -25,6 +26,16 @@ def update(target, key='key', value=1):
 
 
 RULE = ModuleStreamRule('block', stream='recompute', recompute_only=True)
+
+
+@pytest.mark.parametrize('prefetch_first', [False, True])
+def test_prefetch_and_ordinary_replay_must_share_a_stream(prefetch_first):
+    prefetch = ModuleStreamRule('block', stream='default', recompute_only=True,
+                                recompute_prefetch_on='dispatch')
+    node = operation('torch.cos', [], IRObject('out', value=None))
+    node.recompute = 0
+    with pytest.raises(ValueError, match='Conflicting recompute streams'):
+        plan_checkpoints([node], [prefetch, RULE] if prefetch_first else [RULE, prefetch])
 
 
 def test_fresh_checkpoint_kwargs_can_be_updated_repeatedly():

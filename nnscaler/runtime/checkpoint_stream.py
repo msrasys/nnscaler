@@ -3,9 +3,9 @@
 
 """Run checkpoint recomputation without waiting for the incoming gradient.
 
-The original forward's completion event protects saved inputs. Every backward
-stream consuming a reconstructed saved tensor joins the replay and protects the
-tensor's storage, including consumers other than the one that triggered replay.
+The original forward's completion event protects unchanged inputs. Replay also
+waits for the caller when outer saved-tensor hooks can restore the inputs.
+Every backward stream consuming a reconstructed tensor joins the replay.
 """
 
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -45,6 +45,13 @@ def _tensors(value):
             yield from _tensors(item)
 
 
+def _saved_tensor_hooks():
+    top = getattr(torch._C._autograd, '_top_saved_tensors_default_hooks', None)
+    if top is None:
+        raise RuntimeError('Checkpoint streams require PyTorch saved-tensor hook inspection support')
+    return top(False)
+
+
 class _Forward:
     def __init__(self, state):
         self.state = state
@@ -52,8 +59,7 @@ class _Forward:
 
     def __enter__(self):
         self.state.forward_stream = torch.cuda.current_stream(self.state.device)
-        top = getattr(torch._C._autograd, '_top_saved_tensors_default_hooks', None)
-        hooks = top(False) if top is not None else None
+        hooks = _saved_tensor_hooks()
         if hooks is None:
             raise RuntimeError('Checkpoint stream context must run inside a non-reentrant checkpoint')
         original_pack, original_unpack = hooks
@@ -84,15 +90,16 @@ class _Recompute:
         self.local = local()
 
     def __enter__(self):
-        top = getattr(torch._C._autograd, '_top_saved_tensors_default_hooks', None)
-        if top is None:
-            raise RuntimeError('Checkpoint streams require PyTorch saved-tensor hook inspection support')
-        hooks = top(False)
+        hooks = _saved_tensor_hooks()
         if hooks is None or self.state.ready is None:
             raise RuntimeError('Recompute stream context must run inside a non-reentrant checkpoint')
         caller = torch.cuda.current_stream(self.state.device)
         stream = _get_module_stream(caller.device, self.state.name)
         stream.wait_event(self.state.ready)
+        if self.state.has_outer_hooks:
+            # PyTorch unpacks the checkpoint inputs on the caller just before
+            # entering this context. It holds them until after the exit join.
+            stream.wait_stream(caller)
         original_pack, original_unpack = hooks
 
         def pack(tensor):
@@ -129,6 +136,7 @@ class _Recompute:
 class _State:
     def __init__(self, name, inputs, device):
         self.name, self.inputs, self.device = name, inputs, device
+        self.has_outer_hooks = _saved_tensor_hooks() is not None
         self.ready = None
         self.forward_stream = None
         self.replays = {}
