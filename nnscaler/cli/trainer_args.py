@@ -1144,6 +1144,8 @@ class TrainerArgs(PrecisionMixin, PolicyMixin):
 
         merge_args(d, argv)
         resolve_args(d)
+        if isinstance(d.get('compute_config'), dict):
+            d['compute_config'] = ComputeConfig.stream_options_from_env(**d['compute_config'])
 
         return cls.from_dict(d)
 

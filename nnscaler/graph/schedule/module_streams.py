@@ -12,8 +12,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import Optional, Union
-import json
-import os
 
 from nnscaler.graph.tracer.torch_fx_patcher import torch_random_functions
 from nnscaler.ir.operator import IRFwOperation
@@ -44,7 +42,6 @@ class ModuleStreamRule:
     resume_after: Optional[str] = None
     recompute_only: bool = False
     overlap_backward: bool = False
-    recompute_ready_on: Optional[str] = None  # Read historical rules for migration diagnostics.
     recompute_prefetch_on: Optional[str] = None
     recompute_prefetch_phase: str = 'forward'
     recompute_prefetch_bytes: int = 1024 ** 3
@@ -52,7 +49,6 @@ class ModuleStreamRule:
     operators: Optional[Union[str, tuple[str, ...]]] = None
     weight_backward_only: bool = False
     accumulate_weight_grads: bool = False
-    cuda_graph: Union[bool, str] = False  # Read historical rules for migration diagnostics.
     recompute_saved_state: bool = False
     _codegen_version: int = field(default_factory=lambda: 47, init=False, repr=False)
 
@@ -134,20 +130,10 @@ class ModuleStreamRule:
             raise ValueError('backward_on requires backward overlap or weight-backward scheduling')
 
     def _validate_async_schedule(self):
-        if self.cuda_graph is not False:
-            raise ValueError("Module CUDA graph staging was retired. Remove cuda_graph and regenerate the module.")
-        if self.recompute_ready_on is not None:
-            raise ValueError("recompute_ready_on was retired. Set stream='default', recompute_prefetch_on to "
-                             "the backward anchor, and recompute_prefetch_phase='backward', then regenerate.")
         if self.stream != 'default' and (self.overlap_backward or self.recompute_prefetch_on
                                          or (self.weight_backward_only and self.backward_on)):
             raise ValueError("Async backward and checkpoint prefetch windows now run on the caller. "
                              "Set stream='default' and use launch_after for a forward branch, then regenerate.")
-
-
-def module_stream_rules_from_env():
-    """Resolve once into ComputeConfig so cache reuse includes the actual rules."""
-    return normalize_module_stream_rules(json.loads(os.environ.get('NNSCALER_MODULE_STREAMS', '[]')))
 
 
 def normalize_multi_stream_ops(patterns):
@@ -156,19 +142,22 @@ def normalize_multi_stream_ops(patterns):
     return tuple(patterns)
 
 
-def multi_stream_ops_from_env():
-    return normalize_multi_stream_ops(json.loads(os.environ.get('NNSCALER_MULTI_STREAM_OPS', '[]')))
-
-
 def normalize_module_stream_rules(rules):
     if not isinstance(rules, (list, tuple)):
         raise ValueError('module_streams must be a list of module stream rules')
 
     def normalize(rule):
+        values = vars(rule) if isinstance(rule, ModuleStreamRule) else dict(rule)
+        if values.get('cuda_graph', False) is not False:
+            raise ValueError("Module CUDA graph staging was retired. Remove cuda_graph and regenerate the module.")
+        if values.get('recompute_ready_on') is not None:
+            raise ValueError("recompute_ready_on was retired. Set stream='default', recompute_prefetch_on to "
+                             "the backward anchor, and recompute_prefetch_phase='backward', then regenerate.")
         if isinstance(rule, ModuleStreamRule):
             rule._validate_async_schedule()
             return rule
-        values = dict(rule)
+        values.pop('cuda_graph', None)
+        values.pop('recompute_ready_on', None)
         values.pop('_codegen_version', None)  # asdict/YAML round trips use the current compiler
         return ModuleStreamRule(**values)
 

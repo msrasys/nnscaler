@@ -96,7 +96,9 @@ def test_environment_rules_are_frozen_into_cache_config(monkeypatch):
         'NNSCALER_MODULE_STREAMS',
         json.dumps([dict(module='side', launch_before='torch.sin')]),
     )
-    enabled = ComputeConfig(1, 1)
+    assert ComputeConfig(1, 1) == baseline
+    enabled = ComputeConfig(1, 1, **ComputeConfig.stream_options_from_env())
+    assert ComputeConfig(1, 1, **ComputeConfig.stream_options_from_env(module_streams=())) == baseline
     monkeypatch.delenv('NNSCALER_MODULE_STREAMS')
     assert enabled.module_streams == (ModuleStreamRule('side', launch_before='torch.sin'),)
     assert not ComputeConfig.safe_equals(baseline, enabled)
@@ -143,7 +145,7 @@ def test_saved_stream_codegen_version_survives_normalization(tmp_path, monkeypat
 ])
 def test_retired_rules_require_explicit_migration_and_regeneration(tmp_path, retired, migration):
     with pytest.raises(ValueError, match=migration):
-        ModuleStreamRule('layer', **retired)
+        ComputeConfig(1, 1, module_streams=[dict(module='layer', **retired)])
     cfg = asdict(ComputeConfig(1, 1))
     cfg['module_streams'] = [dict(module='layer', stream='aux', _codegen_version=41, **retired)]
     saved = tmp_path / 'old-config.pt'
@@ -878,7 +880,7 @@ class InternalStreamOperatorModel(torch.nn.Module):
 def test_internal_stream_declarations_are_frozen_and_cache_safe(tmp_path, monkeypatch):
     baseline = ComputeConfig(1, 1)
     monkeypatch.setenv('NNSCALER_MULTI_STREAM_OPS', '["*.auxiliary_statistics"]')
-    enabled = ComputeConfig(1, 1)
+    enabled = ComputeConfig(1, 1, **ComputeConfig.stream_options_from_env())
     assert enabled.multi_stream_ops == ('*.auxiliary_statistics',)
     assert enabled.graph_config == baseline.graph_config
     assert not ComputeConfig.safe_equals(enabled, baseline)

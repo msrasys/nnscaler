@@ -43,7 +43,8 @@ def test_queue_waits_only_oldest_boundary_and_keeps_failed_work(monkeypatch):
 
 def test_queue_configuration_is_serialized_and_validated(tmp_path, monkeypatch):
     monkeypatch.setenv('NNSCALER_MAX_PENDING_BACKWARD_TASKS', '2')
-    configured = ComputeConfig(1, 1)
+    assert ComputeConfig(1, 1).max_pending_backward_tasks == 0
+    configured = ComputeConfig(1, 1, **ComputeConfig.stream_options_from_env())
     assert configured.max_pending_backward_tasks == 2
     path = tmp_path / 'config.pt'
     ComputeConfig.safe_dump_to_file(configured, path)
@@ -61,7 +62,7 @@ def test_queue_configuration_is_serialized_and_validated(tmp_path, monkeypatch):
             with stream.cuda_task_queue(limit):
                 pass
     with pytest.raises(ValueError, match='complete backward tasks'):
-        ComputeConfig(1, 1, use_end2end=True, use_fbw=True)
+        ComputeConfig(1, 1, use_end2end=True, use_fbw=True, max_pending_backward_tasks=1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')

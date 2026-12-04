@@ -8,6 +8,7 @@ from typing import Callable, Any, Dict, Iterable, Mapping, Optional, Tuple, Type
 from pathlib import Path
 import inspect
 import itertools
+import json
 import sys
 import importlib
 from dataclasses import dataclass, asdict, field, replace
@@ -46,8 +47,7 @@ from nnscaler.graph.parser.frame import background_attr_saves
 from nnscaler.graph.schedule.predefined import PredefinedSched
 from nnscaler.graph.schedule.schedplan import SchedulePlan
 from nnscaler.graph.schedule.module_streams import (
-    ModuleStreamRule, module_stream_rules_from_env, normalize_module_stream_rules,
-    multi_stream_ops_from_env, normalize_multi_stream_ops,
+    ModuleStreamRule, normalize_module_stream_rules, normalize_multi_stream_ops,
 )
 
 from nnscaler.ir.cten import IRObject, IRTensor, IR
@@ -225,15 +225,25 @@ class ComputeConfig:
     # ```
     user_config: Dict[str, Any] = field(default_factory=dict)
 
-    # Independent module branches executed on named CUDA streams. Environment
-    # defaults are resolved here and serialized, so code reuse is configuration safe.
-    module_streams: Tuple[ModuleStreamRule, ...] = field(default_factory=module_stream_rules_from_env)
+    # Independent module branches executed on named CUDA streams.
+    module_streams: Tuple[ModuleStreamRule, ...] = ()
     # Custom operators with internal side streams need scheduled input lifetime
     # tracking even when no module is moved by the compiler.
-    multi_stream_ops: Tuple[str, ...] = field(default_factory=multi_stream_ops_from_env)
+    multi_stream_ops: Tuple[str, ...] = ()
     # Bound CPU submission ahead of completed CUDA backwards; zero is unlimited.
-    max_pending_backward_tasks: int = field(
-        default_factory=lambda: int(os.environ.get('NNSCALER_MAX_PENDING_BACKWARD_TASKS', '0')))
+    max_pending_backward_tasks: int = 0
+
+    @staticmethod
+    def stream_options_from_env(**settings):
+        """Resolve launcher defaults once. Explicit configuration takes precedence."""
+        for field_name, variable, parse in (
+            ('module_streams', 'NNSCALER_MODULE_STREAMS', json.loads),
+            ('multi_stream_ops', 'NNSCALER_MULTI_STREAM_OPS', json.loads),
+            ('max_pending_backward_tasks', 'NNSCALER_MAX_PENDING_BACKWARD_TASKS', int),
+        ):
+            if field_name not in settings and variable in os.environ:
+                settings[field_name] = parse(os.environ[variable])
+        return settings
 
     def __post_init__(self):
         super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))
@@ -433,13 +443,10 @@ class ComputeConfig:
                     # Older packages pickled the object directly. Unpickling
                     # bypasses __init__, leaving any newly added fields absent.
                     cfg = vars(cfg).copy()
-                cfg.setdefault('module_streams', ())
-                cfg.setdefault('multi_stream_ops', ())
-                cfg.setdefault('max_pending_backward_tasks', 0)
                 result = cls(**cfg)
                 # Preserve the ABI that produced this package. User/YAML rules
                 # supplied to a new config use the current compiler ABI.
-                for saved, rule in zip(cfg['module_streams'], result.module_streams):
+                for saved, rule in zip(cfg.get('module_streams', ()), result.module_streams):
                     version = (saved.get('_codegen_version') if isinstance(saved, dict)
                                else getattr(saved, '_codegen_version', None))
                     object.__setattr__(rule, '_codegen_version', version)
