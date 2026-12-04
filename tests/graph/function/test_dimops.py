@@ -266,3 +266,27 @@ def test_opanno_slash_input():
     ianno = anno.input(1)
     assert ianno.ignore is True
     assert ianno.no_grad_reduce is True
+
+
+def test_dim_level_question_mark():
+    """Dimension-level '?' represents a frozen dimension with independent unknown/derived length."""
+    def DynOp(x, y, signature='dyn_op'):
+        anno = 'a ? c, a ? c -> a ? c'
+        return IRDimops(DynOp, 'dyn_op', signature, [anno], [x, y])
+
+    # Different lengths on each '?' dim must align cleanly.
+    op = create_op(DynOp, [(2, 5, 8), (2, 7, 8)])
+    assert op.anno.input(0).ignore is False
+    assert op.anno.output(0).ignore is False
+    assert op.infer_shape() == {0: (2, None, 8)}
+
+    # Known dims are still verified; '?' dim accepts any length.
+    op.verify_shape([IRFullTensor((2, 12, 8)).tosub()])
+    with pytest.raises(ValueError):
+        op.verify_shape([IRFullTensor((2, 12, 16)).tosub()])
+
+    # '?' dim is frozen; other dims remain partitionable.
+    assert (0, 0) in op.transform_space()
+    assert (0, 2) in op.transform_space()
+    assert (0, 1) not in op.transform_space()
+

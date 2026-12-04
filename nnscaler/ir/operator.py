@@ -46,10 +46,17 @@ class IRFwOperation(IRCell):
         for idx, output in enumerate(outputs):
             self.set_output(idx, output)
 
-    def infer_shape(self) -> dict[int, tuple[int, ...]]:
+    def infer_shape(self) -> dict[int, tuple[Optional[int], ...]]:
         """
-        Infer output value shape for each output
-        Will not update graph or shape of `self._outputs`
+        Infer output value shape for each output.
+        Will not update graph or shape of `self._outputs`.
+
+        Returns:
+            Mapping from output index to its inferred shape tuple:
+            - An output index absent from the dict means its shape is not inferred
+              (e.g. non-tensor output or whole-tensor `?`), and `verify_shape` skips it.
+            - A `None` entry in a shape tuple means that dimension's length is unknown (`?`),
+              preserving dimension positions so `verify_shape` still checks rank and known dims.
         """
         # by default, no shape inference
         return {}
@@ -73,7 +80,11 @@ class IRFwOperation(IRCell):
             if not isinstance(outputs[oidx], IRTensor):
                 raise ValueError(f'find type inference not match: {outputs[oidx]} expected to be a tensor')
 
-            if tuple(outputs[oidx].shape) != tuple(infered_shapes[oidx]):
+            actual_shape = tuple(outputs[oidx].shape)
+            inferred_shape = tuple(infered_shapes[oidx])
+            if len(actual_shape) != len(inferred_shape) or any(
+                inf is not None and act != inf for act, inf in zip(actual_shape, inferred_shape)
+            ):
                 raise ValueError(
                     f'find shape inference not match: {outputs[oidx].shape} vs {infered_shapes[oidx]}'
                     f'\nnode: {self}'

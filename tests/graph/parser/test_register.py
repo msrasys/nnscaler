@@ -9,6 +9,7 @@ from nnscaler.graph.function.dimops import DimopSplit, TransformRule
 from nnscaler.graph.parser.mapping import SignFx2Op
 from nnscaler.graph.parser.register import CustomizedOps, _get_torch_op_aliases
 from nnscaler.utils import get_full_qualified_name, load_type
+from nnscaler.ir.cten import IRObject
 import tempfile
 import torch
 import torch.nn.functional as F
@@ -30,6 +31,18 @@ def mock_add2(x: torch.Tensor, y: torch.Tensor):
 
 @nnscaler.register_op('(h w^) k^ -> h (w^ k^)')
 def mock_view_with_obj(x, h):
+    return x.view(h, -1)
+
+
+def _mock_view_modifier(kwargs, idx, dim, num, subnode_idx):
+    kwargs = dict(kwargs)
+    kwargs['h'] = kwargs['h'] // num
+    return kwargs
+
+
+@nnscaler.register_op('(h w^) k^ -> h (w^ k^)',
+                      transform_rules=(TransformRule([DimopSplit.D(0)], [DimopSplit.D(0)], _mock_view_modifier),))
+def mock_view_with_rule(x, h):
     return x.view(h, -1)
 
 
@@ -102,6 +115,18 @@ class MockModelObj(torch.nn.Module):
         return mock_view_with_obj(x, h)
 
 
+class MockModelConstObj(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = torch.nn.Linear(10, 10)
+
+    def forward(self, x, y):
+        # x: [40, 10]
+        x = self.fc(x)
+        # a constant IRObject (from the static y) without constant folding
+        return mock_view_with_obj(x, y.size(0)), mock_view_with_rule(x, y.size(0))
+
+
 # passed test
 @replace_all_device_with('cpu')
 def test_common_register():
@@ -134,22 +159,43 @@ def test_autograd_register():
         ir_graph = convert_model(model, {'x': torch.rand(10, 10), 'y': torch.rand(10, 10)}, tempdir, False)
 
         # test profiler.database
-        for node, p_name in zip(ir_graph.nodes(), ['linear', 'linear', 'Function.apply']):
+        # `MockAGF.apply.__qualname__` is `'Function.apply'` on older PyTorch and `'MockAGF.apply'` on newer PyTorch.
+        for node, expected in zip(ir_graph.nodes(), [('linear',), ('linear',), ('Function.apply', 'MockAGF.apply')]):
             profile_name = get_func(node)[0].__qualname__
-            assert profile_name == p_name, f'{profile_name} should be {p_name}'
+            assert profile_name in expected, f'{profile_name} should be in {expected}'
 
 
 @replace_all_device_with('cpu')
-def test_autograd_register():
+def test_register_partition_const_kwarg_identifier():
+    model = MockModelConstObj()
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(model, {'x': torch.rand(40, 10), 'y': torch.rand(4)}, tempdir, False)
+
+        # the default modifier, and a special one that gets the value of the constant IRObject
+        for name in ('mock_view_with_obj', 'mock_view_with_rule'):
+            node = ir_graph.select(name=name)[0]
+            assert isinstance(node.kwargs['h'], IRObject) and node.kwargs['h'].is_constant
+            assert node.kwargs['h'].value == 4
+            sub_nodes = ir_graph.partition(node, node.algorithm('dim'), idx=0, dim=0, num=2)
+            for sub_node in sub_nodes:
+                assert sub_node.kwargs['h'] == 2
+
+
+@pytest.mark.xfail(strict=True, reason='partitioning an identifier given by a dynamic argument is not supported')
+@replace_all_device_with('cpu')
+def test_register_partition_dynamic_kwarg_identifier():
     model = MockModelObj()
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(model, {'x': torch.rand(40, 10), 'h': 4}, tempdir, False)
 
         node = ir_graph.select(name='mock_view_with_obj')[0]
-        assert node.kwargs['h'] == 4
+        # h is a graph input, which can change at runtime, so it is kept as an IRObject
+        assert isinstance(node.kwargs['h'], IRObject) and not node.kwargs['h'].is_constant
         sub_nodes = ir_graph.partition(node, node.algorithm('dim'), idx=0, dim=0, num=2)
+        assert sub_nodes is not None
         for sub_node in sub_nodes:
-            assert sub_node.kwargs['h'] == 2
+            # the partitioned h must be computed from the runtime h, instead of a traced number
+            assert not isinstance(sub_node.kwargs['h'], int)
 
 def test_emit_context():
     from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
