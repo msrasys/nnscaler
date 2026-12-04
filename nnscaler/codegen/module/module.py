@@ -1247,10 +1247,8 @@ class ModuleCodeGen(FuncEmission):
                     if parameters:
                         self.rank_has_module_streams = True
                         region = (weight_regions or {}).get(node)
-                        direct = placement.direct
                         scope = (f'{region}.operator()' if region else
-                                 f'nnscaler.WeightGradientAccumulator({placement.stream!r}, ({", ".join(parameters)}, ), '
-                                 f'direct_parameter_grads={direct!r})')
+                                 f'nnscaler.WeightGradientAccumulator({placement.stream!r}, ({", ".join(parameters)}, ))')
                         with Block(f'with {scope}:') as block:
                             block.insert_body(code)
                         code = block.code

@@ -3,7 +3,7 @@
 
 import ast
 import copy
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import torch
@@ -147,11 +147,22 @@ def test_weight_anchor_requires_a_backward_path(tmp_path, connection, match):
     assert isinstance(exc.value.__cause__, ValueError) and match in str(exc.value.__cause__)
 
 
+def test_old_direct_weight_rule_loads_as_normal_publication(tmp_path):
+    rule = replace(RULE, stream='default', backward_on='*.ready_anchor')
+    assert rule == replace(rule, accumulate_weight_grads=True)
+    config = ComputeConfig(1, 1, module_streams=(rule,))
+    saved = asdict(config)
+    assert 'accumulate_weight_grads' not in saved['module_streams'][0]
+    saved['module_streams'][0]['accumulate_weight_grads'] = True
+    path = tmp_path / 'compute_config.pt'
+    torch.save(saved, path)
+    assert ComputeConfig.safe_equals(ComputeConfig.safe_load_from_file(path), config)
+
+
 @replace_all_device_with('cpu', force=True)
 @pytest.mark.parametrize('checkpointed', [False, True])
 @pytest.mark.parametrize('workers', [1, 2])
-@pytest.mark.parametrize('direct', [False, True])
-def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers, direct):
+def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, checkpointed, workers):
     def policy(graph, config):
         if checkpointed:
             graph.recompute([node for node in graph.select(ntype=IRFwOperation)
@@ -160,17 +171,17 @@ def test_generated_deferred_weights_preserve_replay_and_live_forwards(tmp_path, 
 
     model = AnchoredModel()
     reference = copy.deepcopy(model)
-    rule = replace(RULE, stream='default', backward_on='*.ready_anchor', accumulate_weight_grads=direct)
-    instance = f'deferred_weight_default_{checkpointed}_{workers}_{direct}'
+    rule = replace(RULE, stream='default', backward_on='*.ready_anchor')
+    instance = f'deferred_weight_default_{checkpointed}_{workers}'
     parallelize(model, {'x': torch.randn(4,8,requires_grad=True)}, policy,
                 ComputeConfig(1,1,module_streams=(rule,)),gen_savedir=tmp_path,
                 instance_name=instance, codegen_workers=workers, load_module=False)
     code = next(tmp_path.rglob('gencode0.py')).read_text()
     assert 'defer_until_backward=True' in code and '.after_backward(' in code
-    assert f'direct_parameter_grads={direct!r}' in code
+    assert 'direct_parameter_grads=' not in code
     assert ('ckpt.checkpoint(' in code) == checkpointed
     cls = _load_parallel_module_class(AnchoredModel, gen_savedir=tmp_path, rank=0, instance_name=instance)
-    assert set(cls.module_parameter_streams.values()) == ({'default'} if direct else set())
+    assert not cls.module_parameter_streams
     generated = new_empty(cls, device='cpu', init_params=True)
     xs = [torch.randn(4,8,requires_grad=True) for _ in range(3)]
     refs = [x.detach().clone().requires_grad_() for x in xs]
@@ -204,7 +215,7 @@ def test_generated_deferred_cuda_launches_communication_before_weights(tmp_path,
         nnscaler.init()
         model = AnchoredModel().cuda()
         reference = copy.deepcopy(model)
-        rules = (replace(RULE, stream='default', backward_on='*.ready_anchor', accumulate_weight_grads=True),)
+        rules = (replace(RULE, stream='default', backward_on='*.ready_anchor'),)
         generated = parallelize(model, {'x': torch.randn(4,8,device='cuda',requires_grad=True)}, policy,
             ComputeConfig(1,1,module_streams=rules),
             gen_savedir=tmp_path, instance_name=f'cuda_deferred_default_{checkpointed}_{with_reducer}')

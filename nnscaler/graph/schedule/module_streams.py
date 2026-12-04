@@ -9,7 +9,7 @@ pipeline stages, collectives and checkpoint boundaries retain their order.
 """
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from fnmatch import fnmatchcase
 from typing import Optional, Union
 
@@ -48,11 +48,11 @@ class ModuleStreamRule:
     backward_on: Optional[str] = None
     operators: Optional[Union[str, tuple[str, ...]]] = None
     weight_backward_only: bool = False
-    accumulate_weight_grads: bool = False
+    accumulate_weight_grads: InitVar[bool] = False  # Constructor compatibility for earlier dW rules.
     recompute_saved_state: bool = False
     _codegen_version: int = field(default_factory=lambda: 47, init=False, repr=False)
 
-    def __post_init__(self):
+    def __post_init__(self, accumulate_weight_grads):
         for name in ('module', 'stream'):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f'{name} must be a nonempty string')
@@ -75,8 +75,7 @@ class ModuleStreamRule:
             value = getattr(self, name)
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f'{name} must be a nonempty string or None')
-        for name in ('recompute_only', 'overlap_backward', 'weight_backward_only', 'accumulate_weight_grads',
-                     'recompute_saved_state'):
+        for name in ('recompute_only', 'overlap_backward', 'weight_backward_only', 'recompute_saved_state'):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f'{name} must be a boolean')
         if (self.launch_before and self.launch_after) or (self.resume_before and self.resume_after):
@@ -106,7 +105,9 @@ class ModuleStreamRule:
             raise ValueError('Prefetch phase must be forward or backward')
         if type(self.recompute_prefetch_bytes) is not int or self.recompute_prefetch_bytes <= 0:
             raise ValueError('Checkpoint prefetch budget must be a positive integer')
-        if self.accumulate_weight_grads and not self.weight_backward_only:
+        if type(accumulate_weight_grads) is not bool:
+            raise ValueError('accumulate_weight_grads must be a boolean')
+        if accumulate_weight_grads and not self.weight_backward_only:
             raise ValueError('accumulate_weight_grads requires weight_backward_only')
         if self.weight_backward_only and (
             not self.operators or self.recompute_only or self.overlap_backward

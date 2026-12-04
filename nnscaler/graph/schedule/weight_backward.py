@@ -13,7 +13,6 @@ from .module_streams import ModuleStreamRule, has_backward_path, matching_module
 @dataclass
 class WeightPlacement:
     stream: str
-    direct: bool
     anchor: Optional[IRCell]
     rules: tuple[ModuleStreamRule, ...]
 
@@ -37,8 +36,6 @@ def plan_weight_backward(nodes, rules):
                 continue
             if selected and selected[0].stream != rule.stream:
                 raise ValueError('Conflicting weight-gradient streams for an operator')
-            if selected and selected[0].accumulate_weight_grads != rule.accumulate_weight_grads:
-                raise ValueError('Conflicting weight-gradient accumulation rules')
             selected.append(rule)
             if rule.backward_on is None:
                 continue
@@ -57,5 +54,5 @@ def plan_weight_backward(nodes, rules):
                 raise ValueError('Weight backward anchor needs a differentiable input')
             if not has_backward_path(node, {anchor}, producers):
                 raise ValueError('Weight backward anchor must be a differentiable upstream dependency')
-        result[node] = WeightPlacement(selected[0].stream, selected[0].accumulate_weight_grads, anchor, tuple(selected))
+        result[node] = WeightPlacement(selected[0].stream, anchor, tuple(selected))
     return result

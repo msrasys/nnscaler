@@ -227,15 +227,11 @@ their inputs belong to one backward task. This also preserves partial-gradient
 requests and the original checkpoint boundary. The anchor must be a registered
 async operator with a transport adjoint.
 
-`accumulate_weight_grads=True` can publish a completed private buffer as a fresh
-native leaf gradient. A callback works on task-owned storage. When a previous
-microbatch already owns `.grad`, autograd adds the contribution after the callbacks
-succeed. This preserves that earlier gradient if a later callback raises.
-CUDA parameters require compiler-proven affinity to the dW stream. Caller-stream
-publication also requires an ordinary publication by the same leaf node on the
-physical default stream. Tensor hooks, reducer-owned parameters and partial
-`autograd.grad` requests use ordinary publication. This option requires serialized
-backwards and excludes custom AccumulateGrad node hooks.
+Each backward task stages dW contributions in private buffers. Autograd
+publishes the completed contribution to the parameter after its callbacks
+succeed. Retained graphs, partial gradient requests, tensor hooks and reducers
+use the same native publication path. Earlier policies and generated packages
+with `accumulate_weight_grads` or `direct_parameter_grads` still load.
 
 `WeightGradientAccumulator(stream, parameters)` is a context manager scoped to
 one forward invocation. A cooperative backend binds parameters using

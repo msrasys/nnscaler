@@ -23,11 +23,7 @@ def _record_parameter_streams(codegen, plan):
         multiref = node.name == 'multiref' and node.kwargs.get('clone_level', 0) == 0
         if not multiref:
             weight = plan.weights.get(node)
-            gradient_stream = weight.stream if weight else None
-            # Only a cooperative dW has exclusive control of gradient writes.
-            # An ordinary caller-stream use must still disqualify a tied leaf.
-            if gradient_stream == 'default' and not weight.direct:
-                gradient_stream = None
+            gradient_stream = weight.stream if weight and weight.stream != 'default' else None
             forward_stream = streams.get(node)
             affinity = gradient_stream or (None if forward_stream == 'default' else forward_stream)
             for name in origins:
@@ -154,8 +150,7 @@ def emit_module_streams(codegen, segment, runtime_devid, plan):
             parameters = tuple(dict.fromkeys(v for v in weight_node.iobjs()
                                if isinstance(v, IRTensor) and v.is_param() and v.requires_grad))
             body.append(f'{name} = nnscaler.WeightGradientAccumulator({weight.stream!r}, '
-                        f'{names(parameters)}, defer_until_backward=True, '
-                        f'direct_parameter_grads={weight.direct!r})')
+                        f'{names(parameters)}, defer_until_backward=True)')
             body.append(f'_weight_regions.append({name})')
             value = next(v for v in node.iobjs()
                          if isinstance(v, IRTensor) and v.requires_grad and not v.is_attr())

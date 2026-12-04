@@ -119,7 +119,7 @@ def test_caller_submits_only_live_weights_before_result_wait(requested):
     x = torch.randn(5, 4, requires_grad=True)
     w = torch.nn.Parameter(torch.randn(4, 6))
     order = []
-    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True, direct_parameter_grads=True)
+    region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
     controlled = region.after_backward(x)
     with region.backward_point():
         h = Anchor.apply(controlled)
@@ -178,70 +178,6 @@ def test_external_caller_respects_existing_or_new_leaf_stream(existing_leaf):
         torch.testing.assert_close(weight.grad, torch.ones_like(weight))
     assert region.stream == caller
     assert observed == [(device_default if existing_leaf else caller).cuda_stream]
-
-
-@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason='requires CUDA'))])
-def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, monkeypatch):
-    from contextlib import nullcontext
-    from nnscaler.runtime.stream import register_parameter_stream
-    from nnscaler.runtime.weight_accumulator import _AccumulationTask
-
-    w = torch.nn.Parameter(torch.zeros(3, device=device))
-    register_parameter_stream(w, 'default')
-    if device == 'cpu':
-        default, external = object(), object()
-        monkeypatch.setattr(torch.cuda, 'default_stream', lambda _: default)
-        monkeypatch.setattr(torch.cuda, 'current_stream', lambda _: default)
-    else:
-        default, external = torch.cuda.default_stream(w.device), torch.cuda.Stream(device=w.device)
-    # Keep one native leaf node alive, as overlapping outstanding forwards do.
-    # A new node has no publication evidence and must warm up independently.
-    with torch.cuda.stream(default) if device == 'cuda' else nullcontext():
-        leaf = torch.autograd.graph.get_gradient_edge(w).node
-    results = []
-
-    def step(stream):
-        task = _AccumulationTask()
-        region = WeightGradientAccumulator('default', (w,), defer_until_backward=True, direct_parameter_grads=True)
-        region.stream = stream
-
-        class Contribution(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx, weight):
-                return weight * 1
-
-            @staticmethod
-            def backward(ctx, grad):
-                published = region._publish_fresh_gradient(0, task, grad.contiguous())
-                results.append(published)
-                return None if published else grad
-
-        with torch.cuda.stream(stream) if device == 'cuda' else nullcontext():
-            Contribution.apply(w).sum().backward()
-        if results[-1]:
-            assert not task.hooks
-        for hook in task.hooks:
-            hook.remove()
-
-    step(default)  # Observe ordinary AccumulateGrad.
-    step(default)
-    step(external)  # A non-default caller always uses ordinary publication.
-    if device == 'cuda':
-        torch.cuda.synchronize(w.device)
-    torch.testing.assert_close(w.grad, torch.full_like(w, 3))
-    w.grad = torch.full_like(w, 10)
-    step(default)  # Caller-substituted storage also receives ordinary autograd accumulation.
-    step(default)
-    torch.testing.assert_close(w.grad, torch.full_like(w, 12))
-    w.grad = None
-    step(default)
-    register_parameter_stream(w, 'other_module')
-    register_parameter_stream(w, 'default')  # Conflicting users remain mixed.
-    step(default)
-    assert leaf is torch.autograd.graph.get_gradient_edge(w).node
-    torch.testing.assert_close(w.grad, torch.full_like(w, 2))
-    assert results == [False, False, False, False, False, True, False]
 
 
 def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
@@ -318,8 +254,8 @@ def fragment(x, weight, records, kind='direct', delay=0):
     )
 
 
-def run(xs, weight, records, *, recompute=False, kind='direct', delay=0, direct=False):
-    region = WeightGradientAccumulator('accumulator_test', (weight,), direct_parameter_grads=direct)
+def run(xs, weight, records, *, recompute=False, kind='direct', delay=0):
+    region = WeightGradientAccumulator('accumulator_test', (weight,))
 
     def compute(x):
         with region.compute():
@@ -332,7 +268,7 @@ def run(xs, weight, records, *, recompute=False, kind='direct', delay=0, direct=
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda'])
 @pytest.mark.parametrize('recompute', [False, True])
-def test_direct_leaf_grads_accumulate_across_microbatches_and_reset(device, recompute):
+def test_grads_accumulate_across_microbatches_and_reset(device, recompute):
     if device == 'cuda' and not torch.cuda.is_available():
         pytest.skip('requires CUDA')
     from nnscaler.runtime.stream import register_parameter_stream
@@ -345,24 +281,23 @@ def test_direct_leaf_grads_accumulate_across_microbatches_and_reset(device, reco
             x = torch.randn(5, 4, device=device, requires_grad=True)
             rx = x.detach().clone().requires_grad_()
             records = []
-            ys, region = run([x[:2], x[2:]], w, records, recompute=recompute, direct=True)
+            ys, region = run([x[:2], x[2:]], w, records, recompute=recompute)
             (sum(y.square().sum() for y in ys) + .3 * w.square().sum()).backward()
             ((rx @ ref).square().sum() + .3 * ref.square().sum()).backward()
             torch.testing.assert_close(w.grad, ref.grad)
             torch.testing.assert_close(x.grad, rx.grad)
             assert len(records) == 2 and records[0] == records[1]
-            assert (records[0] == w.grad.data_ptr()) == (micro == 0)
             assert not region.tasks
 
 
 @pytest.mark.parametrize('hooked', [False, True])
-def test_direct_leaf_grads_preserve_partial_backward_and_tensor_hooks(hooked):
+def test_leaf_grads_preserve_partial_backward_and_tensor_hooks(hooked):
     w = torch.nn.Parameter(torch.randn(4, 6))
     x = torch.randn(5, 4, requires_grad=True)
     seen = []
     if hooked:
         w.register_hook(lambda grad: seen.append(grad.clone()))
-    ys, region = run([x], w, [], direct=True)
+    ys, region = run([x], w, [])
     expected = x.detach().t() @ torch.ones_like(ys[0])
     dw, = torch.autograd.grad(ys[0].sum(), (w,), retain_graph=True)
     torch.testing.assert_close(dw, expected)
@@ -377,12 +312,12 @@ def test_direct_leaf_grads_preserve_partial_backward_and_tensor_hooks(hooked):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_direct_grads_survive_caller_reads_after_zero_grad():
+def test_grads_survive_caller_reads_after_zero_grad():
     from nnscaler.runtime.stream import register_parameter_stream
     w = torch.nn.Parameter(torch.randn(128, 128, device='cuda'))
     register_parameter_stream(w, 'accumulator_test')
     x = torch.randn(256, 128, device='cuda', requires_grad=True)
-    outputs, region = run([x], w, [], direct=True)
+    outputs, region = run([x], w, [])
     outputs[0].sum().backward()
     expected = w.grad.cpu()
     torch.cuda._sleep(50_000_000)
@@ -461,6 +396,7 @@ def test_failed_callbacks_do_not_publish_partial_buffers(kind, match, device, pr
 
     def graph(kind):
         order = []
+        # Old generated packages pass this keyword and must preserve prior gradients too.
         region = WeightGradientAccumulator('default', (weight,), defer_until_backward=True,
                                            direct_parameter_grads=True)
         controlled = region.after_backward(x)
@@ -593,11 +529,10 @@ def test_native_leaf_can_adopt_first_private_weight_buffer():
     weight = torch.nn.Parameter(torch.ones(4, 3))
     x = torch.arange(16.).reshape(4, 4)
     expected = x.t() @ torch.ones(4, 3)
-    # The leaf hook forces the ordinary publication path even with direct opt-in.
     weight.register_post_accumulate_grad_hook(lambda leaf: None)
     buffers = []
     for step in (1, 2):
-        outputs, _ = run([x], weight, buffers, direct=True)
+        outputs, _ = run([x], weight, buffers)
         outputs[0].sum().backward()
         torch.testing.assert_close(weight.grad, expected * step)
         assert weight.grad.data_ptr() == buffers[0]
