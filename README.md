@@ -27,7 +27,7 @@ python -m pytest -q \
 
 ## Final revision and transport API
 
-The full focused CPU and CUDA regression set at `18a10d36` passed 402 tests. `AsyncTransport.register()` is the public anchor interface in module-stream protocol v2. Backend readiness and backward binding helpers are accessed through the runtime implementation. Older v1 adapters retain compatibility aliases for their registrar and result type.
+The runtime fixes were measured at `18a10d36`. The final PR revision `6860a027` also directly asserts the first node changed from 0 to 1 and a later node retained its own sequence number. All 403 focused CPU and CUDA tests passed. `AsyncTransport.register()` is the public anchor interface in module-stream protocol v2. Backend readiness and backward binding helpers are accessed through the runtime implementation. Older v1 adapters retain compatibility aliases for their registrar and result type.
 
 A transport state is an opaque backend-owned reference. Its logical routing must be stable through every retained adjoint. A backend may reuse its private ordered scratch and must own a snapshot of mutable user inputs if needed. PyTorch saved-tensor hooks and tensor version checks do not apply to this reference. The package protocol checks the backend programming interface. Each generated rank separately checks whether the registered operator implements the recorded ABI and required backward capability.
 
