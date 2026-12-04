@@ -14,12 +14,13 @@ def test_backward_priority_preserves_input_graph_boundaries_and_math():
     selected, other = common.tanh().square(), common.cos()
     input_sequence = common.grad_fn._sequence_nr()
     other_sequence = other.grad_fn._sequence_nr()
+    selected_sequence = selected.grad_fn._sequence_nr()
     leaf = common.grad_fn.next_functions[0][0]
     leaf_sequence = leaf._sequence_nr()
     prioritize_backward((selected,), boundaries)
-    priority = selected.grad_fn._sequence_nr()
+    assert selected.grad_fn._sequence_nr() == selected_sequence
     prioritize_backward((selected,), boundaries)
-    assert selected.grad_fn._sequence_nr() == priority > other_sequence
+    assert selected.grad_fn._sequence_nr() == selected_sequence
     assert common.grad_fn._sequence_nr() == input_sequence
     assert other.grad_fn._sequence_nr() == other_sequence
     assert leaf._sequence_nr() == leaf_sequence

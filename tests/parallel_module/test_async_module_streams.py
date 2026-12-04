@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
@@ -158,7 +159,10 @@ def test_generated_caller_branch_between_async_submission_and_wait(tmp_path, mon
     ref_x = x.detach().clone().requires_grad_()
     for parameter in generated.parameters():
         parameter.register_hook(lambda grad: stages.append('shared'))
-    generated(x).square().sum().backward()
+    # The first side op on a fresh thread shares the wait node's native
+    # sequence number. Its parameter gradient must still precede the wait.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(lambda: generated(x).square().sum().backward()).result()
     reference(ref_x).square().sum().backward()
     assert stages == ['submit', *(['shared'] * len(list(generated.parameters()))), 'wait']
     torch.testing.assert_close(x.grad, ref_x.grad)

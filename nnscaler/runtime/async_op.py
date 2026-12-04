@@ -107,14 +107,8 @@ class AsyncTransport:
         return AsyncResult((outputs, state), _completed if wait is None else wait, self.manages_lifetime)
 
     def bind(self, prepared, *inputs, preparation=None):
-        """Bind the submitted values to the current (possibly reordered) inputs.
-
-        For differentiable work done before submission, preparation=(outputs,
-        sources) identifies its local edges in the caller's backward window.
-        """
-        if preparation is not None:
-            values, sources = preparation
-            backward.prioritize_backward(values, backward.backward_boundaries(sources))
+        """Bind the submitted values to the current (possibly reordered) inputs."""
+        # Protocol-v1 clients before the queue priority change pass preparation.
         outputs, state = prepared
         return backward.apply_async_backward(_TransportBinding, self, state, outputs, *inputs)
 

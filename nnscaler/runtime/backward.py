@@ -76,30 +76,24 @@ def backward_boundaries(inputs):
 
 
 def prioritize_backward(outputs, boundaries):
-    """Prioritize a local autograd subgraph without moving any dependency.
+    """Reserve priority zero for the wait node within this backward window.
 
-    An early forward prefix otherwise retains a lower ready-queue priority
-    than intervening work, even after a later anchor releases its controls.
-    Reserve a high sequence-number band, preserving order within that band.
-    Input graph nodes and leaf accumulators keep their original priorities.
-    No backward is started here and no work is queued for another GraphTask.
+    PyTorch's first node on a fresh forward thread also has sequence number
+    zero. If tied, its backward can be dequeued after the communication wait.
+    Walk only the selected branch, preserving other nodes' native priorities.
     """
     if not torch.is_grad_enabled():
         return
     pending = [value.grad_fn for value in _backward_tensors(outputs) if value.grad_fn is not None]
     seen = set()
-    priority_band = 1 << 60
     while pending:
         node = pending.pop()
         if node is None or node in seen or node in boundaries:
             continue
         seen.add(node)
         _require_node_priority(node)
-        sequence = node._sequence_nr()
-        # AccumulateGrad has UINT64_MAX priority; already promoted nodes are
-        # idempotent. Dependencies still determine when a node becomes ready.
-        if sequence < priority_band:
-            node._set_sequence_nr(priority_band + sequence)
+        if node._sequence_nr() == 0:
+            node._set_sequence_nr(1)
         pending.extend(parent for parent, _ in node.next_functions)
 
 

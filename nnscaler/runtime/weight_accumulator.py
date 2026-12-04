@@ -196,7 +196,7 @@ class WeightGradientAccumulator:
         Parameter aliases carry only control edges; no communication-result
         wait is imported onto the dW stream.
         """
-        from .backward import after_backward, backward_boundaries, prioritize_backward
+        from .backward import after_backward
 
         if not self.deferred or self.anchored or self.forward_closed:
             raise RuntimeError('A deferred weight region requires exactly one earlier backward anchor')
@@ -204,11 +204,7 @@ class WeightGradientAccumulator:
         if not self.enabled:
             return value
         self.backward_ready = _CallerWeightLaunch(self)
-        boundaries = backward_boundaries((value, self.aliases))
-        controlled = after_backward(value, self.aliases, self.backward_ready)
-        prioritize_backward((controlled,), boundaries)
-        prioritize_backward(self.aliases, backward_boundaries(self.originals))
-        return controlled
+        return after_backward(value, self.aliases, self.backward_ready)
 
     def backward_point(self):
         return self.backward_ready or nullcontext()

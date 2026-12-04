@@ -54,8 +54,6 @@ register_async_op(move, submit=transfer.submit, complete=bind_move,
                   supports_backward=True, abi=1)
 ```
 
-An operator that prepares differentiable inputs early can declare its local
-edges with `transport.bind(prepared, *inputs, preparation=(values, sources))`.
 The runtime binds the inputs supplied at completion, schedules the adjoint,
 and releases independent backward work before installing the result wait.
 It guards submitted inputs and payloads until the join. Set `manages_lifetime=True`
@@ -118,9 +116,11 @@ schedule the independent backward after the async backend submits. The runtime r
 transport adjoint.
 
 `backward_on` can select a later anchor independently of forward placement.
-The compiler retains the required graph edges and prioritizes the selected
-backward branch without moving its input or parameter accumulators. The anchor
-must remain on the caller stream and follow all selected forward chunks.
+The compiler retains the required graph edges. The private wait node uses
+priority zero. If a node inside the selected branch already has priority zero
+on a fresh autograd thread, its priority becomes one so its work precedes the
+wait. The anchor must remain on the caller stream and follow all selected
+forward chunks.
 
 At the input boundary the runtime releases independent backward work, joins the
 result event, and publishes gradients to their consumers. Each invocation and
