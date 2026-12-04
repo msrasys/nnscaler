@@ -588,8 +588,14 @@ class Bucket:
             self._validate_async_contribution(param)
             ofst = self._pofset[param]
             rank = torch.distributed.get_rank()
-            manually_accumulated = self._manual_grad_pending.pop(param, None)
+            manually_accumulated = self._manual_grad_pending.get(param)
+            if manually_accumulated is False:
+                raise RuntimeError(
+                    "Reducer received an incomplete manual gradient. Call "
+                    "mark_reducer_grad_ready(param) after writing the last slice."
+                )
             if manually_accumulated:
+                del self._manual_grad_pending[param]
                 # Returning None for a manually accumulated parameter gives
                 # autograd no gradient tensor on which to infer a stream wait.
                 self._wait_gradient_writes(param)

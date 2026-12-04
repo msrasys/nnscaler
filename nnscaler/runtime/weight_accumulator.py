@@ -80,8 +80,10 @@ def _gradient_handoff(parameters, gid):
     inspect_node = getattr(torch._C, '_will_engine_execute_node', None)
     if leaf is not None and callable(inspect_node):
         try:
-            inspect_node(torch.autograd.graph.get_gradient_edge(leaf).node)
-            need_capture = False
+            # Only a leaf that will execute AccumulateGrad proves this is a
+            # .backward() publication. A pruned first leaf can return False
+            # while autograd.grad captures a different parameter.
+            need_capture = not inspect_node(torch.autograd.graph.get_gradient_edge(leaf).node)
         except RuntimeError:
             # autograd.grad captures leaf inputs without executing AccumulateGrad.
             need_capture = True

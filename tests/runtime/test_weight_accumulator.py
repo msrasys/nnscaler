@@ -370,6 +370,46 @@ def test_grads_survive_caller_reads_after_zero_grad(kind, external_caller, strea
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('staged', [False, True])
+def test_autograd_grad_second_leaf_survives_caller_read(staged):
+    from nnscaler.runtime.stream import register_parameter_stream
+
+    x = torch.ones(128, 128, device='cuda')
+    first, second = (torch.nn.Parameter(torch.ones_like(x)) for _ in range(2))
+    for parameter in (first, second):
+        register_parameter_stream(parameter, 'partial-weights')
+    with WeightGradientAccumulator('partial-weights', (first, second)) as region:
+        if staged:
+            output = fragment(x, first, []) + fragment(x, second, [])
+        else:
+            left, right = prepare_weight_backward((first, second)).parameters
+            output = x @ (left + right)
+    forward = torch.cuda.current_stream()
+    region.stream.wait_stream(forward)
+    with torch.cuda.stream(region.stream):
+        # Native and cooperative contributions can be merged into new storage.
+        extra = (second * 0.25).sum()
+    forward.wait_stream(region.stream)
+    loss = output.sum() + extra
+    caller = torch.cuda.Stream()
+    caller.wait_stream(forward)
+    with torch.cuda.stream(caller):
+        grad, = torch.autograd.grad(loss, (second,))
+        torch.cuda._sleep(50_000_000)
+        read = grad.clone()
+        del grad
+    del loss, output, extra
+    scratch = []
+    for stream in (region.stream, forward):
+        with torch.cuda.stream(stream):
+            scratch.extend(torch.empty_like(x).fill_(float('nan')) for _ in range(32))
+    with torch.cuda.stream(caller):
+        torch.testing.assert_close(read, torch.full_like(read, 128.25), rtol=0, atol=0)
+    assert first.grad is second.grad is None
+    assert not first._backward_hooks and not second._backward_hooks and not region.tasks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 @pytest.mark.parametrize('also_stage', [False, True])
 def test_native_empty_expert_gradient_uses_same_caller_handoff(also_stage):
     from nnscaler.runtime.stream import register_parameter_stream
