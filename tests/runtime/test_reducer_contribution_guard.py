@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock, patch
 
 import pytest
@@ -85,3 +87,51 @@ def test_manual_slice_rejected_before_excess_write():
         with pytest.raises(RuntimeError, match='more async reducer gradient contributions'):
             accumulate_reducer_grad(first, torch.ones(1), offset=1)
     torch.testing.assert_close(bucket._contiguous_grads, before, rtol=0, atol=0)
+
+
+@mock_reducer_env(0, 1)
+def test_sync_closes_completed_submissions_and_rejects_late_manual_writes(monkeypatch):
+    param = torch.nn.Parameter(torch.zeros(2))
+    reducer = Reducer([0])
+    reducer.add_param(param)
+    reducer.build_buckets()
+    bucket = reducer.buckets[0]
+    entered, release, syncing = Event(), Event(), Event()
+    add = bucket._add_gradient
+
+    def paused_add(*args):
+        entered.set()
+        assert release.wait(5)
+        add(*args)
+
+    def sync():
+        syncing.set()
+        reducer.sync_grads()
+
+    monkeypatch.setattr(torch.distributed, 'all_reduce', lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    monkeypatch.setattr(bucket, '_add_gradient', paused_add)
+    with ThreadPoolExecutor(2) as pool:
+        backward = pool.submit(param.sum().backward)
+        try:
+            assert entered.wait(5)
+            synchronized = pool.submit(sync)
+            assert syncing.wait(5)
+            assert not synchronized.done()
+        finally:
+            release.set()
+        backward.result(timeout=5)
+        synchronized.result(timeout=5)
+    torch.testing.assert_close(param.grad, torch.ones_like(param))
+    with pytest.raises(RuntimeError, match='submission is closed'):
+        accumulate_reducer_grad(param, torch.ones_like(param))
+    torch.testing.assert_close(param.grad, torch.ones_like(param))
+
+    reducer.zero_grad()
+    assert accumulate_reducer_grad(param, torch.ones_like(param))
+    with pytest.raises(RuntimeError, match='incomplete manual gradients'):
+        reducer.sync_grads()
+    reducer.zero_grad()
+    param.sum().backward()
+    reducer.sync_grads()
+    torch.testing.assert_close(param.grad, torch.ones_like(param))

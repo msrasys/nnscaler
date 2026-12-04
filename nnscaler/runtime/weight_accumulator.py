@@ -11,7 +11,7 @@ import weakref
 import torch
 from torch.autograd.function import once_differentiable
 
-from .backward import BackwardLaunchPoint
+from .backward import BackwardLaunchPoint, require_graph_task_api
 from .checkpoint_stream import is_forward_replay_input
 from .stream import (
     _get_module_stream,
@@ -78,13 +78,12 @@ class _AccumulationTask:
 @dataclass
 class _LeafPublication:
     stream: object = None
-    gradient: object = None
 
     @classmethod
     def observe(cls, node, parameter):
         # AccumulateGrad's stream belongs to the existing autograd node and is
-        # not exposed by its Python API. A native publication witnesses both
-        # the physical stream and the storage used for the next accumulation.
+        # not exposed by its Python API. Observe an ordinary leaf publication
+        # before installing a completed gradient directly on that stream.
         key = 'nnscaler.caller_weight_publication'
         if key not in node.metadata:
             witness = node.metadata[key] = cls()
@@ -94,7 +93,6 @@ class _LeafPublication:
                 leaf = ref()
                 if leaf is not None:
                     witness.stream = torch.cuda.current_stream(leaf.device)
-                    witness.gradient = weakref.ref(leaf.grad) if leaf.grad is not None else None
 
             node.register_hook(published)
         return node.metadata[key]
@@ -151,9 +149,9 @@ class WeightGradientAccumulator:
     caller when the backward anchor announces submission. Their gradients are
     still published by the ordinary autograd parameter edges.
 
-    ``direct_parameter_grads`` permits adding to an existing native leaf grad
-    during a full backward. CUDA parameters require compiler-proven exclusive
-    stream affinity. Hooks, reducer parameters and autograd.grad use private
+    ``direct_parameter_grads`` permits publishing a completed buffer as the
+    first native leaf gradient during a full backward. CUDA parameters require
+    compiler-proven exclusive stream affinity. Hooks, reducer parameters and autograd.grad use private
     buffers. Backward tasks must be serialized; custom AccumulateGrad node hooks
     are not supported in this opt-in mode.
     """
@@ -183,6 +181,8 @@ class WeightGradientAccumulator:
         if self.device.type not in ('cpu', 'cuda'):
             raise ValueError('Weight backward supports CPU validation and CUDA execution')
         self.enabled = torch.is_grad_enabled()
+        if self.enabled:
+            require_graph_task_api('Expert weight gradients', inspect_nodes=defer_until_backward or direct_parameter_grads)
         self.deferred = defer_until_backward
         self.direct_parameter_grads = direct_parameter_grads
         self.stream_name = stream
@@ -267,7 +267,8 @@ class WeightGradientAccumulator:
                 yield
 
     def _is_replay(self):
-        return torch._C._current_graph_task_id() >= 0 or (self.forward_closed and is_forward_replay_input(self))
+        return self.enabled and (torch._C._current_graph_task_id() >= 0 or
+                                 (self.forward_closed and is_forward_replay_input(self)))
 
     def bind(self, parameters):
         recomputing = self._is_replay()
@@ -336,8 +337,8 @@ class WeightGradientAccumulator:
             queue_backward_cleanup(cleanup)
         return gid, self.tasks[gid]
 
-    def _parameter_buffer(self, index, task):
-        """Use a native leaf's accumulation buffer only for a full backward.
+    def _publish_fresh_gradient(self, index, task, value):
+        """Publish only a completed buffer, preserving existing microbatch gradients.
 
         Tensor hooks and reducer-owned parameters keep ordinary publication.
         The opt-in mode requires serial backward tasks and no custom node hooks.
@@ -345,42 +346,30 @@ class WeightGradientAccumulator:
         from .adapter.reducer import has_reducer_grad_accumulator
 
         parameter = self.originals[index]
-        if (not self.direct_parameter_grads or not isinstance(parameter, torch.nn.Parameter)
+        if (parameter.grad is not None or not isinstance(parameter, torch.nn.Parameter)
                 or not parameter.is_leaf or has_reducer_grad_accumulator(parameter)
                 or (self.stream is not None and parameter_gradient_stream_name(parameter) != self.stream_name)
                 or getattr(parameter, '_backward_hooks', None)
                 or getattr(parameter, '_post_accumulate_grad_hooks', None)):
-            return None
+            return False
         node = torch.autograd.graph.get_gradient_edge(parameter).node
         try:
             if not torch._C._will_engine_execute_node(node):
-                return None
+                return False
         except RuntimeError:
             # autograd.grad captures leaf gradients without executing their
             # AccumulateGrad nodes. Preserve its returned-gradient semantics.
-            return None
-        value = parameter.grad
-        witness = None
+            return False
         if self.stream is not None and self.stream_name == 'default':
             if not task.caller_matches or self.stream != torch.cuda.default_stream(parameter.device):
-                return None
-            witness = _LeafPublication.observe(node, parameter)
-            if witness.stream is None or witness.stream != self.stream or (value is not None and
-                    (witness.gradient is None or witness.gradient() is not value)):
-                return None
-        if value is not None and (not value.is_contiguous() or value.requires_grad
-                or value.dtype != get_grad_dtype(parameter) or value.shape != parameter.shape):
-            return None
-        if value is None:
-            value = torch.zeros_like(parameter, dtype=get_grad_dtype(parameter))
-            parameter.grad = value
-            if witness is not None:
-                witness.gradient = weakref.ref(value)
+                return False
+            observed_stream = _LeafPublication.observe(node, parameter).stream
+            if observed_stream is None or observed_stream != self.stream:
+                return False
+        parameter.grad = value
         task.direct.add(index)
-        if witness is not None:
-            # AccumulateGrad's recorded physical stream is the dW writer.
-            # The graph-task callback still joins a different backward caller.
-            return value
+        if self.stream is None or self.stream_name == 'default':
+            return True
         producer = self.stream
 
         def wait_for_writes(gradients, task=task, producer=producer):
@@ -392,7 +381,7 @@ class WeightGradientAccumulator:
             return gradients
 
         task.hooks.append(node.register_prehook(wait_for_writes))
-        return value
+        return True
 
     def accumulate(self, indices, callback, inputs):
         gid, task = self._task()
@@ -415,9 +404,7 @@ class WeightGradientAccumulator:
                 for index in indices:
                     if index is not None and index not in task.buffers:
                         parameter = self.originals[index]
-                        buffer = self._parameter_buffer(index, task)
-                        task.buffers[index] = (buffer if buffer is not None else
-                                               torch.zeros_like(parameter, dtype=get_grad_dtype(parameter)))
+                        task.buffers[index] = torch.zeros_like(parameter, dtype=get_grad_dtype(parameter))
                 # Zeroing private outputs depends only on parameter metadata.
                 # It can precede the producer event; callback reads cannot.
                 if ready is not None:
@@ -445,8 +432,6 @@ class WeightGradientAccumulator:
                         raise RuntimeError('Accumulation callback must preserve its supplied gradient buffers')
         except BaseException:
             self.failed = True
-            for index in task.direct:
-                self.originals[index].grad = None
             for hook in task.hooks:
                 hook.remove()
             task.hooks.clear()
@@ -502,9 +487,11 @@ class WeightGradientAccumulator:
         # The GraphTask cleanup still owns task. Hand private buffers to
         # autograd so a leaf with no grad can adopt their storage directly.
         for index in tuple(task.buffers):
-            if index not in task.direct:
-                value = task.buffers.pop(index)
-                result[index] = value if result[index] is None else result[index] + value
+            value = task.buffers[index]
+            if self.direct_parameter_grads and self._publish_fresh_gradient(index, task, value):
+                continue
+            del task.buffers[index]
+            result[index] = value if result[index] is None else result[index] + value
         return tuple(result)
 
 

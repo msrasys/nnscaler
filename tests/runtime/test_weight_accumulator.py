@@ -213,12 +213,9 @@ def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, m
 
             @staticmethod
             def backward(ctx, grad):
-                buffer = region._parameter_buffer(0, task)
-                results.append(buffer is not None)
-                if buffer is None:
-                    return grad
-                buffer.add_(grad)
-                return None
+                published = region._publish_fresh_gradient(0, task, grad.contiguous())
+                results.append(published)
+                return None if published else grad
 
         with torch.cuda.stream(stream) if device == 'cuda' else nullcontext():
             Contribution.apply(w).sum().backward()
@@ -234,7 +231,7 @@ def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, m
         torch.cuda.synchronize(w.device)
     torch.testing.assert_close(w.grad, torch.full_like(w, 3))
     w.grad = torch.full_like(w, 10)
-    step(default)  # Caller substituted storage; obtain a new native receipt.
+    step(default)  # Caller-substituted storage also receives ordinary autograd accumulation.
     step(default)
     torch.testing.assert_close(w.grad, torch.full_like(w, 12))
     w.grad = None
@@ -244,7 +241,7 @@ def test_direct_caller_requires_native_leaf_and_buffer_stream_evidence(device, m
     step(default)
     assert leaf is torch.autograd.graph.get_gradient_edge(w).node
     torch.testing.assert_close(w.grad, torch.full_like(w, 2))
-    assert results == [False, True, False, False, True, True, False]
+    assert results == [False, False, False, False, False, True, False]
 
 
 def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
@@ -353,7 +350,8 @@ def test_direct_leaf_grads_accumulate_across_microbatches_and_reset(device, reco
             ((rx @ ref).square().sum() + .3 * ref.square().sum()).backward()
             torch.testing.assert_close(w.grad, ref.grad)
             torch.testing.assert_close(x.grad, rx.grad)
-            assert records == [w.grad.data_ptr()] * 2
+            assert len(records) == 2 and records[0] == records[1]
+            assert (records[0] == w.grad.data_ptr()) == (micro == 0)
             assert not region.tasks
 
 
@@ -450,13 +448,40 @@ def test_live_forwards_have_separate_buffers():
     'kind,match',
     [('failure', 'backend failure'), ('replace', 'preserve'), ('shape', 'preserve')],
 )
-def test_failed_callbacks_do_not_publish_partial_buffers(kind, match):
-    x = torch.randn(4, 4, requires_grad=True)
-    weight = torch.nn.Parameter(torch.randn(4, 6))
-    actual, region = run([x], weight, [], kind=kind)
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('prior_microbatch', [False, True])
+def test_failed_callbacks_do_not_publish_partial_buffers(kind, match, device, prior_microbatch):
+    from nnscaler.runtime.stream import register_parameter_stream
+
+    x = torch.ones(3, 2, device=device, requires_grad=True)
+    weight = torch.nn.Parameter(torch.ones(2, 2, device=device))
+    register_parameter_stream(weight, 'default')
+    leaf = torch.autograd.graph.get_gradient_edge(weight).node
+
+    def graph(kind):
+        order = []
+        region = WeightGradientAccumulator('default', (weight,), defer_until_backward=True,
+                                           direct_parameter_grads=True)
+        controlled = region.after_backward(x)
+        with region.backward_point():
+            h = CommunicationAnchor.apply(controlled, order)
+        with region.operator():
+            return fragment(h, weight, order, kind=kind), region
+
+    if prior_microbatch:
+        graph('direct')[0].sum().backward()
+    prior = weight.grad
+    actual, region = graph(kind)
     with pytest.raises((ValueError, RuntimeError), match=match):
-        actual[0].sum().backward()
-    assert weight.grad is None and not region.tasks and region.failed
+        actual.sum().backward()
+    assert not region.tasks and region.failed
+    assert weight.grad is prior
+    if prior_microbatch:
+        torch.testing.assert_close(prior, torch.full_like(weight, 6))
+    graph('direct')[0].sum().backward()
+    torch.testing.assert_close(weight.grad, torch.full_like(weight, 12 if prior_microbatch else 6))
+    assert torch.autograd.graph.get_gradient_edge(weight).node is leaf
 
 
 def test_forward_scope_rejects_reuse_and_unbound_parameters():
@@ -514,8 +539,11 @@ def test_reducer_counts_one_contribution_for_multiple_fragments():
             assert weight.grad is None and not region.tasks
 
 
-def test_disabled_grad_mode_uses_the_backend_ordinary_path():
+def test_disabled_grad_mode_uses_the_backend_ordinary_path(monkeypatch):
     weight = torch.nn.Parameter(torch.randn(4, 6))
+    monkeypatch.setattr(torch._C, '_current_graph_task_id', None)
+    with pytest.raises(RuntimeError, match='requires PyTorch autograd graph-task support'):
+        WeightGradientAccumulator('test', (weight,))
     x = torch.randn(3, 4, requires_grad=True)
     records = []
     with torch.no_grad():
