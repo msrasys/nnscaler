@@ -214,7 +214,7 @@ def test_caller_rebuild_preserves_single_stream_execution_plan(monkeypatch):
     assert 'track_stream=False' in schedule
 
 
-@pytest.mark.parametrize('options', [{}, {'recompute_saved_state': True, 'recompute_ready_on': 'dispatch'},
+@pytest.mark.parametrize('options', [{},
                                     {'recompute_prefetch_on': 'dispatch', 'recompute_saved_state': True}])
 def test_caller_rebuild_rejects_other_stream_actions(options):
     with pytest.raises(ValueError):

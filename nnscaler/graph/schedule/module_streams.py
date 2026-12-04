@@ -480,6 +480,8 @@ def plan_module_streams(nodes, outputs, rules):
             if consumes_output or aliases_reader:
                 target = node if consumer_region is None else consumer_region.nodes[0]
                 joins[target].append(region.key)
+                # The caller joins before the first consumer forks. Later forks
+                # inherit that wait; early captures were checked above.
                 break
     return ordered, regions, dict(joins)
 

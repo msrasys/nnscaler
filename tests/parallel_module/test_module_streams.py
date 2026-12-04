@@ -171,6 +171,28 @@ def test_old_baseline_imports_and_retired_calls_receive_migration_errors():
 
 
 @replace_all_device_with('cpu', force=True)
+def test_multiple_consumer_streams_inherit_caller_join(tmp_path):
+    class Fanout(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.producer = torch.nn.Linear(8, 8)
+            self.first = torch.nn.Sigmoid()
+            self.second = torch.nn.ReLU()
+
+        def forward(self, x):
+            y = self.producer(x)
+            return self.first(y) + self.second(y) + y
+
+    rules = tuple(ModuleStreamRule(name, stream=name) for name in ('producer', 'first', 'second'))
+    parallelize(Fanout(), {'x': torch.randn(4, 8)}, 'dp', ComputeConfig(1, 1, module_streams=rules),
+                gen_savedir=tmp_path, load_module=False)
+    code = next(tmp_path.rglob('gencode0.py')).read_text()
+    join = ".join('module_stream_0')"
+    assert code.count(join) == 1
+    assert code.index(join) < code.index(".fork('module_stream_1'") < code.index(".fork('module_stream_2'")
+
+
+@replace_all_device_with('cpu', force=True)
 @pytest.mark.parametrize('workers', [1, 2])
 def test_codegen_splits_branch_and_joins_at_consumer(tmp_path, workers):
     parallelize(
