@@ -1,5 +1,24 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 import torch
+
+
+def test_fresh_thread_raises_only_the_node_tied_with_the_wait():
+    from nnscaler.runtime.backward import backward_boundaries, prioritize_backward
+
+    def run():
+        leaf = torch.ones(1, requires_grad=True)
+        first = leaf.sin()
+        second = first.square()
+        original_second = second.grad_fn._sequence_nr()
+        assert first.grad_fn._sequence_nr() == 0 < original_second
+        prioritize_backward((second,), backward_boundaries((leaf,)))
+        assert first.grad_fn._sequence_nr() == 1
+        assert second.grad_fn._sequence_nr() == original_second
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(run).result()
 
 
 def test_backward_priority_preserves_input_graph_boundaries_and_math():
