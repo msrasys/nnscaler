@@ -30,3 +30,14 @@ python -m pytest -q \
 The full focused CPU and CUDA regression set at `18a10d36` passed 402 tests. `AsyncTransport.register()` is the public anchor interface in module-stream protocol v2. Backend readiness and backward binding helpers are accessed through the runtime implementation. Older v1 adapters retain compatibility aliases for their registrar and result type.
 
 A transport state is an opaque backend-owned reference. Its logical routing must be stable through every retained adjoint. A backend may reuse its private ordered scratch and must own a snapshot of mutable user inputs if needed. PyTorch saved-tensor hooks and tensor version checks do not apply to this reference. The package protocol checks the backend programming interface. Each generated rank separately checks whether the registered operator implements the recorded ABI and required backward capability.
+
+## GPU trace of checkpoint input restoration
+
+Download the [synthetic trace](traces/checkpoint-restoration.json.gz) and open it in [Perfetto](https://ui.perfetto.dev). One B200 ran the same 4,096-element input through each implementation. A saved-tensor unpack hook delayed a device-to-device copy on the caller stream. Both traces use the same delay and sentinel. The two backward passes appear consecutively in a single recording.
+
+| Checkpoint implementation | GPU order observed | Gradient at every element |
+| --- | --- | ---: |
+| `14af32ce` | Replay finished reading the sentinel 101.743 ms before the restore write began. | −152 |
+| `18a10d36` | Replay began reading 0.992 µs after the restore write completed. | 24 |
+
+For `(2*x).square()` at `x = 3`, the derivative is 24. Select the fixed `cudaEventRecord` and `cudaStreamWaitEvent` slices carrying event ID 12, instance 3, to inspect the new caller-to-replay dependency. The trace retains 12 actual GPU kernels, four device copies, 28 CUDA API calls and eight synthetic ranges. The delay reproduces the race and is not a training-performance measurement.
