@@ -438,22 +438,28 @@ class WeightGradientAccumulator:
     def gradients(self, incoming):
         gid = torch._C._current_graph_task_id()
         task = self.tasks.get(gid)
-        if task is None:
-            return incoming  # E.g. an empty backend retaining ordinary zero grads.
-        if task.pending:
-            if self.backward_ready is not None and not self.backward_ready.captured:
-                raise RuntimeError('The weight backward anchor did not capture async input readiness')
-            self._run_pending(gid, task)
-        self.tasks.pop(gid, None)
-        self._join_accumulation(task)
         result = list(incoming)
-        if self.stream is not None and task.buffers:
-            task.handoff = _gradient_handoff(tuple(self.originals[i] for i in task.buffers), gid)
-        # The GraphTask cleanup still owns task. Hand private buffers to
-        # autograd so a leaf with no grad can adopt their storage directly.
-        for index, value in task.buffers.items():
-            result[index] = value if result[index] is None else result[index] + value
-        task.buffers.clear()
+        if task is not None:
+            if task.pending:
+                if self.backward_ready is not None and not self.backward_ready.captured:
+                    raise RuntimeError('The weight backward anchor did not capture async input readiness')
+                self._run_pending(gid, task)
+            self.tasks.pop(gid, None)
+            self._join_accumulation(task)
+            # Autograd may adopt a completed buffer as the first leaf gradient.
+            for index, value in task.buffers.items():
+                result[index] = value if result[index] is None else result[index] + value
+            task.buffers.clear()
+        if self.stream is not None:
+            parameters = tuple(p for p, grad in zip(self.originals, result) if grad is not None)
+            if parameters:
+                handoff = _gradient_handoff(parameters, gid)
+                if task is None:
+                    # An empty expert can return native zero gradients without
+                    # staging a callback. Its alias still publishes on this stream.
+                    queue_backward_cleanup(handoff)
+                else:
+                    task.handoff = handoff
         return tuple(result)
 
 

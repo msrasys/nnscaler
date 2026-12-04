@@ -370,6 +370,45 @@ def test_grads_survive_caller_reads_after_zero_grad(kind, external_caller, strea
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('also_stage', [False, True])
+def test_native_empty_expert_gradient_uses_same_caller_handoff(also_stage):
+    from nnscaler.runtime.stream import register_parameter_stream
+
+    class EmptyExpert(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, weight):
+            ctx.shape = weight.shape
+            return x
+
+        @staticmethod
+        def backward(ctx, dy):
+            # A zero derivative with no staged dW. AccumulateGrad materializes
+            # this expanded value on the leaf's own stream.
+            return dy, dy.new_zeros(()).expand(ctx.shape)
+
+    w = torch.nn.Parameter(torch.ones(128, 128, device='cuda'))
+    v = torch.nn.Parameter(torch.ones_like(w)) if also_stage else None
+    x = torch.ones_like(w, requires_grad=True)
+    name = 'empty-expert-weights'
+    params = (w, v) if also_stage else (w,)
+    for p in params:
+        register_parameter_stream(p, name)
+    with WeightGradientAccumulator(name, params) as region:
+        binding = prepare_weight_backward((w,))
+        out = EmptyExpert.apply(x, binding.parameters[0])
+        if also_stage:
+            out = out + fragment(x, v, [])
+    out.sum().backward()
+    torch.cuda._sleep(50_000_000)
+    read = w.grad.clone()
+    w.grad = None
+    del out
+    with torch.cuda.stream(region.stream):
+        scratch = [torch.empty_like(w).fill_(float('nan')) for _ in range(32)]
+    torch.testing.assert_close(read, torch.zeros_like(read))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
 def test_partial_cuda_publication_removes_capture_hook_when_engine_aborts():
     w = torch.nn.Parameter(torch.ones(8, 8, device='cuda'))
     x = torch.ones_like(w, requires_grad=True)
