@@ -31,40 +31,44 @@ resume fields to move a whole branch. `launch_after`/`resume_after` capture inpu
 readiness before their anchors and submit the branch afterwards. Without a
 launch anchor, the branch stays in its original position.
 
-For communication operators, register a submission/binding implementation:
+`AsyncTransport` defines the backend interface for a differentiable asynchronous
+operation. The forward submits work and returns `(outputs, state, wait)`. Its
+adjoint takes `(state, *output_gradients)` and returns `(input_gradients, wait)`.
+Both sets of values are tuples. `wait()` joins the work to the consuming stream;
+`None` means the backend has already ordered it. Positional inputs identify the
+autograd edges. Keyword options carry process groups, routing indices or other
+metadata. The opaque state can hold a transport handle through retained backwards.
 
 ```python
-from nnscaler import AsyncResult, register_async_op
+from nnscaler import AsyncTransport, register_async_op
 
-register_async_op(dispatch, submit=enqueue_dispatch, complete=bind_dispatch,
+transfer = AsyncTransport(submit_transfer, submit_adjoint)
+
+def move(x, *, group):
+    return transfer(x, group=group)
+
+def bind_move(prepared, x, *, group):
+    return transfer.bind(prepared, x)
+
+register_async_op(move, submit=transfer.submit, complete=bind_move,
                   supports_backward=True, abi=1)
 ```
 
-`enqueue_dispatch(*args, **kwargs)` returns `AsyncResult(prepared, wait)`. It
-submits communication and protects storage used on its private streams. `wait()`
-joins that work to the consuming stream. `bind_dispatch(prepared, *args, **kwargs)`
-then attaches the operator's autograd behavior without submitting it again.
-It must use the supplied inputs, which can include backward-ordering identities.
-Differentiable preparation, such as selecting routing probabilities, may run
-during submission; the transport's controlled input edge is bound at completion.
-Such preparation can change autograd's ready-queue order. Its binding can use
-`runtime.backward.prioritize_backward` with the original input boundaries to
-keep the caller's backward submission ahead of the side branch.
+An operator that prepares differentiable inputs early can declare its local
+edges with `transport.bind(prepared, *inputs, preparation=(values, sources))`.
+The runtime binds the inputs supplied at completion, schedules the adjoint,
+and releases independent backward work before installing the result wait.
+It guards submitted inputs and payloads until the join. Set `manages_lifetime=True`
+when the backend already protects every input, output and opaque owner on its
+private streams and the caller. A backend must drain any work it enqueued if
+an error interrupts submission before it can return a completion event.
 
-The registration defaults to forward submission. A backend implementing the
-backward launch protocol below declares `supports_backward=True`. A synchronous
-fallback for a scheduled backward anchor can call
-`runtime.backward.require_async_backend("backend name")` before executing.
-Increment `abi` when a backend changes the interface expected by generated
-code. Each rank records the capabilities used by its schedule and checks them
-on cache reuse and module load. `MATCH` reports incompatible registrations
-and `MOO` regenerates the schedule.
-
-By default NNScaler also guards submitted inputs and payloads until the join.
-A backend that already records **all** input/output storage on its private
-streams and the caller, and retains opaque owners, may return
-`AsyncResult(..., manages_lifetime=True)` to avoid redundant traversal. This is
-an explicit backend ownership contract; other operators keep the default guard.
+`nnscaler.MODULE_STREAM_PROTOCOL_VERSION` identifies this runtime interface.
+Each operator's `abi` identifies the contract used by previously generated
+rank files. Increment it for an incompatible change. `MATCH` rejects a package
+with incompatible registrations. `MOO` regenerates its schedule. A synchronous
+fallback may call `runtime.backward.require_async_backend("backend name")`
+to reject an active window that requires the asynchronous implementation.
 
 With `stream='default'` and `launch_after`, the caller submits the backend
 operation, runs the independent branch, then joins the result. The compiler
@@ -90,13 +94,15 @@ write that could alias its inputs, including a write through a view. This
 conservative join also covers writes whose storage identity is unknown at
 compile time.
 
-Rules can also be supplied as JSON through `NNSCALER_MODULE_STREAMS`. Resolved
+The training CLI reads JSON rules from `NNSCALER_MODULE_STREAMS`. In Python,
+`ComputeConfig(1, 1, **ComputeConfig.stream_options_from_env())` opts into the
+same launch settings. A plain `ComputeConfig` has fixed defaults. Resolved
 rules and their compiler ABI are serialized in the compute configuration and
 invalidate generated-code reuse when changed. Regenerate plans made with older
 experimental launch modes. ZeRO 0/1 are supported.
 
 `ComputeConfig.max_pending_backward_tasks` optionally bounds CPU submission of
-complete scheduled CUDA backwards. Its environment default is
+complete scheduled CUDA backwards. The launcher's environment setting is
 `NNSCALER_MAX_PENDING_BACKWARD_TASKS` (`0`, unlimited). A positive limit waits
 for the oldest backward's caller-stream completion before submitting another.
 This limits storage awaiting cross-stream reclamation without changing the
@@ -108,24 +114,18 @@ all side-stream work must be joined to its caller before leaving the scope.
 ## Backward and checkpoint readiness
 
 With `stream='default'` and `launch_after`, set `overlap_backward=True` to
-schedule the independent backward after the async backend submits. The backend
-captures its launch point in forward and records readiness immediately before
-submitting backward communication.
+schedule the independent backward after the async backend submits. The runtime records input readiness immediately before it invokes the
+transport adjoint.
 
 `backward_on` can select a later anchor independently of forward placement.
 The compiler retains the required graph edges and prioritizes the selected
 backward branch without moving its input or parameter accumulators. The anchor
 must remain on the caller stream and follow all selected forward chunks.
 
-For caller-stream backward overlap, the cooperating backend invokes its custom
-autograd Function with `nnscaler.apply_async_backward(Function, *args)`. It
-captures the launch point in forward and returns
-`nnscaler.finish_async_backward(point, event.current_stream_wait, gradients)`
-after submitting its backward transport. Pass `None` for a synchronous result.
-The input boundary releases independent backward work, joins the result event
-and then publishes the gradients to their consumers. Each invocation and
-autograd task owns its gradients. The backend must keep every input and output
-storage safe on its private stream until completion.
+At the input boundary the runtime releases independent backward work, joins the
+result event, and publishes gradients to their consumers. Each invocation and
+autograd task owns its gradients. The backend protects its private-stream
+storage until completion.
 
 ```python
 ModuleStreamRule('*.mlp', stream='experts', recompute_only=True)
@@ -162,10 +162,9 @@ the segment returns; saved inputs and parameters retain their version checks.
 Nested checkpoints, higher-order gradients and graph capture are unsupported.
 As with module streams, custom operators in the selected checkpoint must be pure.
 
-For backward prefetch, the backend calls the captured launch point's
-`record_ready()` before submission and `submitted()` immediately afterwards,
-before waiting for communication results. This also supports an aggregate launch
-point shared with other backward branches.
+The transport binding opens the backward prefetch window as soon as the adjoint
+has submitted its work. A checkpoint and independent backward branch can share
+one launch point.
 
 ## Runtime branch API
 
@@ -226,22 +225,17 @@ aliases carry autograd control edges. The backend submits ready dW on its caller
 before it installs the communication result wait. Deferred callbacks and
 their inputs belong to one backward task. This also preserves partial-gradient
 requests and the original checkpoint boundary. The anchor must be a registered
-async operator using `capture_async_backward()`, `record_ready()` and
-`finish_async_backward()`.
+async operator with a transport adjoint.
 
-`accumulate_weight_grads=True` allows a cooperative backend to add directly to
-native parameter gradients, avoiding a temporary dW buffer and its final add.
-CUDA parameters must have exclusive compiler-proven affinity to the dW stream.
-The caller rule prepares new gradient edges on the active stream. Existing
-autograd nodes and reducer hooks retain their original stream affinity.
-For caller-stream dW, direct accumulation also requires a previous ordinary
-publication by the same leaf node on the device's physical default stream.
-Changing the caller stream or replacing an existing gradient buffer uses
-ordinary publication; a later backward can reuse the newly verified buffer.
-Tensor hooks, reducer-owned parameters and partial `autograd.grad` requests
-retain ordinary gradient publication. This option requires serialized backward
-tasks and does not support custom AccumulateGrad node hooks. Callbacks always
-add to the supplied buffer, which may contain earlier microbatch contributions.
+`accumulate_weight_grads=True` can publish a completed private buffer as a fresh
+native leaf gradient. A callback works on task-owned storage. When a previous
+microbatch already owns `.grad`, autograd adds the contribution after the callbacks
+succeed. This preserves that earlier gradient if a later callback raises.
+CUDA parameters require compiler-proven affinity to the dW stream. Caller-stream
+publication also requires an ordinary publication by the same leaf node on the
+physical default stream. Tensor hooks, reducer-owned parameters and partial
+`autograd.grad` requests use ordinary publication. This option requires serialized
+backwards and excludes custom AccumulateGrad node hooks.
 
 `WeightGradientAccumulator(stream, parameters)` is a context manager scoped to
 one forward invocation. A cooperative backend binds parameters using

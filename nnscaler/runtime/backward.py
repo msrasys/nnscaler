@@ -15,6 +15,17 @@ from .stream import wait_on_other_stream
 _active = local()
 
 
+def require_graph_task_api(feature, *, inspect_nodes=False):
+    names = ('_current_graph_task_id', '_will_engine_execute_node') if inspect_nodes else ('_current_graph_task_id',)
+    if any(not callable(getattr(torch._C, name, None)) for name in names):
+        raise RuntimeError(f'{feature} requires PyTorch autograd graph-task support')
+
+
+def _require_node_priority(node):
+    if not callable(getattr(node, '_sequence_nr', None)) or not callable(getattr(node, '_set_sequence_nr', None)):
+        raise RuntimeError('backward_on requires PyTorch autograd node priority support')
+
+
 class _StreamBoundary(torch.autograd.Function):
     @staticmethod
     def forward(ctx, value):
@@ -83,8 +94,7 @@ def prioritize_backward(outputs, boundaries):
         if node is None or node in seen or node in boundaries:
             continue
         seen.add(node)
-        if not hasattr(node, '_sequence_nr') or not hasattr(node, '_set_sequence_nr'):
-            raise RuntimeError('backward_on requires PyTorch autograd node priority support')
+        _require_node_priority(node)
         sequence = node._sequence_nr()
         # AccumulateGrad has UINT64_MAX priority; already promoted nodes are
         # idempotent. Dependencies still determine when a node becomes ready.
@@ -239,11 +249,14 @@ class CallerBackwardWindow(BackwardLaunchPoint):
         device = values[0].device
         self.stream = torch.cuda.current_stream(device) if device.type == 'cuda' else None
         self.indices = indices
+        require_graph_task_api('backward_on')
         gated = _WaitForBackward.apply(self, *values)
         # The gate is private and has exactly one contributor per slot. Prefer
         # every released branch over joining the backend, irrespective of how
         # recently its forward nodes were constructed.
-        gated[0].grad_fn._set_sequence_nr(0)
+        gate = gated[0].grad_fn
+        _require_node_priority(gate)
+        gate._set_sequence_nr(0)
         controlled = _ReleaseBackwardBranches.apply(len(values), *gated, *self.dependencies)
         self.dependencies = ()
         args = list(args)

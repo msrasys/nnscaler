@@ -4,10 +4,76 @@
 import pytest
 import torch
 
-from nnscaler import AsyncResult, ModuleStreams, register_async_op
-from nnscaler.runtime.stream import drain_stream_holds
+from nnscaler import AsyncResult, AsyncTransport, ModuleStreams, register_async_op
+from nnscaler.runtime.stream import AsyncOperators, drain_stream_holds
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+
+
+def test_transport_binds_replaced_input_and_waits_for_adjoint():
+    order = []
+
+    def submit(x):
+        assert not torch.is_grad_enabled()
+        return (2 * x,), 'handle', lambda: order.append('forward')
+
+    def adjoint(handle, delta):
+        assert handle == 'handle'
+        gradient = torch.empty_like(delta)
+        def wait():
+            order.append('adjoint')
+            gradient.copy_(2 * delta)
+        return (gradient,), wait
+
+    transport = AsyncTransport(submit, adjoint)
+    original = torch.tensor(3., requires_grad=True)
+    rebound = original.detach().requires_grad_()
+    with AsyncOperators() as ops:
+        pending = ops.submit(transport, original)
+        assert not order
+        out, = pending.complete(rebound)
+    out.backward(retain_graph=True)
+    out.backward()
+    assert order == ['forward', 'adjoint', 'adjoint']
+    assert original.grad is None and rebound.grad.item() == 4.
+    assert out.grad_fn.state is None
+
+
+@pytest.mark.parametrize('invalid_forward', [True, False])
+def test_transport_drains_invalid_payload_or_gradient_arity(invalid_forward):
+    order = []
+    def submit(x):
+        return (x if invalid_forward else (x,)), None, lambda: order.append('forward')
+
+    transport = AsyncTransport(submit, lambda state, dy: ((), lambda: order.append('adjoint')))
+    x = torch.tensor(1., requires_grad=True)
+    if invalid_forward:
+        with pytest.raises(TypeError, match='outputs must be a tuple'):
+            transport(x)
+        assert order == ['forward']
+    else:
+        out, = transport(x)
+        with pytest.raises(ValueError, match='one gradient'):
+            out.backward()
+        assert order == ['forward', 'adjoint']
+
+
+@pytest.mark.parametrize('missing', ['task', 'priority'])
+def test_missing_private_api_is_reported_only_for_scheduled_backward(monkeypatch, missing):
+    from nnscaler.runtime.backward import CallerBackwardWindow, _WaitForBackward
+
+    x = torch.tensor(1., requires_grad=True)
+    if missing == 'task':
+        monkeypatch.setattr(torch._C, '_current_graph_task_id', None)
+    else:
+        gate, = _WaitForBackward.apply(None, x)
+        monkeypatch.setattr(type(gate.grad_fn), '_set_sequence_nr', None)
+    transport = AsyncTransport(lambda x: ((x.clone(),), None, None), lambda state, dy: ((dy,), None))
+    out, = transport(x)
+    out.backward()
+    assert x.grad.item() == 1.
+    with CallerBackwardWindow((x.sin(),)), pytest.raises(RuntimeError, match='backward_on requires PyTorch autograd'):
+        transport(x)
 
 
 class PreparedSquare(torch.autograd.Function):

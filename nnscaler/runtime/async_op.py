@@ -12,8 +12,13 @@ Backends must protect storage used on their private streams until that join.
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import torch
+
+from . import backward
 from .stream import input_stream_lifetime
 
+# Public ABI for module placement, async transports, checkpoint replay and dW.
+MODULE_STREAM_PROTOCOL_VERSION = 1
 _operators = {}
 
 
@@ -26,14 +31,109 @@ class AsyncResult:
     manages_lifetime: bool = False
 
 
+def _completed():
+    pass
+
+
+def _protected_wait(wait, values):
+    def join():
+        try:
+            wait()
+        finally:
+            with input_stream_lifetime(values, True):
+                pass
+    return join
+
+
+class _TransportBinding(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, transport, state, outputs, *inputs):
+        ctx.transport, ctx.state = transport, state
+        ctx.point = backward.capture_async_backward()
+        return outputs
+
+    @staticmethod
+    def backward(ctx, *output_grads):
+        if ctx.transport is None:
+            raise RuntimeError('Transport backward state was released; use retain_graph=True for repeated backward')
+        try:
+            if ctx.point is not None:
+                ctx.point.record_ready()
+            gradients, wait = ctx.transport.adjoint(ctx.state, *output_grads)
+            if wait is not None and not callable(wait):
+                raise TypeError('Transport adjoint must return a callable wait or None')
+            if wait is not None and not ctx.transport.manages_lifetime:
+                wait = _protected_wait(wait, (ctx.state, output_grads, gradients))
+            if not isinstance(gradients, tuple) or len(gradients) != len(ctx.needs_input_grad) - 3:
+                if wait is not None:
+                    wait()
+                raise ValueError('Transport adjoint must return one gradient per positional input')
+            return backward.finish_async_backward(ctx.point, wait, (None, None, None, *gradients))
+        finally:
+            keep_graph = getattr(torch._C._autograd, '_get_current_graph_task_keep_graph', None)
+            if keep_graph is not None and not keep_graph():
+                ctx.state = ctx.transport = None
+
+
+class AsyncTransport:
+    """Bind a forward transport and its adjoint to PyTorch autograd.
+
+    Positional inputs are differentiable edges; keyword options are metadata.
+    `submit(*inputs, **options)` returns (outputs, backward_state, wait).
+    `adjoint(backward_state, *output_grads)` returns (input_grads, wait).
+    Both return tuples of values; a synchronous result can use wait=None.
+    A backend must protect its private-stream storage until its event is joined,
+    and drain any unreported work if it raises before returning the event.
+    """
+
+    def __init__(self, submit, adjoint, *, manages_lifetime=False):
+        if not callable(submit) or not callable(adjoint) or type(manages_lifetime) is not bool:
+            raise TypeError('A transport requires submit and adjoint callbacks and a boolean lifetime contract')
+        self._submit = submit
+        self.adjoint = adjoint
+        self.manages_lifetime = manages_lifetime
+
+    def submit(self, *inputs, **options):
+        with torch.no_grad():
+            outputs, state, wait = self._submit(*inputs, **options)
+        if wait is not None and not callable(wait):
+            raise TypeError('Transport submit must return a callable wait or None')
+        if not isinstance(outputs, tuple):
+            if wait is not None:
+                if not self.manages_lifetime:
+                    wait = _protected_wait(wait, (inputs, options, outputs, state))
+                wait()
+            raise TypeError('Transport outputs must be a tuple')
+        return AsyncResult((outputs, state), _completed if wait is None else wait, self.manages_lifetime)
+
+    def bind(self, prepared, *inputs, preparation=None):
+        """Bind the submitted values to the current (possibly reordered) inputs.
+
+        For differentiable work done before submission, preparation=(outputs,
+        sources) identifies its local edges in the caller's backward window.
+        """
+        if preparation is not None:
+            values, sources = preparation
+            backward.prioritize_backward(values, backward.backward_boundaries(sources))
+        outputs, state = prepared
+        return backward.apply_async_backward(_TransportBinding, self, state, outputs, *inputs)
+
+    @property
+    def _nnscaler_async_op(self):
+        return self.submit, self.bind
+
+    def __call__(self, *inputs, **options):
+        return PendingOp(self, inputs, options).complete(*inputs)
+
+
 def register_async_op(operator, *, submit, complete, supports_backward=False, abi=1):
     """Register an imported Python operator's submit/complete implementation.
 
     ``complete(prepared_value, *inputs, **kwargs)`` must preserve the operator's
     values and gradients. It must use the supplied inputs for autograd, since
     the compiler can add backward ordering identities after submission.
-    Set supports_backward when the backend captures the backward launch point
-    and notifies it before waiting. Bump abi when generated callers must change.
+    Set supports_backward for operations bound through AsyncTransport or an
+    equivalent lower-level implementation. Bump abi when generated callers must change.
     """
     if not all(callable(fn) for fn in (operator, submit, complete)):
         raise TypeError('Async operator implementations must be callable')
@@ -63,6 +163,7 @@ class PendingOp:
         if not isinstance(result, AsyncResult) or not callable(result.wait):
             raise TypeError('Async submission must return AsyncResult(value, wait)')
         if type(result.manages_lifetime) is not bool:
+            _protected_wait(result.wait, (args, kwargs, result.value))()
             raise TypeError('manages_lifetime must be a boolean')
         self._result = result
 
