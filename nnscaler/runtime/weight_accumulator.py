@@ -69,6 +69,55 @@ class _AccumulationTask:
     buffers: dict = field(default_factory=dict)
     pending: list = field(default_factory=list)
     done: object = None
+    handoff: object = None
+
+
+def _gradient_handoff(parameters, gid):
+    """Protect the storage autograd actually publishes on the backward caller."""
+    captured = []
+    hooks = []
+    leaf = next((p for p in parameters if p.is_leaf), None)
+    inspect_node = getattr(torch._C, '_will_engine_execute_node', None)
+    if leaf is not None and callable(inspect_node):
+        try:
+            inspect_node(torch.autograd.graph.get_gradient_edge(leaf).node)
+            need_capture = False
+        except RuntimeError:
+            # autograd.grad captures leaf inputs without executing AccumulateGrad.
+            need_capture = True
+    else:
+        need_capture = True
+    if need_capture:
+        # Capture the result after all incoming edges have accumulated. A
+        # multi-contributor autograd.grad can return different storage from
+        # both the dW buffer and .grad. The engine already owns this result.
+        def capture(grad):
+            if grad is not None and torch._C._current_graph_task_id() == gid:
+                captured.append(grad.detach())
+
+        try:
+            for parameter in parameters:
+                hooks.append(parameter.register_hook(capture))
+        except BaseException:
+            for hook in hooks:
+                hook.remove()
+            raise
+
+    def handoff():
+        for hook in hooks:
+            hook.remove()
+        # Engine final callbacks run on backward's invoking stream, after
+        # native publication. record_stream is a no-op on the allocation stream.
+        caller = torch.cuda.current_stream(parameters[0].device)
+        for parameter in parameters:
+            if parameter.is_leaf or parameter.retains_grad:
+                gradient = parameter.grad
+                if gradient is not None:
+                    gradient.record_stream(caller)
+        for gradient in captured:
+            gradient.record_stream(caller)
+
+    return handoff
 
 
 class _CallerWeightLaunch(BackwardLaunchPoint):
@@ -290,8 +339,12 @@ class WeightGradientAccumulator:
 
             def cleanup(region=self, task=task):
                 pending = region.tasks.pop(gid, None)
-                if pending is not None:
-                    region._join_accumulation(task)
+                try:
+                    if pending is not None:
+                        region._join_accumulation(task)
+                finally:
+                    if task.handoff is not None:
+                        task.handoff()
 
             queue_backward_cleanup(cleanup)
         return gid, self.tasks[gid]
@@ -394,6 +447,8 @@ class WeightGradientAccumulator:
         self.tasks.pop(gid, None)
         self._join_accumulation(task)
         result = list(incoming)
+        if self.stream is not None and task.buffers:
+            task.handoff = _gradient_handoff(tuple(self.originals[i] for i in task.buffers), gid)
         # The GraphTask cleanup still owns task. Hand private buffers to
         # autograd so a leaf with no grad can adopt their storage directly.
         for index, value in task.buffers.items():

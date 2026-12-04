@@ -312,21 +312,82 @@ def test_leaf_grads_preserve_partial_backward_and_tensor_hooks(hooked):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_grads_survive_caller_reads_after_zero_grad():
+@pytest.mark.parametrize('kind', ['adopted', 'existing', 'grad', 'grad_multiple_inputs'])
+@pytest.mark.parametrize('external_caller', [False, True])
+@pytest.mark.parametrize('stream', ['accumulator_test', 'default'])
+def test_grads_survive_caller_reads_after_zero_grad(kind, external_caller, stream):
     from nnscaler.runtime.stream import register_parameter_stream
+
     w = torch.nn.Parameter(torch.randn(128, 128, device='cuda'))
-    register_parameter_stream(w, 'accumulator_test')
+    register_parameter_stream(w, stream)
     x = torch.randn(256, 128, device='cuda', requires_grad=True)
-    outputs, region = run([x], w, [])
-    outputs[0].sum().backward()
-    expected = w.grad.cpu()
-    torch.cuda._sleep(50_000_000)
-    read = w.grad.clone()
-    w.grad = None
-    del outputs
-    with torch.cuda.stream(region.stream):
-        scratch = [torch.empty_like(w).fill_(float('nan')) for _ in range(32)]
-    torch.testing.assert_close(read.cpu(), expected)
+    order = []
+    forward = torch.cuda.current_stream()
+    caller = torch.cuda.Stream() if external_caller else forward
+    if stream == 'default':
+        region = WeightGradientAccumulator(stream, (w,), defer_until_backward=True)
+        controlled = region.after_backward(x)
+        with region.backward_point():
+            h = CommunicationAnchor.apply(controlled, order)
+        with region.operator():
+            output = fragment(h, w, order)
+    else:
+        (output,), region = run([x], w, order)
+    loss = output.sum()
+    region.stream.wait_stream(forward)
+    if kind == 'existing':
+        with torch.cuda.stream(region.stream):
+            w.grad = torch.ones_like(w)
+    if kind == 'grad_multiple_inputs':
+        # The aggregate captured by autograd.grad can own different storage
+        # from the gradient published by the cooperative edge.
+        with torch.cuda.stream(region.stream):
+            extra = (w * 0.3).sum()
+        forward.wait_stream(region.stream)
+        loss = loss + extra
+    caller.wait_stream(region.stream)
+    caller.wait_stream(forward)
+    with torch.cuda.stream(caller):
+        if kind.startswith('grad'):
+            grad, = torch.autograd.grad(loss, (w,))
+            assert w.grad is None
+        else:
+            loss.backward()
+            grad = w.grad
+        expected = grad.cpu()
+        torch.cuda._sleep(50_000_000)
+        read = grad.clone()
+        w.grad = None
+        del grad
+    del output, loss
+    scratch = []
+    for producer in {region.stream, forward} - {caller}:
+        with torch.cuda.stream(producer):
+            scratch.extend(torch.empty_like(w).fill_(float('nan')) for _ in range(32))
+    with torch.cuda.stream(caller):
+        torch.testing.assert_close(read.cpu(), expected)
+    assert not region.tasks and not w._backward_hooks
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_partial_cuda_publication_removes_capture_hook_when_engine_aborts():
+    w = torch.nn.Parameter(torch.ones(8, 8, device='cuda'))
+    x = torch.ones_like(w, requires_grad=True)
+    (out,), region = run([x], w, [])
+    loss = out.sum()
+    def abort(grad):
+        raise RuntimeError('stop at leaf')
+
+    handle = w.register_hook(abort)
+    with pytest.raises(RuntimeError, match='stop at leaf'):
+        torch.autograd.grad(loss, (w,), retain_graph=True)
+    assert list(w._backward_hooks.values()) == [abort]
+    handle.remove()
+    dx, = torch.autograd.grad(loss, (x,), retain_graph=True)
+    dw, = torch.autograd.grad(loss, (w,))
+    torch.testing.assert_close(dx, torch.full_like(x, 8))
+    torch.testing.assert_close(dw, torch.full_like(w, 8))
+    assert not region.tasks and not w._backward_hooks and w.grad is None
 
 
 @pytest.mark.parametrize('kind', ['direct', 'legacy'])
