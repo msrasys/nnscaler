@@ -37,21 +37,28 @@ adjoint takes `(state, *output_gradients)` and returns `(input_gradients, wait)`
 Both sets of values are tuples. `wait()` joins the work to the consuming stream;
 `None` means the backend has already ordered it. Positional inputs identify the
 autograd edges. Keyword options carry process groups, routing indices or other
-metadata. The opaque state can hold a transport handle through retained backwards.
+metadata.
+
+The binding keeps `state` by reference for every adjoint of the invocation,
+including repeated backward with `retain_graph=True`. The backend owns the
+state. Its meaning must remain fixed through the last adjoint. A handle may
+contain private scratch if the backend orders all accesses and can reuse the
+handle on each retained backward. Code receiving the handle may pass it back
+to the backend but must leave its contents alone. State bypasses
+`save_for_backward`, so PyTorch's saved-tensor hooks and in-place version
+checks do not apply. A backend that needs a snapshot of mutable routing
+metadata must own a copy. Model activations that require autograd's version
+checks or offload hooks belong in a `Function`'s `save_for_backward` tensors.
 
 ```python
-from nnscaler import AsyncTransport, register_async_op
+from nnscaler import AsyncTransport
 
 transfer = AsyncTransport(submit_transfer, submit_adjoint)
 
 def move(x, *, group):
     return transfer(x, group=group)
 
-def bind_move(prepared, x, *, group):
-    return transfer.bind(prepared, x)
-
-register_async_op(move, submit=transfer.submit, complete=bind_move,
-                  supports_backward=True, abi=1)
+transfer.register(move, abi=1)
 ```
 
 The runtime binds the inputs supplied at completion, schedules the adjoint,
@@ -61,9 +68,16 @@ when the backend already protects every input, output and opaque owner on its
 private streams and the caller. A backend must drain any work it enqueued if
 an error interrupts submission before it can return a completion event.
 
-`nnscaler.MODULE_STREAM_PROTOCOL_VERSION` identifies this runtime interface.
-Each operator's `abi` identifies the contract used by previously generated
-rank files. Increment it for an incompatible change. `MATCH` rejects a package
+`AsyncTransport.register` is the public registration interface in protocol
+version 2. Operators with model-specific routing preparation can supply
+`submit=` and `complete=` adapters. The backward launch and wait primitives
+belong to the runtime. `nnscaler.MODULE_STREAM_PROTOCOL_VERSION` lets client libraries select a
+compatible NNScaler runtime before they register transports or construct
+policies. Each generated rank separately records the async operators its
+schedule uses, the required backward capability, and each operator's `abi`.
+Loading the rank verifies those registrations. A forward-only placement
+accepts either backward capability. Increment an operator's `abi` when its
+contract with generated code changes. `MATCH` rejects a package
 with incompatible registrations. `MOO` regenerates its schedule. A synchronous
 fallback may call `runtime.backward.require_async_backend("backend name")`
 to reject an active window that requires the asynchronous implementation.
@@ -134,6 +148,9 @@ ModuleStreamRule('*.mlp', stream='experts', recompute_only=True)
 A recompute-only rule keeps the original forward placement and selects the
 stream for a complete non-reentrant checkpoint replay. Each backward consumer
 waits for the reconstructed tensors and protects their storage lifetime.
+When outer saved-tensor hooks restore checkpoint inputs, the replay stream
+also waits for the caller's restoration work. Ordinary replay starts as soon
+as its forward dependencies are ready.
 For backward overlap with async communication, use a caller-stream prefetch
 rule. It can reuse a registered checkpoint tail with `recompute_saved_state=True`.
 
@@ -185,8 +202,6 @@ Forks wait for their input producers; joins use the individual region's event.
 `stream(name)` returns a shared named stream on the current device.
 `handoff(name, tensors)` orders that stream after the current producer and
 places tensor backward edges there without adding GPU arithmetic.
-`nnscaler.after_backward(value, dependencies, point=None)` adds control edges carrying
-no tensor gradients, avoiding a premature wait on an asynchronous consumer.
 
 Declare an operator that manages internal streams with
 `ComputeConfig(..., multi_stream_ops=('my_backend.operator',))` or

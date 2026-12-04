@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import nnscaler
+from nnscaler.runtime.backward import capture_async_backward
 import nnscaler.runtime.checkpoint_stream
 from nnscaler.codegen.emit import FuncEmission
 from nnscaler.codegen.lifecycle import LifeCycle
@@ -163,7 +164,7 @@ def test_caller_backward_prefetch_reuses_short_replay_or_falls_back(monkeypatch,
     class Anchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod

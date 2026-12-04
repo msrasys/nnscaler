@@ -8,7 +8,8 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from nnscaler import AsyncResult, ComputeConfig, ModuleStreamRule, parallelize, register_async_op, register_op
+from nnscaler import ComputeConfig, ModuleStreamRule, parallelize, register_op
+from nnscaler.runtime.async_op import AsyncResult, register_async_op
 from nnscaler.parallel import _load_parallel_module_class
 from nnscaler.runtime.async_op import PendingOp
 from nnscaler.runtime.backward import apply_async_backward, capture_async_backward, finish_async_backward
@@ -118,7 +119,7 @@ def test_caller_window_does_not_reorder_random_draws(tmp_path, op):
 
 @replace_all_device_with('cpu', force=True)
 def test_generated_caller_branch_between_async_submission_and_wait(tmp_path, monkeypatch):
-    from nnscaler import apply_async_backward, capture_async_backward, finish_async_backward
+    from nnscaler.runtime.backward import apply_async_backward, capture_async_backward, finish_async_backward
 
     stages = []
 

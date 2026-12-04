@@ -14,7 +14,7 @@ from nnscaler.policies import pas_dp
 from nnscaler.ir.operator import IRFwOperation
 from ..runtime.test_weight_accumulator import fragment
 from ..utils import new_empty, replace_all_device_with
-from nnscaler import register_async_op
+from nnscaler.runtime.async_op import register_async_op
 
 COMMUNICATION = None
 

@@ -6,6 +6,7 @@ import torch
 from torch.utils.checkpoint import checkpoint, CheckpointError
 
 import nnscaler
+from nnscaler.runtime.backward import capture_async_backward
 from nnscaler.runtime.checkpoint_prefetch import Budget, Prefetch
 
 
@@ -26,7 +27,7 @@ def test_prefetched_values_preserve_math_and_repeat_backward(when):
     class Anchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod
@@ -154,7 +155,7 @@ def test_failed_backward_releases_reservation_and_retained_graph_can_retry():
     class FailOnce(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             ctx.fail = True
             return value.clone()
 
@@ -188,7 +189,7 @@ def test_caller_backward_reuses_one_layer_budget_in_a_single_graph_task():
     class Anchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod
@@ -224,7 +225,7 @@ def test_pruned_backward_cache_does_not_count_as_reused():
     class Anchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value, independent):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value + independent
 
         @staticmethod
@@ -309,7 +310,7 @@ def test_input_mutation_after_prefetch_still_rejects_stale_values(when):
     class MutatingAnchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod
@@ -448,7 +449,7 @@ def test_missing_backward_readiness_is_rejected_before_replay():
     class BrokenAnchor(torch.autograd.Function):
         @staticmethod
         def forward(ctx, value):
-            ctx.point = nnscaler.capture_async_backward()
+            ctx.point = capture_async_backward()
             return value.clone()
 
         @staticmethod

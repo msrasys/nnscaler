@@ -25,12 +25,8 @@ from nnscaler.graph.parser.register import register_op
 from nnscaler.graph.schedule.module_streams import ModuleStreamRule
 from nnscaler.runtime.weight_accumulator import WeightGradientAccumulator, prepare_weight_backward
 from nnscaler.runtime.stream import ModuleStreams
-from nnscaler.runtime.async_op import AsyncResult, AsyncTransport, MODULE_STREAM_PROTOCOL_VERSION, register_async_op
+from nnscaler.runtime.async_op import AsyncTransport, MODULE_STREAM_PROTOCOL_VERSION
 from nnscaler.runtime.checkpoint_tail import checkpoint_save_for_backward, register_checkpoint_tail
-from nnscaler.runtime.backward import (
-    BackwardLaunchPoint, BackwardValue, after_backward, apply_async_backward,
-    capture_async_backward, finish_async_backward,
-)
 from nnscaler.runtime.function.function import (
     anchor,
     constant_folding,
@@ -43,6 +39,18 @@ from nnscaler.utils import (
     mark_dynamic,
     get_dynamic,
 )
+
+
+def __getattr__(name):
+    # Protocol-v1 adapters imported the raw registrar and result type. Older
+    # generated modules also evaluated BackwardValue in Python annotations.
+    if name in ('AsyncResult', 'register_async_op'):
+        from nnscaler.runtime import async_op
+        return getattr(async_op, name)
+    if name == 'BackwardValue':
+        from nnscaler.runtime.backward import BackwardValue
+        return BackwardValue
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 
 def init():

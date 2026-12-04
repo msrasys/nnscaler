@@ -4,7 +4,8 @@
 import pytest
 import torch
 
-from nnscaler import AsyncResult, AsyncTransport, ModuleStreams, register_async_op
+from nnscaler import AsyncTransport, ModuleStreams
+from nnscaler.runtime.async_op import AsyncResult, register_async_op
 from nnscaler.runtime.stream import AsyncOperators, drain_stream_holds
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
@@ -13,9 +14,9 @@ requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason='requir
 def test_transport_binds_replaced_input_and_waits_for_adjoint():
     order = []
 
-    def submit(x):
+    def submit(x, *, scale):
         assert not torch.is_grad_enabled()
-        return (2 * x,), 'handle', lambda: order.append('forward')
+        return (scale * x,), 'handle', lambda: order.append('forward')
 
     def adjoint(handle, delta):
         assert handle == 'handle'
@@ -26,12 +27,16 @@ def test_transport_binds_replaced_input_and_waits_for_adjoint():
         return (gradient,), wait
 
     transport = AsyncTransport(submit, adjoint)
+    def anchor(x, *, scale):
+        return transport(x, scale=scale)
+
+    transport.register(anchor)
     original = torch.tensor(3., requires_grad=True)
     rebound = original.detach().requires_grad_()
     with AsyncOperators() as ops:
-        pending = ops.submit(transport, original)
+        pending = ops.submit(anchor, original, scale=2)
         assert not order
-        out, = pending.complete(rebound)
+        out, = pending.complete(rebound, scale=2)
     out.backward(retain_graph=True)
     out.backward()
     assert order == ['forward', 'adjoint', 'adjoint']

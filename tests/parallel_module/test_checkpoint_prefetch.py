@@ -8,10 +8,10 @@ from itertools import product
 import pytest
 import torch
 
-from nnscaler import (AsyncResult, ComputeConfig, ModuleStreamRule, apply_async_backward,
-                      finish_async_backward, parallelize, register_op, register_async_op)
+from nnscaler import ComputeConfig, ModuleStreamRule, parallelize, register_op
+from nnscaler.runtime.async_op import AsyncResult, register_async_op
 from nnscaler.parallel import _load_parallel_module_class
-from nnscaler.runtime.backward import capture_async_backward
+from nnscaler.runtime.backward import apply_async_backward, capture_async_backward, finish_async_backward
 from nnscaler.runtime.checkpoint_prefetch import Prefetch
 from .test_module_streams import Branch, SerialStreams
 from .test_weight_backward_streams import CooperativeLayer, ready_anchor

@@ -18,7 +18,7 @@ from . import backward
 from .stream import input_stream_lifetime
 
 # Public ABI for module placement, async transports, checkpoint replay and dW.
-MODULE_STREAM_PROTOCOL_VERSION = 1
+MODULE_STREAM_PROTOCOL_VERSION = 2
 _operators = {}
 
 
@@ -82,6 +82,9 @@ class AsyncTransport:
     `submit(*inputs, **options)` returns (outputs, backward_state, wait).
     `adjoint(backward_state, *output_grads)` returns (input_grads, wait).
     Both return tuples of values; a synchronous result can use wait=None.
+    The binding retains state by reference across retained backwards. State is
+    backend-owned metadata with stable meaning; saved-tensor hooks and tensor
+    version checks do not apply. Keep mutable aliases of model tensors out of it.
     A backend must protect its private-stream storage until its event is joined,
     and drain any unreported work if it raises before returning the event.
     """
@@ -92,6 +95,19 @@ class AsyncTransport:
         self._submit = submit
         self.adjoint = adjoint
         self.manages_lifetime = manages_lifetime
+
+    def register(self, operator, *, submit=None, complete=None, abi=1):
+        """Register a model operator as a scheduling anchor for this transport.
+
+        Adapters may prepare routed inputs or unpack a structured result.
+        The simple case binds exactly the original positional inputs. Keyword
+        arguments are forward options and do not produce autograd edges.
+        """
+        if complete is None:
+            def complete(prepared, *inputs, **options):
+                return self.bind(prepared, *inputs)
+        register_async_op(operator, submit=self.submit if submit is None else submit,
+                          complete=complete, supports_backward=True, abi=abi)
 
     def submit(self, *inputs, **options):
         with torch.no_grad():
