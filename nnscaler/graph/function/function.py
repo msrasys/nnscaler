@@ -3120,21 +3120,21 @@ def Pad(input, pad, mode='constant', value=0.0, signature = None):
 #                     stride=stride, padding=padding, dilation=dilation, groups=groups)
 
 
-def Conv3D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, signature = None):
-    """
-    torch.nn.functional.conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
-    """
-    padding_val = _unwrap_value(padding)
-    # Expand with the original entries, so dynamic IRObjects are kept instead of their traced values.
-    if isinstance(padding_val, int):
-        padding_arg = [padding] * 4
-    elif len(padding_val) == 2:
-        padH, padW = padding.value if isinstance(padding, IRObject) else padding
-        padding_arg = [padH, padH, padW, padW]
-    else:
-        padding_arg = padding
-    return IRConv3D(signature, [input, weight, bias], 'conv3d',
-                    stride=stride, padding=padding_arg, dilation=dilation, groups=groups)
+# def Conv3D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, signature = None):
+#     """
+#     torch.nn.functional.conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1)
+#     """
+#     padding_val = _unwrap_value(padding)
+#     # Expand with the original entries, so dynamic IRObjects are kept instead of their traced values.
+#     if isinstance(padding_val, int):
+#         padding_arg = [padding] * 4
+#     elif len(padding_val) == 2:
+#         padH, padW = padding.value if isinstance(padding, IRObject) else padding
+#         padding_arg = [padH, padH, padW, padW]
+#     else:
+#         padding_arg = padding
+#     return IRConv3D(signature, [input, weight, bias], 'conv3d',
+#                     stride=stride, padding=padding_arg, dilation=dilation, groups=groups)
 
 
 @_ignore_anno_if_dynamic('dim')
@@ -3253,16 +3253,13 @@ def _check_fixed_num_outputs(op_name: str, count_args: List[Any], dim_val: int):
 def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     """
     torch.chunk(input, chunks, dim=0)
+
+    Assumes the chunked dimension is divisible by `chunks` at runtime as well as trace time,
+    so the number of outputs stays `chunks` and all output chunks share the same length track.
     """
     chunks_val = _unwrap_value(chunks)
     dim_val = _unwrap_value(dim) % len(input.shape)
     _check_fixed_num_outputs('chunk', [chunks], dim_val)
-    if not input.dim_tracks[dim_val].is_constant and chunks_val > 2:
-        # e.g. a length of 6 has 3 chunks of 2 for `chunk(4)`, while 8 has 4 chunks
-        _logger.warning(
-            f"The number of chunks of the dynamic dimension {dim_val} by chunk({chunks_val}) can change "
-            f"with its length, while the traced graph has {chunks_val} outputs."
-        )
     assert input.shape[dim_val] % chunks_val == 0
     iannos = [ShapeAnno.create_shape_str(input.shape)]
     oannos = [copy.copy(iannos[0]) for _ in range(chunks_val)]
@@ -3380,11 +3377,25 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
         else:
             return obj
 
-    # If there are more than one tensors or lists in slicers and their date type is not bool, they will broadcast to each other,
-    # and the output shape will be infered by the shapes of all tensors and lists in slicers, will use '?' in edim_ou
-    _single_int_tensor = len([slicer for slicer in slicers if
-                                   (isinstance(slicer, IRTensor) and slicer.dtype is not bool )
-                                   or (isinstance(_unwrap_value(slicer), list) and _unwrap_value(slicer)[0] is not bool)]) <= 1
+    def _is_bool_list(lst: list) -> bool:
+        """Return True if all leaf elements of a non-empty (possibly nested) list are bool."""
+        return len(lst) > 0 and all(_is_bool_list(x) if isinstance(x, list) else isinstance(x, bool) for x in lst)
+
+    def _list_shape(lst: list) -> List[int]:
+        """Return the shape of a nested list, assuming all sublists at the same depth have the same length."""
+        if len(lst) == 0:
+            raise RuntimeError(f"Unsupported slicer {lst}. The length of the list in the slicer cannot be 0")
+        return [len(lst)] + (_list_shape(lst[0]) if isinstance(lst[0], list) else [])
+
+    # If there are more than one tensors or lists in slicers and their data type is not bool, they will broadcast to each other,
+    # and the output shape will be inferred by the shapes of all tensors and lists in slicers, so we use '?' in edim_ou.
+    def _is_non_bool_adv_index(slicer) -> bool:
+        if isinstance(slicer, IRTensor):
+            return slicer.dtype != torch.bool
+        val = _unwrap_value(slicer)
+        return isinstance(val, list) and len(val) > 0 and not _is_bool_list(val)
+
+    _single_int_tensor = sum(_is_non_bool_adv_index(s) for s in slicers) <= 1
     output_shape_unkonwn = False
     slicers = list(slicers)
     out_shape_known: List[int] = []
@@ -3393,6 +3404,8 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
     # (out_dim_idx, dep_list, sym_expr or None) for sliced dynamic dims, whose output anno is '?'
     dynamic_sliced_dims: List[Tuple[int, List[Any], Any]] = []
     for slicer in slicers:
+        # Shallow unwrap instead of `_unwrap_value`: `_unwrap_value` recurses into `slice`
+        # and strips IRObjects from `start`/`stop`/`step`, which the `slice` branch needs for tracking.
         slicer_val = slicer.value if IR.is_object(slicer) else slicer
         if slicer_val is None:
             edim_in_additional.append(['?'])
@@ -3425,29 +3438,30 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 edim_in[in_idx] += '^'
             traced_slice = slice(obj_helper(slicer_val.start), obj_helper(slicer_val.stop), obj_helper(slicer_val.step))
             dimlen = _slice_len(traced_slice, tensor.shape[in_idx])
-            is_full_slice = slicer_val.start is None and slicer_val.stop is None and slicer_val.step is None \
-                and not slice_deps
-            # Constant ends keep the whole constant dim when the traced lengths match,
-            # but dynamic ends do not, e.g. `pos[:, :n]` traced with n equal to the table length.
-            is_identity_slice = is_full_slice or is_whole_dim_slice or (
+            # A constant slice keeps the whole constant dim when the traced lengths match,
+            # but a dynamic slice does not, e.g. `pos[:, :n]` traced with n equal to the table length.
+            is_identity_slice = is_whole_dim_slice or (
+                # for example, [::-1] => we can use the same identifier for the dim, but we can't paritition this dim.
                 tensor.dim_tracks[in_idx].is_constant and not slice_deps and dimlen == tensor.shape[in_idx]
             )
             if is_identity_slice:
                 edim_ou.append(edim_in[in_idx])
             else:
                 out_dim = len(edim_ou)
-                # With constant ends, the length of a dynamic dim matters only if the ends are clamped by it,
-                # e.g. `x[:, :1]` and `x[:, -1:]` always have length 1 (see `_slice_len`).
+                # With a constant slice, the length of a dynamic dim matters only if the slice bounds depend on it,
+                # e.g. `x[:, :1]` and `x[:, -1:]` always have length 1 (see `_is_slice_len_constant`).
                 is_dyn_slice = bool(slice_deps) or (
                     not tensor.dim_tracks[in_idx].is_constant and not _is_slice_len_constant(traced_slice)
                 )
                 edim_ou.append('?' if is_dyn_slice else str(dimlen))
                 if is_dyn_slice:
-                    # `x[:, a:]` and `x[:, a:-k]` (constant a >= 0, k > 0) give the dim minus constants,
-                    # assuming the dim stays long enough at runtime, as when tracing.
+                    # here we cover two most common cases to induce symbolic expressions for the sliced dimension
+
                     expr = None
                     dim_expr = SymExpr.dim(tensor, in_idx)
                     if not slice_deps and traced_slice.step in (None, 1):
+                        # `x[:, a:]` and `x[:, a:-k]` (constant a >= 0, k > 0) give the dim minus constants,
+                        # assuming the dim stays long enough at runtime, as when tracing.
                         a = traced_slice.start or 0
                         b = traced_slice.stop
                         if a >= 0 and (b is None or b < 0):
@@ -3456,6 +3470,7 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                             and isinstance(slicer_val.stop, IRObject) and all(d is slicer_val.stop for d in slice_deps):
                         # `x[:, :n * k]` with `n = L // k` for the dim length L (e.g. cropping to whole frames):
                         # the stop is not larger than L, so it is the length.
+                        # the check excludes the case when `stop` is larger than the real dim length.
                         stop_expr = SymExpr.value(slicer_val.stop)
                         if isinstance(stop_expr, tuple) and stop_expr[0] == 'mul' and isinstance(stop_expr[2], int) \
                                 and stop_expr[1] == ('floordiv', dim_expr, stop_expr[2]) and stop_expr[2] > 0:
@@ -3488,23 +3503,22 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 # position and length of the masked dims in the output annotation
                 bool_mask_pos, bool_mask_len = len(edim_ou), len(slicer_anno)
             edim_in_additional.append(slicer_anno)
+            # For a bool mask, these dims are placeholders and will be collapsed into a single '?' below,
+            # since a k-D bool mask flattens all k masked dims into 1 dim of length `mask.sum()`.
             edim_ou.extend(slicer_anno)
             out_shape_known.extend(slicer_val.shape)
         elif isinstance(slicer_val, list):
-            if len(slicer_val) == 0:
-                raise RuntimeError(f"Unsupported slicer {slicer}. The length of the list in the slicer cannot be 0")
-            def list_shape(lst):
-                return [len(lst)] + (list_shape(lst[0]) if isinstance(lst[0], list) else [])
-            if type(slicer_val[0]) == bool and len(list_shape(slicer_val)) > 1:
+            lshape = _list_shape(slicer_val)
+            is_bool_list = _is_bool_list(slicer_val)
+            if is_bool_list and len(lshape) > 1:
                 raise RuntimeError(f"Unsupported slicer {slicer}. The depth of the list in the slicer cannot exceed 1 when value type is bool")
             edim_in_additional.append(['?'])
             edim_in[in_idx] += '^'
             in_idx += 1
             num_adv_indices += 1
-            if not _single_int_tensor or type(slicer_val[0]) == bool:
+            if not _single_int_tensor or is_bool_list:
                 output_shape_unkonwn = True
             else:
-                lshape = list_shape(slicer_val)
                 if isinstance(slicer, IRObject) and not slicer.is_constant:
                     # The length of a dynamic list (e.g. a graph input) can change at runtime.
                     # Otherwise `x[:, ids]` takes the traced length of ids as constant.
@@ -3547,9 +3561,11 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
                 + edim_in[0][len(edim_in[0]) - num_kept_dims:]
         else:
             edim_ou = ['?']
+
+        # freeze all input dims except the kept ones for a single bool mask
         for i in range(len(edim_in)):
             # the kept dims of the sliced tensor (only for a single bool mask)
-            num_free = num_kept_dims if i == 0 else 0
+            num_free = num_kept_dims if i == 0 else 0  # 0 is input tensor, > 0 are slicers
             for j in range(len(edim_in[i]) - num_free):
                 # current implementation doesn't use '()', so we don't consider it to simply the code
                 assert '(' not in edim_in[i][j], 'no () is supposed to be used'
@@ -3558,7 +3574,7 @@ def FullSlice(tensor: IRTensor, *slicers: Tuple[Union[None, slice, int, IRTensor
     anno = OpAnno.create_op_str(edim_in, [edim_ou])
 
     # indexing by a bool tensor gives a length that depends on the mask data
-    data_dependent_shape = output_shape_unkonwn and any(
+    data_dependent_shape = any(
         isinstance(s, IRTensor) and s.dtype == torch.bool for s in slicers
     )
     op = IRDimops(FullSlice, 'fullslice', signature, [anno], [tensor] + slicers,
@@ -3732,9 +3748,6 @@ def Flatten(input, start_dim=0, end_dim=-1, signature = None):
 
 @_freeze_anno_if_dynamic('dims')
 def Roll(input, shifts: Union[int, Tuple[int]], dims=None, signature = None):
-    shifts_val = _unwrap_value(shifts)
-    if not isinstance(shifts, IRObject) and isinstance(shifts_val, int):
-        shifts = (shifts_val,)
     dims_val = _unwrap_value(dims)
     if isinstance(dims_val, int):
         dims_set = {dims_val % len(input.shape)}
@@ -3763,7 +3776,7 @@ def Inverse(input, *, out=None, signature=None):
 
 def AdaptiveAvgPool1d(input, output_size, signature = None):
     """
-    torch.nn.functional.adaptive_avg_pool2d(input, output_size)
+    torch.nn.functional.adaptive_avg_pool1d(input, output_size)
     """
     output_size_val = _unwrap_value(output_size)
     if isinstance(output_size_val, int):
@@ -3961,21 +3974,26 @@ def Size(tensor, dim=None, signature = None) -> Union[List[int], IRPyFunc]:
     # or read the local shard and scale it by the partition number.
     assert isinstance(tensor, IRTensor)
     dim_val = _unwrap_value(dim)
-    if isinstance(dim, IRObject) and not dim.is_constant:
-        # The dim read is decided at runtime, so the size can be any dim of the tensor.
-        # Otherwise `x.size(d)` with a dynamic d takes the traced dim, which can be constant.
-        vt = ValueTrack.new(list(tensor.dim_tracks) + [dim])
-        vt.is_constant = False
+    is_dyn_dim = isinstance(dim, IRObject) and not dim.is_constant
+    if isinstance(dim_val, int):
+        if is_dyn_dim:
+            # The dim read is decided at runtime, so the size can be any dim of the tensor.
+            # Otherwise `x.size(d)` with a dynamic d takes the traced dim, which can be constant.
+            vt = ValueTrack.new(list(tensor.dim_tracks) + [dim])
+            vt.is_constant = False
+        else:
+            vt = tensor.dim_tracks[dim_val]
         val = IRObject(name='size', value=tensor.shape[dim_val], value_track=vt)
-    elif isinstance(dim_val, int):
-        val = IRObject(name='size', value=tensor.shape[dim_val], value_track=tensor.dim_tracks[dim_val])
-    else:
-        val = tuple(IRObject('size', value=s, value_track=t) for s, t in zip(tensor.shape, tensor.dim_tracks))
-
-    if dim_val is None:
-        return IRPyFunc(signature, [tensor], [val])
-    else:
         return IRPyFunc(signature, [tensor], [val], dim=dim)
+    else:
+        assert dim_val is None
+        if is_dyn_dim:
+            vt = ValueTrack.new(list(tensor.dim_tracks) + [dim])
+            vt.is_constant = False
+            val = IRObject(name='size', value=tensor.shape, value_track=vt)
+            return IRPyFunc(signature, [tensor], [val], dim=dim)
+        val = tuple(IRObject('size', value=s, value_track=t) for s, t in zip(tensor.shape, tensor.dim_tracks))
+        return IRPyFunc(signature, [tensor], [val])
 
 
 def Dim(tensor, signature=None) -> Union[List[int], IRPyFunc]:
@@ -4134,24 +4152,19 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         if isinstance(val, IRTensor):
             out = val
         else:
-            index_deps = _dynamic_arg_objects(index)
-            if isinstance(val, IRObject):
-                if not index_deps:
-                    # A wrapped graph input can hold an IRObject item; preserve its track without nesting.
-                    out = IRObject(name='getitem', value=val.value, value_track=val.value_track)
-                    return IRPyFunc(signature, [obj, index], [out])
-                val = val.value
-            deps = ([obj] if not obj.is_constant else []) + index_deps
-            out = _derived_object('getitem', _unwrap_value(val), tuple(deps))
+            if isinstance(val, IRObject) and not _dynamic_arg_objects(index):
+                # A wrapped graph input can hold an IRObject item; preserve its track without nesting.
+                out = IRObject(name='getitem', value=val.value, value_track=val.value_track)
+                return IRPyFunc(signature, [obj, index], [out])
+            out = _derived_object('getitem', _unwrap_value(val), (obj, index))
         return IRPyFunc(signature, [obj, index], [out])
     # obj is not a IRObject, index is a IRObject
     if any_ir_object_satisfy(index, lambda a: isinstance(a, IRObject)):
-        index_deps = _dynamic_arg_objects(index)
         val = obj[_unwrap_value(index)]
-        if not index_deps:
+        if not _dynamic_arg_objects(index):
             # Static index into a plain container: return the item or sliced container directly without nesting.
             return val
-        out = _derived_object('getitem', _unwrap_value(val), tuple(index_deps))
+        out = _derived_object('getitem', _unwrap_value(val), (index,))
         return IRPyFunc(signature, [obj, index], [out])
     return obj[index]
 
@@ -4206,9 +4219,8 @@ def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union
         # because we cannot annotate the tensor inside tuple/dict, so here we flatten the idxes.
         return IRDimops(SetItem, 'setitem', signature, [anno], [obj, *idxes, val])
 
-    index_deps = _dynamic_arg_objects(index)
     unwrap_index = _unwrap_value(index)
-    if not isinstance(obj, IRObject) and not index_deps:
+    if not isinstance(obj, IRObject) and not _dynamic_arg_objects(index):
         # Static-index update on a plain container (e.g. `s = list(x.shape); s[-1] = 4`):
         # return a shallow-copied plain container directly so item IRObjects keep their tracks
         # without producing a nested IRObject.
@@ -4218,8 +4230,7 @@ def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union
 
     raw_obj = copy.copy(obj.value if isinstance(obj, IRObject) else obj)
     raw_obj[unwrap_index] = val
-    deps = ([obj] if isinstance(obj, IRObject) and not obj.is_constant else []) + index_deps + _dynamic_arg_objects(raw_obj)
-    out = _derived_object('object', _unwrap_value(raw_obj), tuple(deps))
+    out = _derived_object('object', _unwrap_value(raw_obj), (obj, index, val))
     return IRPyFunc(signature, [__a, __b, __c], [out])
 
 
@@ -4359,8 +4370,7 @@ def MakeTuple(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return tuple(inputs)
 
-    deps = (inputs,) if not inputs.is_constant else ()
-    ir_value = _derived_object('tuple', tuple(_unwrap_value(inputs.value)), deps)
+    ir_value = _derived_object('tuple', tuple(_unwrap_value(inputs.value)), (inputs,))
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
 
@@ -4374,8 +4384,7 @@ def MakeList(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return list(inputs)
 
-    deps = (inputs,) if not inputs.is_constant else ()
-    ir_value = _derived_object('list', list(_unwrap_value(inputs.value)), deps)
+    ir_value = _derived_object('list', list(_unwrap_value(inputs.value)), (inputs,))
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
 
@@ -5055,9 +5064,7 @@ def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, s
             # We keep the partition here for now, and consider reporting errors that cannot be partitioned at run time in future.
             index_anno[i] = input_anno[i]
     anno = OpAnno.create_op_str([input_anno, '?', index_anno], [index_anno])
-    if _unwrap_value(sparse_grad):
-        return IRDimops(Gather, 'gather', signature, [anno], [input, dim, index], sparse_grad=sparse_grad)
-    return IRDimops(Gather, 'gather', signature, [anno], [input, dim, index])
+    return IRDimops(Gather, 'gather', signature, [anno], [input, dim, index], sparse_grad=sparse_grad)
 
 
 def Ceil(input: IRTensor, out=None, signature=None):
