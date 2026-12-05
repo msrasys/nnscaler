@@ -8,6 +8,7 @@ from typing import Callable, Any, Dict, Iterable, Mapping, Optional, Tuple, Type
 from pathlib import Path
 import inspect
 import itertools
+import json
 import sys
 import importlib
 from dataclasses import dataclass, asdict, field, replace
@@ -45,6 +46,9 @@ from nnscaler.graph.parser import FxModuleParser
 from nnscaler.graph.parser.frame import background_attr_saves
 from nnscaler.graph.schedule.predefined import PredefinedSched
 from nnscaler.graph.schedule.schedplan import SchedulePlan
+from nnscaler.graph.schedule.module_streams import (
+    ModuleStreamRule, normalize_module_stream_rules, normalize_multi_stream_ops,
+)
 
 from nnscaler.ir.cten import IRObject, IRTensor, IR
 from nnscaler.ir.operator import IRBpOperation, IRDataOperation
@@ -53,6 +57,7 @@ from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamZeroConfig
 from nnscaler.runtime.device import DeviceGroup
+from nnscaler.runtime.stream_manifest import verify_backend_file, verify_backend_requirements
 from nnscaler.runtime.checkpoint_broadcast import broadcast_checkpoint_tensors
 from nnscaler.runtime.checkpoint import LazyTensor, load_from_rank_state_dicts, slice_tensor
 from nnscaler.runtime.gnorm import calcuate_gnorm, clip_grads
@@ -220,7 +225,33 @@ class ComputeConfig:
     # ```
     user_config: Dict[str, Any] = field(default_factory=dict)
 
+    # Independent module branches executed on named CUDA streams.
+    module_streams: Tuple[ModuleStreamRule, ...] = ()
+    # Custom operators with internal side streams need scheduled input lifetime
+    # tracking even when no module is moved by the compiler.
+    multi_stream_ops: Tuple[str, ...] = ()
+
+    @staticmethod
+    def stream_options_from_env(**settings):
+        """Resolve launcher defaults once. Explicit configuration takes precedence."""
+        for field_name, variable, parse in (
+            ('module_streams', 'NNSCALER_MODULE_STREAMS', json.loads),
+            ('multi_stream_ops', 'NNSCALER_MULTI_STREAM_OPS', json.loads),
+        ):
+            if field_name not in settings and variable in os.environ:
+                settings[field_name] = parse(os.environ[variable])
+        return settings
+
     def __post_init__(self):
+        super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))
+        super().__setattr__('multi_stream_ops', normalize_multi_stream_ops(self.multi_stream_ops))
+        if any(rule.recompute_prefetch_on for rule in self.module_streams):
+            from nnscaler.runtime.checkpoint_prefetch import require_prefetch_hook_inspection
+            require_prefetch_hook_inspection()
+        if self.module_streams and self.use_zero > 1:
+            raise ValueError('module_streams currently supports ZeRO 0/1 only')
+        if self.multi_stream_ops and self.use_zero > 1:
+            raise ValueError('multi_stream_ops currently supports ZeRO 0/1 only')
         if self.plan_ngpus <= 0:
             raise ValueError(f"plan_ngpus {self.plan_ngpus} must be > 0")
         if self.runtime_ngpus is None:
@@ -391,6 +422,12 @@ class ComputeConfig:
         torch.save(asdict(cfg), file)
 
     @classmethod
+    def _from_checkpoint_metadata(cls, **config):
+        # This retired code-generation option never changed tensor or optimizer layouts.
+        config.pop('max_pending_backward_tasks', None)
+        return cls(**config)
+
+    @classmethod
     def safe_load_from_file(cls, file: Union[str, Path], return_none_on_error=True) -> Optional['ComputeConfig']:
         """
         Load the config from file.
@@ -401,12 +438,20 @@ class ComputeConfig:
         if Path(file).exists():
             try:
                 cfg = torch.load(file, weights_only=False)
-                if isinstance(cfg, dict): # in old version, we save the object directly (not save as dict)
-                    # this can raise if cfg has extra keys.
-                    # which means some fields of ComputeConfig has been removed(we should avoid this).
-                    # in this case, we just return None.
-                    return cls(**cfg)
-                return cfg
+                if isinstance(cfg, cls):
+                    # Older packages pickled the object directly. Unpickling
+                    # bypasses __init__, leaving any newly added fields absent.
+                    cfg = vars(cfg).copy()
+                if cfg.get('max_pending_backward_tasks', 0):
+                    raise ValueError('This package uses a retired backward submission limit. Regenerate the package.')
+                result = cls._from_checkpoint_metadata(**cfg)
+                # Preserve the ABI that produced this package. User/YAML rules
+                # supplied to a new config use the current compiler ABI.
+                for saved, rule in zip(cfg.get('module_streams', ()), result.module_streams):
+                    version = (saved.get('_codegen_version') if isinstance(saved, dict)
+                               else getattr(saved, '_codegen_version', None))
+                    object.__setattr__(rule, '_codegen_version', version)
+                return result
             except Exception as e:
                 if not return_none_on_error:
                     raise
@@ -457,6 +502,8 @@ def _compile_flags(compute_config: ComputeConfig):
         zero_param_level_sharding=compute_config.zero_param_level_sharding,
         reducer_replicated_params=compute_config.reducer_replicated_params,
         use_fbw=compute_config.use_fbw,
+        module_streams=compute_config.module_streams,
+        multi_stream_ops=compute_config.multi_stream_ops,
     )
 
 
@@ -782,7 +829,14 @@ def _prepare_and_check_reusable(
                 and len(existing_output_files) == len(candidate)
                 for candidate in (compact_expected_output_files, legacy_expected_output_files)
             )
-            if is_config_match and output_files_match:
+            backend_mismatch = None
+            if is_config_match and output_files_match and compute_config.module_streams:
+                try:
+                    for rank in range(compute_config.runtime_ngpus):
+                        verify_backend_file(outdir / _GENCODE_FILE_TEMPLATE.format(rank))
+                except ValueError as exc:
+                    backend_mismatch = f'rank {rank}: {exc}'
+            if is_config_match and output_files_match and backend_mismatch is None:
                 reusable = True  # everything is matched.
             elif is_config_match \
                 and all(f.suffix != '.py'  for f in existing_output_files):
@@ -800,6 +854,8 @@ def _prepare_and_check_reusable(
                     old_config, compute_config, is_config_match,
                     existing_output_files,
                     (compact_expected_output_files, legacy_expected_output_files))
+                if backend_mismatch:
+                    details += ' ' + backend_mismatch
                 raise RuntimeError(f'Output directory {outdir} is not empty. '
                                    f'And the existing files do not match with current config. '
                                    f'{details} '
@@ -1084,11 +1140,19 @@ def _gencode(
                     attach=True
                 )
         _compact_attr_meta_files(staging_dir, compute_config.runtime_ngpus)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus)
+        _publish_rank_modules(staging_dir, outdir, compute_config)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
     return ret
+
+
+def _publish_rank_modules(staging_dir: Path, outdir: Path, config: ComputeConfig) -> None:
+    ModuleCodeGen.report_stream_rule_hits(
+        (staging_dir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(config.runtime_ngpus)),
+        config.module_streams,
+    )
+    _promote_codegen_outputs(staging_dir, outdir, config.runtime_ngpus)
 
 
 def _compact_attr_meta_files(staging_dir: Path, runtime_ngpus: int) -> int:
@@ -1314,7 +1378,7 @@ def _gencode_in_subprocesses(
         variants = compact_worker_metadata(staging_dir, rank_ranges, compute_config.runtime_ngpus)
         logger.info('Compacted %d worker metadata bundles covering %d ranks into %d unique variants in %.2f seconds',
                     len(rank_ranges), compute_config.runtime_ngpus, variants, time.monotonic() - metadata_started)
-        _promote_codegen_outputs(staging_dir, outdir, compute_config.runtime_ngpus)
+        _publish_rank_modules(staging_dir, outdir, compute_config)
         logger.info(
             'Multi-process codegen completed %d ranks with %d workers in %.2f seconds',
             compute_config.runtime_ngpus,
@@ -1358,9 +1422,14 @@ def _load_parallel_module_class(
     """
     rank = torch.distributed.get_rank() if rank is None else rank
     namespace, _ = _prepare_namespace(gen_savedir, module_class, instance_name)
-    gen_imported = importlib.import_module(
-        f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
-    )
+    module_name = f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
+    already_loaded = module_name in sys.modules
+    gen_imported = importlib.import_module(module_name)
+    if already_loaded:
+        # Python does not rerun an already imported rank's top-level check.
+        required = getattr(gen_imported, 'stream_backend_requirements', None)
+        if required is not None:
+            verify_backend_requirements(required)
     parallel_module_class = gen_imported.GenModel
     # rewrite class name and module name
     parallel_module_class.__name__ = module_class.__name__
@@ -1709,7 +1778,7 @@ class OptimizerExtraState:
             for k, v in self.parallel_module_locs.items()
         }
         self.parallel_module_configs = {
-            k: ComputeConfig(**v) if isinstance(v, dict) else v
+            k: ComputeConfig._from_checkpoint_metadata(**v) if isinstance(v, dict) else v
             for k, v in self.parallel_module_configs.items()
         }
         if self.non_parallel_extra_state is not None and isinstance(self.non_parallel_extra_state, dict):

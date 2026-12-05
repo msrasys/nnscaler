@@ -1482,7 +1482,7 @@ class ParallelModuleConfig:
     def __post_init__(self):
         if isinstance(self.compute_config, dict):
             from nnscaler.parallel import ComputeConfig
-            self.compute_config = ComputeConfig(**self.compute_config)
+            self.compute_config = ComputeConfig._from_checkpoint_metadata(**self.compute_config)
         self.param_area_map = {
             k: AttrMeta(**v) if isinstance(v, dict) else v
             for k, v in self.param_area_map.items()
@@ -1722,6 +1722,14 @@ class ParallelModule(CubeModule):
         self.cuda()
         self._param_reducer_map: dict[torch.nn.Parameter, int] = {}
         model_params = {p: n for n, p in self.named_parameters()}
+        parameter_streams = getattr(self, 'module_parameter_streams', {})
+        tracked = getattr(self, 'module_stream_parameters', parameter_streams)
+        if tracked:
+            from nnscaler.runtime.stream import register_parameter_stream
+            tracked_names = set(tracked)
+            for param, name in model_params.items():
+                if name in tracked_names:
+                    register_parameter_stream(param, parameter_streams.get(name))
         # key: attr name of the parameter
         # value: Zero3AttrMeta
         self._zero3_param_metadata: dict[str, Zero3AttrMeta] = {}

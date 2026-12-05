@@ -1,6 +1,7 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+import ast
 import inspect
 from typing import Generator, Iterable, List, Any, Optional, Tuple, Dict, Set
 import logging
@@ -221,6 +222,11 @@ class FuncEmission(CodeEmission):
         Returns:
             List[str]: the lines of the statements of the final Python code
         """
+        before, call = self._fnode_parts(node, runtime_devid, plan_ndevs, runtime_ndevs, prefix_attr)
+        return before + call
+
+    def _fnode_parts(self, node, runtime_devid, plan_ndevs, runtime_ndevs, prefix_attr, *, pending=None):
+        """Split at the operator call, keeping its pre-hook before submit and its outputs/post-hook at bind."""
         assert isinstance(node, IRFwOperation)
         codes = []
         # insert comment
@@ -263,6 +269,22 @@ class FuncEmission(CodeEmission):
             )
 
         _insert_hook(is_pre=True)
+
+        before, codes = codes, []
+        if pending is not None:
+            if emit_rule == self._emit_rules.emit_common:
+                operands = [*inputs, *(f'{key}={value}' for key, value in kwargs.items())]
+            else:
+                # The public custom emitter ABI returns one Python expression.
+                # Preserve its rank-specific operands without reinterpreting generated statements.
+                expr = ast.parse(body, mode='eval').body
+                if not isinstance(expr, ast.Call) or ast.unparse(expr.func) != signature:
+                    raise ValueError('Async operators require a direct emitted operator call')
+                if any(isinstance(n, ast.Call) for arg in [*expr.args, *expr.keywords] for n in ast.walk(arg)):
+                    raise ValueError('Async operator arguments must be values, not nested function calls')
+                operands = [ast.unparse(arg) for arg in (*expr.args, *expr.keywords)]
+            before.append(f"{pending} = _module_streams.submit({', '.join([signature, *operands])})")
+            body = f"{pending}.complete({', '.join(operands)})"
 
         if len(node.outputs()) == 0:
             codes.append(body)
@@ -321,7 +343,7 @@ class FuncEmission(CodeEmission):
                 for im_output in im_outputs:
                     codes.append(f'del {im_output}')
 
-        return codes
+        return before, codes
 
     def _adapter_prims(self, node: IRAdapter) -> List:
         return [node] if node.differentiable and node.custom else [prim for prim in node.prims]
