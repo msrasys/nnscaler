@@ -106,6 +106,26 @@ def test_wrapped_optimizer_restore_accepts_old_metadata_and_preserves_inputs(mon
     assert_equal(new_optimizer.state_dict()['state'], old_optimizer.state_dict()['state'])
 
 
+def test_sharded_restore_with_retired_backward_limit(monkeypatch):
+    _rank_zero(monkeypatch)
+    old, new = _modules(False)
+    src, dst = _optimizer(old, True), _optimizer(new, True)
+    for i, param in enumerate(old.parameters(), 1):
+        param.grad = torch.full_like(param, float(i))
+    src.step()
+    model_state, optim_state = old.state_dict(), src.state_dict()
+    for key, value in model_state.items():
+        if key.endswith(ParallelModule.EXTRA_STATE_KEY):
+            value['compute_config']['max_pending_backward_tasks'] = 1
+    for config in optim_state[ParallelModule.EXTRA_STATE_KEY]['parallel_module_configs'].values():
+        config['max_pending_backward_tasks'] = 1
+
+    nnscaler.load_sharded_state_dict(new, model_state, dst, optim_state, device='cpu')
+    for original, restored in zip(old.parameters(), new.parameters()):
+        torch.testing.assert_close(restored, original, rtol=0, atol=0)
+    assert_equal(dst.state_dict()['state'], src.state_dict()['state'])
+
+
 @pytest.mark.parametrize('module_reordered', [False, True])
 def test_named_raw_optimizer_follows_actual_parameters_not_module_order(module_reordered):
     old, new = _modules(module_reordered)

@@ -223,14 +223,12 @@ def test_codegen_splits_branch_and_joins_at_consumer(tmp_path, workers):
 
 @replace_all_device_with('cpu', force=True)
 @pytest.mark.parametrize('workers', [1, 2])
-@pytest.mark.parametrize('task_limit', [0, 2])
-def test_scheduled_executor_leaves_managed_module_tracking_local(tmp_path, workers, task_limit):
+def test_scheduled_executor_leaves_managed_module_tracking_local(tmp_path, workers):
     parallelize(
         EndToEndFork(),
         {'data': torch.randn(4, 8)},
         'data',
-        ComputeConfig(1, 2, use_end2end=True, module_streams=(RULE,),
-                      max_pending_backward_tasks=task_limit),
+        ComputeConfig(1, 2, use_end2end=True, module_streams=(RULE,)),
         gen_savedir=tmp_path,
         load_module=False,
         codegen_workers=workers,
@@ -239,7 +237,6 @@ def test_scheduled_executor_leaves_managed_module_tracking_local(tmp_path, worke
     assert 'use_multi_streams = True' in code
     assert 'track_stream_inputs = False' in code
     assert 'track_stream=False' in code
-    assert ('with nnscaler.runtime.stream.cuda_task_queue(2):' in code) == bool(task_limit)
 
 
 @replace_all_device_with('cpu', force=True)
@@ -257,17 +254,6 @@ def test_module_stream_placement_is_local_to_the_pipeline_rank(tmp_path, workers
         assert ('track_stream_inputs = False' in source) == (rank == 0)
         assert ('import nnscaler.runtime.stream\n' in source) == (rank == 0)
         assert ('module_stream_parameters =' in source) == (rank == 0)
-
-
-@replace_all_device_with('cpu', force=True)
-def test_queue_without_module_rules_imports_only_the_queue_runtime(tmp_path):
-    parallelize(EndToEndFork(), {'data': torch.randn(4, 8)}, 'data',
-                ComputeConfig(1, 1, use_end2end=True, max_pending_backward_tasks=1),
-                gen_savedir=tmp_path, load_module=False)
-    code = next(tmp_path.rglob('gencode0.py')).read_text()
-    assert 'with nnscaler.runtime.stream.cuda_task_queue(1):' in code
-    assert 'import nnscaler.runtime.stream\n' in code
-    assert 'import nnscaler.runtime.checkpoint_prefetch' not in code
 
 
 @replace_all_device_with('cpu', force=True)

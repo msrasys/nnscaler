@@ -230,8 +230,6 @@ class ComputeConfig:
     # Custom operators with internal side streams need scheduled input lifetime
     # tracking even when no module is moved by the compiler.
     multi_stream_ops: Tuple[str, ...] = ()
-    # Bound CPU submission ahead of completed CUDA backwards; zero is unlimited.
-    max_pending_backward_tasks: int = 0
 
     @staticmethod
     def stream_options_from_env(**settings):
@@ -239,7 +237,6 @@ class ComputeConfig:
         for field_name, variable, parse in (
             ('module_streams', 'NNSCALER_MODULE_STREAMS', json.loads),
             ('multi_stream_ops', 'NNSCALER_MULTI_STREAM_OPS', json.loads),
-            ('max_pending_backward_tasks', 'NNSCALER_MAX_PENDING_BACKWARD_TASKS', int),
         ):
             if field_name not in settings and variable in os.environ:
                 settings[field_name] = parse(os.environ[variable])
@@ -251,10 +248,6 @@ class ComputeConfig:
         if any(rule.recompute_prefetch_on for rule in self.module_streams):
             from nnscaler.runtime.checkpoint_prefetch import require_prefetch_hook_inspection
             require_prefetch_hook_inspection()
-        if type(self.max_pending_backward_tasks) is not int or self.max_pending_backward_tasks < 0:
-            raise ValueError('max_pending_backward_tasks must be a nonnegative integer')
-        if self.max_pending_backward_tasks and self.use_fbw:
-            raise ValueError('max_pending_backward_tasks requires complete backward tasks, not use_fbw')
         if self.module_streams and self.use_zero > 1:
             raise ValueError('module_streams currently supports ZeRO 0/1 only')
         if self.multi_stream_ops and self.use_zero > 1:
@@ -429,6 +422,12 @@ class ComputeConfig:
         torch.save(asdict(cfg), file)
 
     @classmethod
+    def _from_checkpoint_metadata(cls, **config):
+        # This retired code-generation option never changed tensor or optimizer layouts.
+        config.pop('max_pending_backward_tasks', None)
+        return cls(**config)
+
+    @classmethod
     def safe_load_from_file(cls, file: Union[str, Path], return_none_on_error=True) -> Optional['ComputeConfig']:
         """
         Load the config from file.
@@ -443,7 +442,9 @@ class ComputeConfig:
                     # Older packages pickled the object directly. Unpickling
                     # bypasses __init__, leaving any newly added fields absent.
                     cfg = vars(cfg).copy()
-                result = cls(**cfg)
+                if cfg.get('max_pending_backward_tasks', 0):
+                    raise ValueError('This package uses a retired backward submission limit. Regenerate the package.')
+                result = cls._from_checkpoint_metadata(**cfg)
                 # Preserve the ABI that produced this package. User/YAML rules
                 # supplied to a new config use the current compiler ABI.
                 for saved, rule in zip(cfg.get('module_streams', ()), result.module_streams):
@@ -503,7 +504,6 @@ def _compile_flags(compute_config: ComputeConfig):
         use_fbw=compute_config.use_fbw,
         module_streams=compute_config.module_streams,
         multi_stream_ops=compute_config.multi_stream_ops,
-        max_pending_backward_tasks=compute_config.max_pending_backward_tasks,
     )
 
 
@@ -1778,7 +1778,7 @@ class OptimizerExtraState:
             for k, v in self.parallel_module_locs.items()
         }
         self.parallel_module_configs = {
-            k: ComputeConfig(**v) if isinstance(v, dict) else v
+            k: ComputeConfig._from_checkpoint_metadata(**v) if isinstance(v, dict) else v
             for k, v in self.parallel_module_configs.items()
         }
         if self.non_parallel_extra_state is not None and isinstance(self.non_parallel_extra_state, dict):

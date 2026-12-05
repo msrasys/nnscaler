@@ -1482,7 +1482,7 @@ class ParallelModuleConfig:
     def __post_init__(self):
         if isinstance(self.compute_config, dict):
             from nnscaler.parallel import ComputeConfig
-            self.compute_config = ComputeConfig(**self.compute_config)
+            self.compute_config = ComputeConfig._from_checkpoint_metadata(**self.compute_config)
         self.param_area_map = {
             k: AttrMeta(**v) if isinstance(v, dict) else v
             for k, v in self.param_area_map.items()

@@ -111,17 +111,9 @@ The training CLI reads JSON rules from `NNSCALER_MODULE_STREAMS`. In Python,
 same launch settings. A plain `ComputeConfig` has fixed defaults. Resolved
 rules and their compiler ABI are serialized in the compute configuration and
 invalidate generated-code reuse when changed. Regenerate plans made with older
-experimental launch modes. ZeRO 0/1 are supported.
-
-`ComputeConfig.max_pending_backward_tasks` optionally bounds CPU submission of
-complete scheduled CUDA backwards. The launcher's environment setting is
-`NNSCALER_MAX_PENDING_BACKWARD_TASKS` (`0`, unlimited). A positive limit waits
-for the oldest backward's caller-stream completion before submitting another.
-This limits storage awaiting cross-stream reclamation without changing the
-pipeline order or concurrency inside a backward. The setting is serialized in
-the generated package and requires regeneration; split `use_fbw` tasks are not
-supported. The corresponding runtime scope is `runtime.stream.cuda_task_queue`;
-all side-stream work must be joined to its caller before leaving the scope.
+experimental launch modes or a positive backward submission limit. Existing
+model and optimizer checkpoints can be restored with the regenerated package.
+ZeRO 0/1 are supported.
 
 ## Backward and checkpoint readiness
 

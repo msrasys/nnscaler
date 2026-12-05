@@ -802,7 +802,7 @@ class ModuleCodeGen(FuncEmission):
                     cb.insert_body(fb.code)
 
         manifest = self.backend_requirements.header()
-        if uses_streams or CompileFlag.max_pending_backward_tasks:
+        if uses_streams:
             gencode.append('import nnscaler.runtime.stream')
         if self.rank_has_module_streams:
             gencode.extend(('import nnscaler.runtime.backward', 'import nnscaler.runtime.checkpoint_stream',

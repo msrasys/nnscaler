@@ -42,7 +42,7 @@ def test_match_reuses_pickled_config_from_before_module_streams(tmp_path, monkey
     config = ComputeConfig(1, 1)
     folder = package(tmp_path, config, legacy=True)
     legacy = replace(config)
-    for field in ('module_streams', 'multi_stream_ops', 'max_pending_backward_tasks'):
+    for field in ('module_streams', 'multi_stream_ops'):
         object.__delattr__(legacy, field)
     torch.save(legacy, folder / ParallelModule.COMPUTE_CONFIG_FILE)
     monkeypatch.setenv('NNSCALER_MODULE_STREAMS', '[{"module": "other"}]')
@@ -62,6 +62,24 @@ def test_retired_stream_package_follows_match_and_regenerate_policies(tmp_path, 
     assert source.exists() and "stream='default'" in caplog.text
     _, reusable = _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MOO)
     assert not reusable and not source.exists()
+
+
+@pytest.mark.parametrize('limit', [0, 1])
+def test_reuse_of_packages_with_retired_backward_limit(tmp_path, limit):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config)
+    config_file = folder / ParallelModule.COMPUTE_CONFIG_FILE
+    torch.save(dict(asdict(config), max_pending_backward_tasks=limit), config_file)
+    if limit:
+        with pytest.raises(ValueError, match='Regenerate the package'):
+            ComputeConfig.safe_load_from_file(config_file, return_none_on_error=False)
+        with pytest.raises(RuntimeError, match='regenerate the canonical package'):
+            _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+        assert (folder / 'gencode0.py').exists()
+        assert _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MOO) == (folder, False)
+        assert not (folder / 'gencode0.py').exists()
+    else:
+        assert _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH) == (folder, True)
 
 
 @pytest.mark.parametrize('legacy', [False, True])
