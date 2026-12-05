@@ -10,10 +10,20 @@ import pytest
 import torch
 import nnscaler
 
+from nnscaler.flags import RuntimeFlag
 from nnscaler.runtime.module import ParallelModule
 from nnscaler.parallel import OptimizerExtraState, _OPTIMIZER_NON_PARALLEL_NAMES_KEY
 from tests.parallel_module.test_checkpoint_name_adapter import _ParallelModuleStub
 from tests.parallel_module.common import assert_equal
+
+
+@pytest.fixture(autouse=True)
+def optimizer_runtime_flags():
+    previous = RuntimeFlag.skip_reducer, RuntimeFlag.skip_zero_grad
+    try:
+        yield
+    finally:
+        RuntimeFlag.skip_reducer, RuntimeFlag.skip_zero_grad = previous
 
 
 def _modules(reordered):
