@@ -13,6 +13,9 @@ from nnscaler.ir.cten import IRCell, IRObject
 
 class IRAdapter(IRCell):
 
+    # Saved-tensor region assigned by the policy. Older traces have no instance field.
+    offload: Optional[int] = None
+
     def __init__(self, inputs: List[IRObject], outputs: List[IRObject]):
         super().__init__(
             name='adapter', signature='adapter',
@@ -134,6 +137,7 @@ class IRAdapter(IRCell):
         fadapter.differentiable = self.differentiable
         fadapter.custom = self.custom
         fadapter.recompute = self.recompute
+        fadapter.offload = self.offload
         fadapter.op_context = self.op_context
         # dispatch for mirror
         if _mirror and isinstance(self.mirror, IRAdapter):

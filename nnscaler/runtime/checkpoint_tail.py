@@ -82,7 +82,7 @@ class _ReplayContext:
         return self.context.__exit__(*exc)
 
 
-def run(function, *args, context_fn=None):
+def run(function, *args, context_fn=None, checkpoint_fn=checkpoint):
     """Run one non-reentrant checkpoint with an explicit invocation-local phase."""
     state = local()
 
@@ -93,4 +93,4 @@ def run(function, *args, context_fn=None):
     def invoke(*inputs):
         return function(*inputs, _rebuilding=bool(getattr(state, 'depth', 0)))
 
-    return checkpoint(invoke, *args, use_reentrant=False, context_fn=contexts)
+    return checkpoint_fn(invoke, *args, use_reentrant=False, context_fn=contexts)

@@ -1031,3 +1031,24 @@ def test_reports_only_globally_missing_placements(tmp_path, caplog):
     ModuleCodeGen.report_stream_rule_hits(files, rules)
     missing = [r.message for r in caplog.records if 'no placement on any rank' in r.message]
     assert len(missing) == 1 and 'typo' in missing[0]
+
+
+@replace_all_device_with('cpu', force=True)
+def test_offload_wraps_saved_operations_inside_module_streams(tmp_path):
+    from nnscaler.policies import apply_module_offload, pas_dp
+
+    def policy(graph, config):
+        apply_module_offload(graph, Branch)
+        return pas_dp(graph, config)
+
+    parallelize(ForkModel(), {'x': torch.ones(4, 8)}, policy,
+                ComputeConfig(1, 2, module_streams=(RULE,), cpu_offload={}),
+                gen_savedir=tmp_path, load_module=False)
+    code = next(tmp_path.rglob('gencode0.py')).read_text()
+    parsed = ast.parse(code)
+    scopes = [n for n in ast.walk(parsed) if isinstance(n, ast.With)]
+    assert sum('activation_offload_scope' in ast.unparse(n.items[0]) for n in scopes) == 1
+    assert any('cpu_offloading_hooks' in ast.unparse(n.items[0]) for n in scopes)
+    assert any('ModuleStreams' in ast.unparse(n.items[0])
+               and any(isinstance(child, ast.With) and 'cpu_offloading_hooks' in ast.unparse(child.items[0])
+                       for child in ast.walk(n)) for n in scopes)

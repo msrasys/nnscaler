@@ -51,11 +51,12 @@ from nnscaler.graph.schedule.module_streams import (
 )
 
 from nnscaler.ir.cten import IRObject, IRTensor, IR
-from nnscaler.ir.operator import IRBpOperation, IRDataOperation
+from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamZeroConfig
+from nnscaler.runtime.activation_config import CPUOffloadConfig
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.runtime.stream_manifest import verify_backend_file, verify_backend_requirements
 from nnscaler.runtime.checkpoint_broadcast import broadcast_checkpoint_tensors
@@ -231,6 +232,8 @@ class ComputeConfig:
     # tracking even when no module is moved by the compiler.
     multi_stream_ops: Tuple[str, ...] = ()
 
+    cpu_offload: Optional[CPUOffloadConfig] = None
+
     @staticmethod
     def stream_options_from_env(**settings):
         """Resolve launcher defaults once. Explicit configuration takes precedence."""
@@ -252,6 +255,10 @@ class ComputeConfig:
             raise ValueError('module_streams currently supports ZeRO 0/1 only')
         if self.multi_stream_ops and self.use_zero > 1:
             raise ValueError('multi_stream_ops currently supports ZeRO 0/1 only')
+        if isinstance(self.cpu_offload, dict):
+            object.__setattr__(self, 'cpu_offload', CPUOffloadConfig(**self.cpu_offload))
+        elif self.cpu_offload is not None and not isinstance(self.cpu_offload, CPUOffloadConfig):
+            raise TypeError('cpu_offload must be a CPUOffloadConfig or its serialized dict')
         if self.plan_ngpus <= 0:
             raise ValueError(f"plan_ngpus {self.plan_ngpus} must be > 0")
         if self.runtime_ngpus is None:
@@ -442,6 +449,11 @@ class ComputeConfig:
                     # Older packages pickled the object directly. Unpickling
                     # bypasses __init__, leaving any newly added fields absent.
                     cfg = vars(cfg).copy()
+                cpu = cfg.get('cpu_offload')
+                if cpu is not None:
+                    fields = cpu if isinstance(cpu, dict) else vars(cpu)
+                    if '_schedule_version' not in fields:
+                        cfg = dict(cfg, cpu_offload=dict(fields, _schedule_version=0))
                 if cfg.get('max_pending_backward_tasks', 0):
                     raise ValueError('This package uses a retired backward submission limit. Regenerate the package.')
                 result = cls._from_checkpoint_metadata(**cfg)
@@ -1062,6 +1074,8 @@ def _gencode(
 
     # check assignment
     for node in graph.nodes(flatten=True):
+        if compute_config.cpu_offload is None and isinstance(node, IRFwOperation) and node.offload is not None:
+            raise ValueError('The policy selected CPU activation offload without ComputeConfig.cpu_offload')
         # skip graph anchor: will be removed
         # skip multiref and IRPyFunc: they will be managed by system
         if isinstance(node, IRGraphAnchor) or node.name == 'multiref':
@@ -1582,6 +1596,12 @@ def parallelize(
         (inspect.isclass(module_or_module_class) and issubclass(module_or_module_class, CubeModule))
     ):
         raise RuntimeError("Old style CubeModule is not supported")
+
+    # A caller may use a saved configuration to regenerate its old package.
+    offload = compute_config.cpu_offload
+    if offload is not None and offload._schedule_version != CPUOffloadConfig._schedule_version:
+        compute_config = replace(compute_config, cpu_offload=replace(
+            offload, _schedule_version=CPUOffloadConfig._schedule_version))
 
     if isinstance(pas_policy, str):
         if not pas_policy in _PREDEFINED_POLICIES:

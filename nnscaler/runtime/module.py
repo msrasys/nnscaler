@@ -14,7 +14,7 @@ import warnings
 from pathlib import Path
 from dataclasses import dataclass, asdict
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import math
 
@@ -1772,6 +1772,9 @@ class ParallelModule(CubeModule):
         reducer = self._reducers[self._param_reducer_map[param]]
         reducer.prefetch_param(param)
         self._forward_prefetched_params.add(param)
+        manager = getattr(self, '_activation_offload_manager', None)
+        if manager is not None:
+            manager.owners.register_storage(param)
 
     @torch.no_grad()
     def postevict_param(self, param: torch.nn.Parameter):
@@ -1842,6 +1845,64 @@ class ParallelModule(CubeModule):
             return x
 
         return saved_tensors_hooks(pack, unpack)
+
+    def cpu_offloading_hooks(self, *, tail=False):
+        """
+        Offload activations while preserving ``save_params_hooks`` semantics.
+        """
+        from nnscaler.runtime.cpu_offloading.module import CPUOffloadContext, no_grad_region
+        if not torch.is_grad_enabled():
+            return no_grad_region
+        return CPUOffloadContext(self, tail=tail)
+
+    def _get_activation_offload_manager(self):
+        from nnscaler.runtime.activation_config import CPUOffloadConfig
+        from nnscaler.runtime.cpu_offloading.module import ActivationOffloadManager
+        manager = getattr(self, '_activation_offload_manager', None)
+        if manager is None:
+            config = getattr(getattr(self, 'compute_config', None), 'cpu_offload', None)
+            if config is None:
+                raise RuntimeError('Activation offload requires an explicit ComputeConfig.cpu_offload')
+            if config._schedule_version != CPUOffloadConfig._schedule_version:
+                raise RuntimeError('Activation scheduling requires regenerated code; recompile with a current CPUOffloadConfig')
+            manager = ActivationOffloadManager(self, config)
+            self._activation_offload_manager = manager
+        return manager
+
+    def activation_offload_scope(self, key=None, *, immediate_backward=False, backward_distance=None, pipeline=False):
+        if not torch.is_grad_enabled():
+            return nullcontext()
+        return self._get_activation_offload_manager().scope(key, immediate_backward, backward_distance, pipeline)
+
+    def activation_offload_schedule(self, entries, *, backward_positions=None):
+        """Use actual local F/B positions, with runtime-configurable lookahead."""
+        return self._get_activation_offload_manager().schedule(entries, backward_positions=backward_positions)
+
+    def prefetch_activation(self, key):
+        self._get_activation_offload_manager().prefetch(key)
+
+    def finish_activation_offload(self, key):
+        self._get_activation_offload_manager().finish(key)
+
+    def activation_offload_stats(self):
+        manager = getattr(self, '_activation_offload_manager', None)
+        return {} if manager is None else manager.pool_stats()
+
+    def _reset_activation_offload_manager(self):
+        manager = getattr(self, '_activation_offload_manager', None)
+        if manager is not None:
+            if manager.scopes:
+                raise RuntimeError('Cannot move or sleep a module with live offloaded activations')
+            manager.close()
+            self._activation_offload_manager = None
+
+    def _apply(self, fn, recurse=True):
+        self._reset_activation_offload_manager()
+        return super()._apply(fn, recurse=recurse)
+
+    def sleep(self):
+        self._reset_activation_offload_manager()
+        return super().sleep()
 
     @classmethod
     def get_attr_meta_map(cls, rank=None):

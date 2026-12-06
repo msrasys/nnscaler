@@ -1112,45 +1112,53 @@ class ModuleCodeGen(FuncEmission):
         if CompileFlag.module_streams:
             plan = SegmentStreamPlan.resolve(segment, CompileFlag.module_streams, self.backend_requirements)
             self.stream_rule_hits.update(plan.hits)
-            return emit_module_streams(self, segment, runtime_devid, plan)
-        return self._emit_segment_nodes(segment, list(segment.nodes()), runtime_devid)
+            codes = emit_module_streams(self, segment, runtime_devid, plan)
+        else:
+            codes = self._emit_segment_nodes(segment, list(segment.nodes()), runtime_devid)
+        if any(node.offload is not None for node in segment.nodes()):
+            with Block('with self.activation_offload_scope():') as scope:
+                scope.insert_body(codes)
+            return scope.code
+        return codes
 
     def _emit_segment_nodes(self, segment, nodes, runtime_devid, lifetime=None, *, release_unused=True,
                             weight_regions=None, checkpoint_prefetch=None, stream_plan=None):
         """Emit ordinary nodes/checkpoints with a caller-provided lifetime plan."""
         lifetime = lifetime or LifeCycle(nodes, segment.inputs(), segment.outputs())
-        rc_groups: List[List[IRCell]] = list(
-            more_itertools.split_when(nodes, lambda prev, curr: prev.recompute != curr.recompute))
+        # Checkpoint's inner hooks own intermediate activations. Only its inputs
+        # can be captured by an enclosing offload context, so keep it indivisible.
+        groups = list(more_itertools.split_when(nodes, lambda a, b: (
+            a.recompute != b.recompute or (a.recompute is None and a.offload != b.offload))))
+        last_offload = next((node for node in reversed(segment.nodes()) if node.offload is not None), None)
 
         codes: List[str] = []
         unused_inputs = (lifetime.release_tensors_after_line(-1)
                          if release_unused and nodes and lifetime.get_line(nodes[0]) == 0 else [])
         if unused_inputs:
             codes.append(self.emit_release(unused_inputs))
-        for rc_group in rc_groups:
-            assert len(rc_group) > 0
-            gid: Optional[int] = rc_group[0].recompute
-            if gid is None:
-                codes += self._emit_nodes(rc_group, lifetime, runtime_devid, weight_regions=weight_regions, stream_plan=stream_plan)
+        for group in groups:
+            recompute = group[0].recompute is not None
+            offload = group[0].offload is not None
+            if recompute and any((node.offload is not None) != offload for node in group):
+                raise ValueError(f'Offload selection must cover an entire recompute region (id {group[0].recompute})')
+            region = segment.create_segment(group) if recompute or offload else None
+            if recompute:
+                group_codes = self._emit_recompute(group, region.inputs(), region.outputs(), lifetime,
+                                                   runtime_devid, offload=offload, weight_regions=weight_regions,
+                                                   prefetch=(checkpoint_prefetch or {}).get(group[0].recompute),
+                                                   stream_plan=stream_plan)
             else:
-                # get recompute excution code
-                rc_segment = segment.create_segment(rc_group)
-                rc_codes = self._emit_recompute(rc_group,
-                    rc_segment.inputs(), rc_segment.outputs(), lifetime, runtime_devid,
-                    weight_regions=weight_regions,
-                    prefetch=(checkpoint_prefetch or {}).get(gid), stream_plan=stream_plan)
-                codes += rc_codes
-                # release input tensors after exiting a RC group:
-                last_node = rc_group[-1]
-                line = lifetime.get_line(last_node)
-                if lifetime.get_line(last_node) != len(lifetime.nodes) - 1:
-                    # The checkpoint call has consumed the group's final node
-                    # too; its last-use inputs may now leave the outer scope.
-                    inputs_to_rel = [t for t in rc_segment.inputs() if lifetime.releasable_after_line(t, line + 1)]
-                    if len(inputs_to_rel) > 0:
-                        del_stmt = self.emit_release(inputs_to_rel)
-                        codes.append(del_stmt)
-
+                group_codes = self._emit_nodes(group, lifetime, runtime_devid, weight_regions=weight_regions, stream_plan=stream_plan)
+            if offload:
+                with Block(f'with self.cpu_offloading_hooks(tail={last_offload in group}) as _offload:') as hooks:
+                    hooks.insert_body(group_codes)
+                group_codes = hooks.code + [f'_offload.watch({self.tuple_name(region.outputs(), prefix_attr="self.")})']
+            codes.extend(group_codes)
+            if recompute and lifetime.get_line(group[-1]) != len(lifetime.nodes) - 1:
+                after = lifetime.get_line(group[-1]) + 1
+                release = [tensor for tensor in region.inputs() if lifetime.releasable_after_line(tensor, after)]
+                if release:
+                    codes.append(self.emit_release(release))
         return codes
 
     @staticmethod
@@ -1378,7 +1386,7 @@ class ModuleCodeGen(FuncEmission):
         return node_codes
 
     def _emit_recompute(self, nodes: Tuple[IRCell], inputs: List[IRSubTensor], outputs: List[IRSubTensor],
-                        lifecycle: LifeCycle, runtime_devid: int, *, weight_regions=None,
+                        lifecycle: LifeCycle, runtime_devid: int, *, offload=False, weight_regions=None,
                         prefetch=None, stream_plan=None) -> List[str]:
         """
         Emit code to define a Python function for Recomputing and invoke it
@@ -1460,11 +1468,13 @@ class ModuleCodeGen(FuncEmission):
                 context = (f', context_fn=lambda: nnscaler.runtime.checkpoint_stream.contexts('
                            f'{stream!r}, {dependencies})')
         checkpoint_inputs = ', '.join(input_names + captures)
+        checkpoint = '_offload.checkpoint' if offload else 'ckpt.checkpoint'
         if tail:
+            checkpoint_arg = ', checkpoint_fn=_offload.checkpoint' if offload else ''
             codes.append(f'{output_names_tuple} = nnscaler.runtime.checkpoint_tail.run('
-                         f'recompute, {checkpoint_inputs}{context})')
+                         f'recompute, {checkpoint_inputs}{context}{checkpoint_arg})')
         else:
-            codes.append(f'{output_names_tuple} = ckpt.checkpoint(recompute, {checkpoint_inputs}, '
+            codes.append(f'{output_names_tuple} = {checkpoint}(recompute, {checkpoint_inputs}, '
                          f'use_reentrant=False{context})')
         return codes
 

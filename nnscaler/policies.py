@@ -429,8 +429,11 @@ class OpPlan:
     # for future extension
     # don't use it now.
     partitions: List[OpPartition | None] = field(default_factory=list)  # multiple partition plans
+    offload_id: int = -1  # saved-tensor region; -1 disables offload
 
     def __post_init__(self):
+        if type(self.offload_id) is not int or self.offload_id < -1:
+            raise ValueError("offload_id must be -1 or nonnegative")
         if self.partition is not None and len(self.partitions) > 0:
             raise ValueError("Only one of partition and partitions can be set")
 
@@ -467,6 +470,80 @@ class ModuleRecomputeResult:
         return len(self.applied_nodes)
 
 
+def _module_invocation_groups(nodes, module_types, excluded=None):
+    """Split at module invocation boundaries and policy-excluded operators."""
+    if isinstance(module_types, type):
+        module_types = (module_types,)
+    else:
+        module_types = tuple(module_types)
+    if not all(
+        isinstance(module_type, type)
+        and issubclass(module_type, torch.nn.Module)
+        for module_type in module_types
+    ):
+        raise TypeError("module_types must contain torch.nn.Module classes")
+
+    groups: list[list[IRFwOperation]] = []
+    current_key = None
+    skipped_hook_ops = 0
+    for node in nodes:
+        matched_type = next(
+            (
+                module_type
+                for module_type in module_types
+                if module_type in node.module_class_chain
+            ),
+            None,
+        )
+        if matched_type is None:
+            current_key = None
+            continue
+        if excluded is not None and excluded(node):
+            skipped_hook_ops += 1
+            current_key = None
+            continue
+
+        fqn = node.get_module_fqn(matched_type)
+        calls = getattr(node, 'module_call_stack', None) or {}
+        key = (matched_type, fqn, calls.get(fqn))
+        if key != current_key:
+            groups.append([])
+            current_key = key
+        groups[-1].append(node)
+
+    return groups, skipped_hook_ops
+
+
+def apply_module_offload(
+    graph: IRGraph,
+    module_types: str | type[torch.nn.Module] | Iterable[str | type[torch.nn.Module]],
+) -> int:
+    """Offload saved tensors from each requested module invocation before partitioning.
+
+    Class names must identify one class in the trace. Use its fully qualified
+    name to disambiguate. A class object absent from this graph selects no nodes.
+    """
+    nodes = graph.select(ntype=IRFwOperation)
+    selectors = (module_types,) if isinstance(module_types, (str, type)) else tuple(module_types)
+    traced = ({cls for node in nodes for cls in node.module_class_chain}
+              if any(isinstance(item, str) for item in selectors) else set())
+    selected = []
+    for item in selectors:
+        if isinstance(item, str):
+            matches = [cls for cls in traced if item in (cls.__name__, f'{cls.__module__}.{cls.__qualname__}')]
+            if len(matches) != 1:
+                raise ValueError(f'{item!r} matches {len(matches)} traced classes. Use the fully qualified '
+                                 'name of a class present in the graph.')
+            item = matches[0]
+        if item in selected:
+            raise ValueError(f'Duplicate module selector for {item!r}')
+        selected.append(item)
+    groups, _ = _module_invocation_groups(nodes, selected)
+    for group in groups:
+        graph.offload(group)
+    return len(groups)
+
+
 def apply_module_recompute(
     graph: IRGraph,
     module_types: type[torch.nn.Module] | Iterable[type[torch.nn.Module]],
@@ -490,51 +567,14 @@ def apply_module_recompute(
     hooks have not yet been attached to IR nodes and must be checked here.
     Do not add hooks to selected nodes/plans after applying this helper.
     """
-    if isinstance(module_types, type):
-        module_types = (module_types,)
-    else:
-        module_types = tuple(module_types)
-    if not all(
-        isinstance(module_type, type)
-        and issubclass(module_type, torch.nn.Module)
-        for module_type in module_types
-    ):
-        raise TypeError("module_types must contain torch.nn.Module classes")
-
     plans = {} if op_plans is None else {plan.op: plan for plan in op_plans}
-    groups: list[list[IRFwOperation]] = []
-    current_key = None
-    skipped_hook_ops = 0
-    for node in graph.select(ntype=IRFwOperation):
-        matched_type = next(
-            (
-                module_type
-                for module_type in module_types
-                if module_type in node.module_class_chain
-            ),
-            None,
-        )
-        if matched_type is None:
-            current_key = None
-            continue
+
+    def has_hook(node):
         plan = plans.get(node)
-        if (
-            getattr(node, "pre_hook", None) is not None
-            or getattr(node, "post_hook", None) is not None
-            or (plan is not None and (plan.pre_hook is not None or plan.post_hook is not None))
-        ):
-            skipped_hook_ops += 1
-            current_key = None
-            continue
+        return (getattr(node, "pre_hook", None) is not None or getattr(node, "post_hook", None) is not None
+                or (plan is not None and (plan.pre_hook is not None or plan.post_hook is not None)))
 
-        fqn = node.get_module_fqn(matched_type)
-        calls = getattr(node, 'module_call_stack', None) or {}
-        key = (matched_type, fqn, calls.get(fqn))
-        if key != current_key:
-            groups.append([])
-            current_key = key
-        groups[-1].append(node)
-
+    groups, skipped_hook_ops = _module_invocation_groups(graph.select(ntype=IRFwOperation), module_types, has_hook)
     planned_groups = tuple(
         tuple(group) for group in groups if len(group) > 1
     )
@@ -924,6 +964,7 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
         copy_node._device = ()
         copy_node._mirror = None
         copy_node.recompute = None
+        copy_node.offload = None
         copy_node.comment = 'fn: clone dataloader index op in consumer stage'
 
         # rewire inputs: recurse into sinkable inputs, keep dataloader/constant inputs
@@ -1071,6 +1112,8 @@ def fn(
     recompute_groups: dict[int, list[IRFwOperation]] = {}
     recompute_last_id: int = -1
     recompute_group_stages: dict[int, int] = {}
+    offload_groups: dict[int, list[IRFwOperation]] = {}
+    last_offload_id = -1
 
     pp_stages: list[list[IRFwOperation]] = [[]]
     pp_cur_stage_id = 0
@@ -1257,6 +1300,15 @@ def fn(
 
         recompute_last_id = op_plan.recompute_id
 
+        region = op_plan.offload_id
+        if region >= 0:
+            if region in offload_groups and (
+                region != last_offload_id or op_plans[offload_groups[region][0]].stage_id != op_plan.stage_id
+            ):
+                raise ValueError('An offload region must be contiguous and in one pipeline stage')
+            offload_groups.setdefault(region, []).append(node)
+        last_offload_id = region
+
         # update pipeline stages
         if op_plan.stage_id == pp_cur_stage_id:
             pp_stages[pp_cur_stage_id].append(op_plan.op)
@@ -1321,6 +1373,9 @@ def fn(
         if len(group) <= 1:
             continue
         graph.recompute(group)
+
+    for group in offload_groups.values():
+        graph.offload(group)
 
     # add multiref for shared parameters across stages
     # note that we have constrained that shared parameters cannot be partitioned in SPMDSolver, other input tensors
@@ -1498,7 +1553,7 @@ def pas_fsdp(graph, cfg: 'ComputeConfig'):
     1. all operators are replicated
     2. user specified modules with `cfg.pas_config.recompute_modules` are recomputed
     3. shard policy is configured in cfg.use_zero and cfg.zero_ngroups
-    4. CPU offload is not supported
+    4. apply_module_offload can mark activation regions before this policy
     """
     if cfg.plan_ngpus != 1:
         raise ValueError("FSDP policy only supports 1 plan GPU")

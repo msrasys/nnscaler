@@ -968,12 +968,12 @@ class IRAdapterGener:
                             fidx = CellPosition(tuple([graph.nnodes - fidx]))
                             break
                 graph.insert(fadapter, fidx)
-                # setup recompute
-                if allow_recompute:
-                    if fidx > CellPosition(tuple([0])):
-                        prev_node = graph.node(fidx-1)
-                        if isinstance(prev_node, (IRFwOperation, IRAdapter)):
+                if fidx > CellPosition((0,)):
+                    prev_node = graph.node(fidx - 1)
+                    if isinstance(prev_node, (IRFwOperation, IRAdapter)):
+                        if allow_recompute:
                             fadapter.recompute = prev_node.recompute
+                        fadapter.offload = prev_node.offload
 
                 # insert backward adapter
                 if badapter is not None:
@@ -1107,6 +1107,8 @@ class IRAdapterGener:
             # get recomput group
             rcid = set(producer.recompute for producer in devops[devid])
             rcid = list(rcid)[0] if len(rcid) == 1 else None
+            regions = {producer.offload for producer in devops[devid]}
+            offload_id = regions.pop() if len(regions) == 1 else None
 
             # split dimension case
             if split_dim:
@@ -1171,6 +1173,7 @@ class IRAdapterGener:
                     node.set_output(0, output)
                     node.device = devid
                     node.recompute = rcid
+                    node.offload = offload_id
                     graph.insert(node, graph.index(ptensor.cell) + 1)
                     lhs = output
                 # remove last node for adaptation
@@ -1200,6 +1203,7 @@ class IRAdapterGener:
             else:
                 node.device = devid
                 node.recompute = rcid
+                node.offload = offload_id
                 # insert
                 max_fid = max(graph.index(producer) for producer in devops[devid])
                 graph.finsert(node, max_fid + 1)
@@ -1292,6 +1296,7 @@ class IRAdapterGener:
             min_fidx = min(graph.index(consumer) for consumer in devops[devid])
             # set recompute id
             multiref.recompute = graph.node(min_fidx).recompute
+            multiref.offload = graph.node(min_fidx).offload
             graph.finsert(multiref, min_fidx)
 
     @staticmethod
@@ -1310,9 +1315,11 @@ class IRAdapterGener:
             # setup recompute
             idx = graph.index(multiref).indices[0]
             recompute = None
+            offload = None
             neighbor = graph.node(idx-1) if idx > 0 else graph.node(idx+1)
             if isinstance(neighbor, IRFwOperation):
                 recompute = neighbor.recompute
+                offload = neighbor.offload
 
             ftensor: IRFullTensor = multiref.input(0).parent
             multirefs = []
@@ -1334,6 +1341,7 @@ class IRAdapterGener:
                         mr.set_output(idx, output)
                     mr.device = tensor.device
                     mr.recompute = recompute
+                    mr.offload = offload
                     multirefs.append(mr)
             # otherwise replicate: usually for weight / graph inputs
             else:
@@ -1347,6 +1355,7 @@ class IRAdapterGener:
                     mr = multiref.replicate()
                     mr.device = devid
                     mr.recompute = recompute
+                    mr.offload = offload
                     multirefs.append(mr)
             assert len(multirefs) > 0
             # remove original multiref

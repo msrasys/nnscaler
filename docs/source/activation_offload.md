@@ -1,0 +1,43 @@
+# CPU offload of saved activations
+
+A parallelization policy can select the tensors autograd saves during a module invocation. NNScaler copies eligible CUDA storage to a pinned host pool during forward and restores it before backward consumes it. When a selected region is also checkpointed, the offload boundary surrounds the PyTorch checkpoint call. This moves the saved checkpoint inputs and lets PyTorch recompute the intermediate values.
+
+```python
+from nnscaler import ComputeConfig
+from nnscaler.policies import apply_module_offload
+from nnscaler.runtime.cpu_offloading import CPUOffloadConfig
+
+config = ComputeConfig(
+    plan_ngpus=4,
+    runtime_ngpus=4,
+    cpu_offload=CPUOffloadConfig(max_cpu_bytes=16 * 1024**3),
+)
+
+def policy(graph, cfg):
+    apply_module_offload(graph, MyExpert)
+    return existing_policy(graph, cfg)
+```
+
+Apply the module selector before partitioning. It accepts classes, unique short class names or fully qualified class names, and groups operations by traced module invocation. A custom policy can also use `IRGraph.offload(nodes)` or set `OpPlan.offload_id` on a contiguous group within one pipeline stage. For a checkpoint region, select the whole region. With a configurable policy, include the selector in `pas_config` so that changing it invalidates a cached plan.
+
+`max_cpu_bytes` applies to the shared pinned pool in one rank process. Closing the last store releases its pinned buffers to the PyTorch allocator, which can retain them in its own cache. On an eight-rank node a 16 GiB limit per rank permits up to 128 GiB for these pools. Storages below `min_tensor_bytes`, views of model parameters and buffers, and storages that would exceed the host budget stay resident. `mark_activation_resident(tensor)` lets a caller exclude an additional storage that it keeps alive, such as a persistent weight cache. GPU bytes are released only after all other owners give up the storage.
+
+Pipeline prefetch uses the rank's actual forward and backward schedule. `pipeline_prefetch_steps` sets the lookahead in local computation actions. `max_prefetch_bytes` limits speculative restores. Backward loads a value on demand if it was not prefetched. `copy_chunk_bytes` limits the size of each DMA submission. The optional `dma_native` backend batches submissions in a CUDA C++ extension and requires a CUDA build toolchain. Both directions use PyTorch DMA by default.
+
+The store preserves strides, storage offsets and ordinary alias relationships. Saved values must stay immutable until their last consumer. A custom kernel that writes to a saved tensor must follow PyTorch's version-counter rules. A producer on a separate CUDA stream must publish its result to the stream that saves it. Unsupported layouts and views with lazy conjugate or negative metadata can stay resident.
+
+For a tensor whose lifetime your application owns, the same storage and transfer logic is available through an explicit handle. Dropping the original reference lets the saved storage leave the GPU once its copy completes.
+
+```python
+from nnscaler.runtime.cpu_offloading import ActivationStore
+
+store = ActivationStore(config.cpu_offload, device=x.device)
+with store.save(x) as saved:
+    del x
+    # Do work that is independent of this tensor.
+    saved.prefetch()
+    output = consume(saved.load())
+store.close()
+```
+
+Use `activation_offload_pool_stats(model)` after training to inspect cumulative `d2h_bytes`, `h2d_bytes`, budget fallbacks, pinned pool capacity and live bytes. When assessing memory savings, compare forward/backward allocator peaks under the same training policy. An optimizer peak or an allocation still owned elsewhere can mask the effect of offloading.

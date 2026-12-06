@@ -21,6 +21,7 @@ import torch
 import nnscaler
 from nnscaler.utils import enforce_zero_num_worker, fields, transform_recursively, load_type, copy_dynamic
 from nnscaler.parallel import ComputeConfig, build_optimizer, ReuseType, BroadcastGenFilesStrategy, _PREDEFINED_POLICIES
+from nnscaler.runtime.activation_config import CPUOffloadConfig
 from nnscaler.runtime.utils import set_grad_dtype
 
 from .arg_parser import (
@@ -261,6 +262,7 @@ class OptionalReducerConfig:
 class OptionalComputeConfig(OptionalReducerConfig):
     constant_folding: Optional[bool] = None
     trace_strategy: Optional[str] = None
+    cpu_offload: Optional[CPUOffloadConfig] = None
     use_end2end: Optional[bool] = None
 
     pas_config: Optional[Dict[str, Any]] = None

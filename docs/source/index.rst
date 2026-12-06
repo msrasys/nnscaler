@@ -123,6 +123,7 @@ For any questions or inquiries, please contact us at nnscaler@service.microsoft.
 
    parallel_module
    module_streams
+   activation_offload
    dimops
    verify_op
 

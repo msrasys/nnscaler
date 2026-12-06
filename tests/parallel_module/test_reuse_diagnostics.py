@@ -231,3 +231,34 @@ def test_saved_tail_manifest_detects_added_extension_and_changed_abi(monkeypatch
     monkeypatch.setitem(checkpoint_tail._tails, key, (0, lambda *args: False, 3))
     with pytest.raises(ValueError, match='checkpoint tail'):
         verify_backend_file(path)
+
+
+@pytest.mark.parametrize('offload', [False, True])
+def test_match_legacy_packages_without_offload_schedule_version(tmp_path, offload):
+    current = ComputeConfig(1, 1, cpu_offload={} if offload else None)
+    folder = package(tmp_path, current)
+    old = asdict(current)
+    if offload:
+        del old['cpu_offload']['_schedule_version']
+    else:
+        del old['cpu_offload']
+    torch.save(old, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    if offload:
+        with pytest.raises(RuntimeError, match='cpu_offload._schedule_version'):
+            _prepare_and_check_reusable(tmp_path, Model, current, 'test', ReuseType.MATCH)
+        _, reused = _prepare_and_check_reusable(tmp_path, Model, current, 'test', ReuseType.MOO)
+        assert not reused and (folder / parallel._GRAPH_DUMP_FILE).exists()
+    else:
+        assert _prepare_and_check_reusable(tmp_path, Model, current, 'test', ReuseType.MATCH)[1]
+
+
+def test_recompile_package_with_retired_cpu_offload_options(tmp_path):
+    current = ComputeConfig(1, 1, cpu_offload={})
+    folder = package(tmp_path, current)
+    old = asdict(current)
+    old['cpu_offload'].update(_schedule_version=3, d2h_launch_phase='forward')
+    torch.save(old, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    with pytest.raises(RuntimeError, match='regenerate the canonical package'):
+        _prepare_and_check_reusable(tmp_path, Model, current, 'test', ReuseType.MATCH)
+    _, reused = _prepare_and_check_reusable(tmp_path, Model, current, 'test', ReuseType.MOO)
+    assert not reused and not (folder / parallel._GRAPH_DUMP_FILE).exists()

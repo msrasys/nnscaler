@@ -1,7 +1,7 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
-from typing import Dict, List, Optional, Tuple, Union, NamedTuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union, NamedTuple
 import copy
 import inspect
 import logging
@@ -21,12 +21,14 @@ from nnscaler.codegen.syntax.symtable import SymbolTable
 from nnscaler.codegen.lifecycle import LifeCycle
 from nnscaler.codegen.syntax.blocks import FunctionBlock, Block
 from nnscaler.flags import CompileFlag
+if TYPE_CHECKING:
+    from nnscaler.runtime.cpu_offloading.schedule import ActivationScopeUse
 
 
 _logger = logging.getLogger(__name__)
 
 
-fsign = '{outputs} = nnscaler.runtime.executor.fexecute({name}, {model}, *{inputs}, requires_grad={req_grad}{stream_kwarg})'
+fsign = '{outputs} = nnscaler.runtime.executor.fexecute({name}, {model}, *{inputs}, requires_grad={req_grad}{stream_kwarg}{offload_kwarg})'
 asign = '{outputs} = nnscaler.runtime.executor.aexecute({model}, *{inputs}, requires_grad={req_grad}{stream_kwarg})'
 bsign = '{input_grads} = nnscaler.runtime.executor.backward({name}, {input_tensors}, {output_tensors}, {output_grads}{stream_kwarg})'
 bi_sign = '{input_grads} = nnscaler.runtime.executor.backward_input({name}, {input_tensors}, {output_tensors}, {output_grads}, {weights}{stream_kwarg})'
@@ -88,6 +90,24 @@ class ScheduleCodeGen(FuncEmission):
         # module member name
         self.symbols = SymbolTable()
 
+    def _activation_actions(self, device_nodes):
+        """Index local F/B actions so each selected virtual-stage invocation has one consumer."""
+        positions = {}
+        actions = []
+        for node in device_nodes:
+            segment = node.cell if isinstance(node, ExeReuseCell) else node
+            if not isinstance(segment, IRSegment):
+                continue
+            forward = segment if node.isfw() else segment.mirror
+            microbatch = node.micro_batch_id if isinstance(node, ExeReuseCell) else None
+            selected = any(getattr(op, 'offload', None) is not None for op in forward.nodes())
+            positions[node] = len(actions)
+            actions.append(((self.node_name(forward), microbatch), node.isfw(), selected))
+        if not any(selected for _, _, selected in actions):
+            return {}, None
+        from nnscaler.runtime.cpu_offloading.schedule import ActivationSchedulePlan
+        return positions, ActivationSchedulePlan.from_actions(actions)
+
     def gen(self, device: int, outfile=None, attach=None) -> str:
         """
         Generate scheduling code on device
@@ -99,6 +119,10 @@ class ScheduleCodeGen(FuncEmission):
         # when we use scheduler (i.e. pipeline parallelism)
         # Otherwise, the caller of `_train_step` will set these flags to support gradient accumulation
         use_scheduler = self.execplan.graph.sched is not None
+        positions, activation_plan = self._activation_actions(device_nodes)
+        uses = ({step: use for use in activation_plan.uses for step in (use.forward, use.backward)}
+                if activation_plan is not None else {})
+        scheduled_offload = bool(uses) and use_scheduler
         send_bundle_ranges = self._collect_send_bundle_ranges(device_nodes, device_map) \
             if use_scheduler else {}
 
@@ -219,6 +243,10 @@ class ScheduleCodeGen(FuncEmission):
                     unwrap_node = node.cell if isinstance(node, ExeReuseCell) else node
                     bundle_events = send_bundle_ranges.get(line, ())
                     _append_send_bundle_events(fb, bundle_events, before_node=True)
+                    pos = positions.get(node)
+                    stream = self._get_node_stream(node)
+                    if scheduled_offload and pos is not None:
+                        _append_code(fb, f'_activation_schedule.before({pos})', stream)
                     wait_codes = self._emit_async_recv_waits(node, pending_async_recvs, produced_tids)
                     if wait_codes:
                         _append_code(fb, wait_codes, self._get_node_stream(node))
@@ -237,8 +265,13 @@ class ScheduleCodeGen(FuncEmission):
                         )
                     elif use_scheduler and isinstance(unwrap_node, IRWeightReducer):
                         _append_code(fb, 'nnscaler.flags.RuntimeFlag.skip_reducer = False')
+                    if uses and not use_scheduler and pos is not None:
+                        following = uses.get(pos + 1)
+                        if following and following.forward < pos and following.backward == pos + 1:
+                            _append_code(fb, f'model.prefetch_activation({following.key!r})', stream)
                     codes = self.emit_node(
                         node,
+                        activation_use=uses.get(pos),
                         produced_tids=produced_tids,
                         sample_reads=sample_reads.get(node),
                     )
@@ -252,6 +285,8 @@ class ScheduleCodeGen(FuncEmission):
                         if isinstance(out, IRObject):
                             produced_tids.add(out.tid)
                     _append_send_bundle_events(fb, bundle_events, before_node=False)
+                    if scheduled_offload and pos is not None:
+                        _append_code(fb, f'_activation_schedule.after({pos})', stream)
             # return code
             if CompileFlag.async_comm:
                 _append_code(fb, 'nnscaler.runtime.executor.AsyncCommHandler().drain_sends()')
@@ -260,6 +295,12 @@ class ScheduleCodeGen(FuncEmission):
             _append_code(fb, 'nnscaler.runtime.executor.AsyncCommHandler().drain()')
             code = f'return {outputs}'
             _append_code(fb, code, force_flush=True)
+            # Release all registered scopes if a later action fails before backward.
+            if uses:
+                with Block(f'with model.activation_offload_schedule({activation_plan.entries()!r}, '
+                           f'backward_positions={activation_plan.backward_positions!r}) as _activation_schedule:') as scope:
+                    scope.insert_body(fb.code[1:])
+                fb.code[1:] = scope.code
 
         gencode += fb.code
 
@@ -789,7 +830,8 @@ class ScheduleCodeGen(FuncEmission):
         return f'{self.tensor_name(tensor)} = {self.tensor_name(tensor)}.detach()'
 
     def emit_node(self, node: IRCell, force_no_grad: bool = False,
-                  produced_tids: set = None, sample_reads: Optional[_SampleReadPlan] = None) -> List[str]:
+                  produced_tids: set = None, sample_reads: Optional[_SampleReadPlan] = None,
+                  activation_use: Optional['ActivationScopeUse'] = None) -> List[str]:
         """
         Emit node / subgraph code
         """
@@ -831,6 +873,7 @@ class ScheduleCodeGen(FuncEmission):
                     inputs = inputs,
                     req_grad = req_grad,
                     stream_kwarg = stream_kwarg,
+                    offload_kwarg = ', activation_offload=True' if activation_use is not None else '',
                 )]
                 if post_hook:
                     codes = codes + self._emit_segment_hook_code(
@@ -912,6 +955,22 @@ class ScheduleCodeGen(FuncEmission):
                         continue
                     if tensor in plan_outputs:
                         codes.append(self.emit_detach(tensor))
+
+            if activation_use is not None:
+                key = activation_use.key
+                if node.isfw():
+                    distance = activation_use.backward - activation_use.forward
+                    pipeline = self.execplan.graph.sched is not None
+                    with Block(f'with model.activation_offload_scope({key!r}, immediate_backward={distance == 1!r}, '
+                               f'backward_distance={distance}, pipeline={pipeline!r}):') as scoped:
+                        scoped.insert_body(codes)
+                    codes = scoped.code
+                else:
+                    with Block('try:') as backward:
+                        backward.insert_body(codes)
+                    with Block('finally:') as finish:
+                        finish.insert_body(f'model.finish_activation_offload({key!r})')
+                    codes = backward.code + finish.code
 
         elif isinstance(unwrap_node, IRDataOperation):
             already_produced = False
