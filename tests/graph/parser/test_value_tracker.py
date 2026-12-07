@@ -1735,3 +1735,24 @@ def test_dynamic_none_dim_for_reductions():
         assert not out.dim_tracks[0].is_constant
 
 
+@replace_all_device_with('cpu')
+def test_non_foldable_training_preserved_in_folding_and_partition():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            p = 0.1 if self.training else 0.0
+            return torch.nn.functional.dropout(x, p=p, training=self.training)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': torch.randn(4, 8)},
+                                 attr_savedir=tempdir, constant_folding=True)
+    dropout = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.dropout'][0]
+    assert IR.is_object(dropout.kwargs['training']) and not dropout.kwargs['training'].is_foldable
+    assert IR.is_object(dropout.kwargs['p']) and not dropout.kwargs['p'].is_foldable
+    # Partitioning dropout must keep non-foldable runtime kwargs instead of baking traced values.
+    subs = dropout.algorithm('dim').instantiate(idx=0, dim=0, num=2)
+    for sub in subs:
+        assert IR.is_object(sub.kwargs['training']) and not sub.kwargs['training'].is_foldable
+        assert IR.is_object(sub.kwargs['p']) and not sub.kwargs['p'].is_foldable
+
+
+

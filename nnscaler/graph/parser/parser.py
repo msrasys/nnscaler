@@ -134,7 +134,10 @@ class FxModuleParser:
             val = self.frame.get_var(node.name)
             if node == output_node.args[0] \
                 and IR.is_object(val) and isinstance(val.value, tuple):
-                tuple_val = tuple(IRObject(name=node.name, value=v, is_constant=val.is_constant) for v in val.value)
+                tuple_val = tuple(
+                    IRObject(name=node.name, value=v, is_constant=val.is_constant, is_foldable=val.is_foldable)
+                    for v in val.value
+                )
                 self.frame.set_var(node.name, tuple_val)
 
         # get graph inputs
@@ -368,10 +371,14 @@ class FxModuleParser:
             # it will wrap the output as a single IRObject if no tensor is in the outputs
             # so we need to unwrap it here, and align the outputs with annotations.
             is_constant = vals.is_constant
+            is_foldable = vals.is_foldable
             vals = vals.value
             if not isinstance(vals, (list, tuple)):
                 raise RuntimeError(f'Expect list or tuple for multiple outputs, but got {type(vals)}')
-            vals = type(vals)(IRObject(name=node.name, value=v, is_constant=is_constant) for v in vals)
+            vals = type(vals)(
+                IRObject(name=node.name, value=v, is_constant=is_constant, is_foldable=is_foldable)
+                for v in vals
+            )
             self.frame.set_var(node.name, vals)
 
         # verify the inferred shape are consistent with actual output

@@ -992,7 +992,10 @@ class IRObject:
 
         if self is IRObject.missing:  # missing object is singleton
             return IRObject.missing
-        return IRObject(self.name, self._id, self._value, self.is_constant, value_track=self._value_track)
+        return IRObject(
+            self.name, self._id, self._value, self.is_constant,
+            value_track=self._value_track, is_foldable=self.is_foldable,
+        )
 
     def like(self):
         """
@@ -1005,7 +1008,8 @@ class IRObject:
             return IRObject.missing
 
         obj = IRObject(
-            self.name, None, self._value, self.is_constant, value_track=self._value_track
+            self.name, None, self._value, self.is_constant,
+            value_track=self._value_track, is_foldable=self.is_foldable,
         )
         return obj
 
@@ -1105,7 +1109,8 @@ class IR:
                 else:
                     return IRObject(
                         name, value=obj.value,
-                        is_constant=is_constant, value_track=obj.value_track
+                        is_constant=is_constant, value_track=obj.value_track,
+                        is_foldable=obj.is_foldable,
                     ), False
 
             if isinstance(obj, tensor_types):
