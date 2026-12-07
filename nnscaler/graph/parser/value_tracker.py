@@ -38,8 +38,6 @@ def _shape_source_tracks(obj: IRObject) -> list[ValueTrack]:
     2. A wrapped graph input container (e.g. `batch = {'x': IRTensor, 'n': IRObject}`)
        gives the tracks of its elements instead of the container's own track.
     3. Any leaf IRObject gives its own track.
-       Objects that are only non-foldable (e.g. `self.training`, `Ifexpr` static branch)
-       keep `is_constant=True, is_foldable=False`, so they do not make shapes dynamic.
     """
     if isinstance(obj, IRTensor):
         return list(obj.dim_tracks)

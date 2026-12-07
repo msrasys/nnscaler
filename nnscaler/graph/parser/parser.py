@@ -134,10 +134,7 @@ class FxModuleParser:
             val = self.frame.get_var(node.name)
             if node == output_node.args[0] \
                 and IR.is_object(val) and isinstance(val.value, tuple):
-                tuple_val = tuple(
-                    IRObject(name=node.name, value=v, is_constant=val.is_constant, is_foldable=val.is_foldable)
-                    for v in val.value
-                )
+                tuple_val = tuple(IRObject(name=node.name, value=v, is_constant=val.is_constant) for v in val.value)
                 self.frame.set_var(node.name, tuple_val)
 
         # get graph inputs
@@ -371,14 +368,10 @@ class FxModuleParser:
             # it will wrap the output as a single IRObject if no tensor is in the outputs
             # so we need to unwrap it here, and align the outputs with annotations.
             is_constant = vals.is_constant
-            is_foldable = vals.is_foldable
             vals = vals.value
             if not isinstance(vals, (list, tuple)):
                 raise RuntimeError(f'Expect list or tuple for multiple outputs, but got {type(vals)}')
-            vals = type(vals)(
-                IRObject(name=node.name, value=v, is_constant=is_constant, is_foldable=is_foldable)
-                for v in vals
-            )
+            vals = type(vals)(IRObject(name=node.name, value=v, is_constant=is_constant) for v in vals)
             self.frame.set_var(node.name, vals)
 
         # verify the inferred shape are consistent with actual output
@@ -480,20 +473,12 @@ class FxModuleParser:
             # use a white list instead of a black list
             return isinstance(val, (int, float, bool, type(None), str, type(Ellipsis)))
 
-        # Propagate non-foldability (e.g. from `self.training`) to non-tensor outputs
-        # so downstream expressions like `not self.training` are not constant-folded
-        # without marking them dynamic for shape tracking.
-        if any(not o.is_foldable for o in ir_node.iobjs() if not isinstance(o, IRTensor)):
-            for o in ir_node.oobjs():
-                if not isinstance(o, IRTensor):
-                    o.is_foldable = False
-
         if constant_folding and ir_node.constant_foldable \
             and len(ir_node.outputs()) == 1 \
             and not contains_undefined_output \
             and ir_node.signature != 'builtins.next' \
             and not ir_node.signature.startswith(nnscaler.runtime.function.__name__ + '.')\
-            and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant or not x.is_foldable) \
+            and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant) \
             and _is_primitive_type(cval := IR.try_unwrap(ir_node.output(0))):
             # TODO:
             # This will break the value tracking graph
@@ -553,13 +538,11 @@ class FxModuleParser:
             assert isinstance(node.target, str), f"GetAttrPrim: expect `node.target` to be str but got {type(node.target)}"
             # in sub modules, the target is full qualified name (for example `embeddings.dropout.training`)
             if node.target.split('.')[-1] == 'training':
-                # Let's just support `self.training` and ignore all other cases for now.
-                # Mark non-foldable (not dynamic) so `self.training` stays in the graph
-                # without making shapes dynamic.
+                # Let's just support `self.training` and ignore all other cases for now
                 if isinstance(output := self.frame.get_var(node.name), IRObject):
-                    output.is_foldable = False
+                    output.is_constant = False
                 else:
-                    output = IRObject(name=node.name, value=output, is_constant=True, is_foldable=False)
+                    output = IRObject(name=node.name, value=output, is_constant=False)
                 ir_node = IRPyFunc(SELF_GETATTR_SIG, ['training'], [output])
                 self._set_node_meta(node, ir_node)
                 self.frame.set_var(node.name, output)

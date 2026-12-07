@@ -161,10 +161,7 @@ def _ignore_anno_if_dynamic(*param_names: str, freeze_only: bool = False):
             dyn_param = None
             for name in param_names:
                 val = bound.arguments[name] if name in bound.arguments else var_kw.get(name)
-                if any(
-                    not isinstance(o, IRTensor) and (not o.is_constant or not o.is_foldable)
-                    for o in IR.get_objects(val)
-                ):
+                if _dynamic_arg_objects(val):
                     dyn_param = (name, val)
                     break
             op = fn(*args, **kwargs)
@@ -242,7 +239,7 @@ def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IR
     Therefore:
     - When the selected branch is an IRTensor, pass it through directly:
       the parser replaces the output with a fresh frame tensor while preserving its dim_tracks.
-    - Otherwise, unwrap the selected value into a non-foldable IRObject (to prevent constant folding)
+    - Otherwise, unwrap the selected value into a non-constant IRObject (to prevent constant folding)
       without adding `cond` or the unselected branch to `deps`;
       if the selected value itself is a dynamic IRObject, preserve its value_track.
     """
@@ -255,9 +252,9 @@ def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IR
         # Container holding tensors: let parser fill the frame tensor(s) instead of nesting them in an IRObject.
         out = IRObject.missing
     elif isinstance(result, IRObject) and not result.is_constant:
-        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False, is_foldable=False, value_track=result.value_track)
+        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False, value_track=result.value_track)
     else:
-        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=True, is_foldable=False)
+        out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False)
 
     return IRPyFunc(signature, inputs=[cond, true_value, false_value], outputs=[out])
 
@@ -5189,12 +5186,8 @@ def DictKeys(o: Union[Dict, IRObject], signature=None):
     # put tuple of keys as value, because tuple supports all operations of dict.keys()
     value = tuple(o.keys() if isinstance(o, dict) else o.value.keys())
 
-    # set is_foldable to False to make sure it will never be folded.
-    is_const = o.is_constant if isinstance(o, IRObject) else True
-    ir_value = IR.new('dictkeys', value, is_constant=is_const)
-    for obj in IR.get_objects(ir_value):
-        if IR.is_object(obj):
-            obj.is_foldable = False
+    # set is_constant to False to make sure it will never be folded.
+    ir_value = IR.new('dictkeys', value, is_constant=False)
     return IRPyFunc(signature, inputs=[o], outputs=[ir_value])
 
 
@@ -5207,12 +5200,8 @@ def DictValues(o: Union[Dict, IRObject], signature=None):
     # put tuple of values as value, because tuple supports all operations of dict.values()
     value = o.values() if isinstance(o, dict) else o.value.values()
 
-    # set is_foldable to False to make sure it will never be folded.
-    is_const = o.is_constant if isinstance(o, IRObject) else True
-    ir_value = IR.new('dictvalues', value, is_constant=is_const)
-    for obj in IR.get_objects(ir_value):
-        if IR.is_object(obj):
-            obj.is_foldable = False
+    # set is_constant to False to make sure it will never be folded.
+    ir_value = IR.new('dictvalues', value, is_constant=False)
     return IRPyFunc(signature, inputs=[o], outputs=[ir_value])
 
 
@@ -5225,10 +5214,6 @@ def DictItems(o: Union[Dict, IRObject], signature=None):
     # put tuple of kv pairs as value, because tuple supports all operations of dict.items()
     value = o.items() if isinstance(o, dict) else o.value.items()
 
-    # set is_foldable to False to make sure it will never be folded.
-    is_const = o.is_constant if isinstance(o, IRObject) else True
-    ir_value = IR.new('dictitems', value, is_constant=is_const)
-    for obj in IR.get_objects(ir_value):
-        if IR.is_object(obj):
-            obj.is_foldable = False
+    # set is_constant to False to make sure it will never be folded.
+    ir_value = IR.new('dictitems', value, is_constant=False)
     return IRPyFunc(signature, inputs=[o], outputs=[ir_value])

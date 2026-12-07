@@ -1746,13 +1746,13 @@ def test_non_foldable_training_preserved_in_folding_and_partition():
         ir_graph = convert_model(MyModule(), {'x': torch.randn(4, 8)},
                                  attr_savedir=tempdir, constant_folding=True)
     dropout = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.dropout'][0]
-    assert IR.is_object(dropout.kwargs['training']) and not dropout.kwargs['training'].is_foldable
-    assert IR.is_object(dropout.kwargs['p']) and not dropout.kwargs['p'].is_foldable
-    # Partitioning dropout must keep non-foldable runtime kwargs instead of baking traced values.
+    assert IR.is_object(dropout.kwargs['training']) and not dropout.kwargs['training'].is_constant
+    assert IR.is_object(dropout.kwargs['p']) and not dropout.kwargs['p'].is_constant
+    # Partitioning dropout must keep runtime kwargs instead of baking traced values.
     subs = dropout.algorithm('dim').instantiate(idx=0, dim=0, num=2)
     for sub in subs:
-        assert IR.is_object(sub.kwargs['training']) and not sub.kwargs['training'].is_foldable
-        assert IR.is_object(sub.kwargs['p']) and not sub.kwargs['p'].is_foldable
+        assert IR.is_object(sub.kwargs['training']) and not sub.kwargs['training'].is_constant
+        assert IR.is_object(sub.kwargs['p']) and not sub.kwargs['p'].is_constant
 
 
 @replace_all_device_with('cpu')
@@ -1810,6 +1810,48 @@ def test_non_foldable_dim_and_review_regressions():
     next_nodes = [n for n in ir_graph.nodes() if n.signature == 'builtins.next']
     assert len(next_nodes) == 2
     assert [dt.is_constant for dt in ir_graph.outputs()[0].dim_tracks] == [True, False]
+
+    # 5. Conditional `if self.training else ...` values must stay dynamic through OneHot, Zeros/size(0), and GetItem.
+    class CondValuesMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, idx_t: torch.Tensor):
+            oh = torch.nn.functional.one_hot(idx_t, num_classes=4 if self.training else -1)
+            n = 4 if self.training else 8
+            y = torch.zeros(n)
+            z = y + torch.ones(y.size(0))
+            s = x * x.shape[0 if self.training else 1]
+            return oh, z, s
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            CondValuesMod(),
+            {'x': torch.randn(4, 8), 'idx_t': torch.tensor([0, 1, 2, 3])},
+            attr_savedir=tempdir,
+            constant_folding=True,
+        )
+    oh_node = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
+    assert str(oh_node.anno) == 'a^ -> a^ ?^'
+    oh_out, z_out, _ = ir_graph.outputs()
+    assert not z_out.dim_tracks[0].is_constant
+    assert any(n.signature == '_operator.getitem' for n in ir_graph.nodes())
+
+    # 6. Multi-tensor unregistered torch.* ops (e.g. torch.var_mean) must generate backward ops and gradients.
+    class VarMeanMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(8, 8)
+
+        def forward(self, x: torch.Tensor):
+            return torch.var_mean(self.fc(x), dim=0)[1].sum()
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(VarMeanMod(), {'x': torch.randn(4, 8)},
+                                 attr_savedir=tempdir, constant_folding=False)
+    ir_graph.backward(ir_graph.outputs()[0])
+    var_mean = [n for n in ir_graph.nodes() if n.signature == 'torch.var_mean'][0]
+    assert var_mean.mirror is not None
+    fc_linear = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.linear'][0]
+    assert fc_linear.mirror is not None
+
 
 
 

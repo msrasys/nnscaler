@@ -116,9 +116,9 @@ class DimSplitEinops(GenericDistAlgo):
             if adim is None: return False
             dimlen = node.anno.getlen(adim)
             arg = node.kwargs.get(adim)
-            if IR.is_object(arg) and (not arg.is_constant or not arg.is_foldable):
+            if IR.is_object(arg) and not arg.is_constant:
                 # The rules (default or special) rewrite the argument of the identifier,
-                # but a dynamic or non-foldable argument is a runtime value that cannot be rewritten,
+                # but a dynamic argument is a runtime value that cannot be rewritten,
                 # and replacing it with its traced value would bake that value.
                 # TODO: support it by an argument computed at runtime (e.g. `h // num`),
                 # which needs the generated code to emit such expressions.
@@ -184,11 +184,10 @@ class DimSplitEinops(GenericDistAlgo):
             inputs = [t[nid] for t in ins]
             outputs = [t[nid] for t in ous]
             # Modifiers (including those of registered ops) compute the new arguments from values,
-            # so a foldable constant IRObject argument is given as its value.
-            # Non-foldable objects (e.g. `self.training`) must stay as runtime IRObjects,
-            # and a dynamic/non-foldable argument of the partitioned identifier is refused by `satisfy`.
+            # so a constant IRObject argument is given as its value.
+            # A dynamic one of the partitioned identifier is refused by `satisfy`.
             node_kwargs = {
-                k: v.value if IR.is_object(v) and v.is_constant and v.is_foldable else v
+                k: v.value if IR.is_object(v) and v.is_constant else v
                 for k, v in node.kwargs.items()
             }
             kwargs = rule.modifier()(node_kwargs, idx, dim, num, nid)
