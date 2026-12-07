@@ -1466,10 +1466,12 @@ def TanhShrink(input, signature = None):
 # (e.g. `q, k, v = qkv.unbind(0)` in an attention).
 
 def Square(input, *, out=None, signature = None):
+    assert out is None
     return IRDimops(Square, 'square', signature, ['* -> *'], [input])
 
 
 def Log1p(input, *, out=None, signature = None):
+    assert out is None
     return IRDimops(Log1p, 'log1p', signature, ['* -> *'], [input])
 
 
@@ -1484,14 +1486,17 @@ def HardShrink(input, lambd=0.5, signature = None):
 
 
 def Maximum(input, other, *, out=None, signature = None):
+    assert out is None
     return _elementwise_binary(Maximum, 'maximum', input, other, signature)
 
 
 def Minimum(input, other, *, out=None, signature = None):
+    assert out is None
     return _elementwise_binary(Minimum, 'minimum', input, other, signature)
 
 
 def LogAddExp(input, other, *, out=None, signature = None):
+    assert out is None
     return _elementwise_binary(LogAddExp, 'logaddexp', input, other, signature)
 
 
@@ -1510,10 +1515,12 @@ def _elementwise_ternary(create_fn: Callable, name: str, inputs: List[Any], sign
 
 
 def Lerp(input, end, weight, *, out=None, signature = None):
+    assert out is None
     return _elementwise_ternary(Lerp, 'lerp', [input, end, weight], signature)
 
 
 def AddCMul(input, tensor1, tensor2, *, value=1, out=None, signature = None):
+    assert out is None
     return _elementwise_ternary(AddCMul, 'addcmul', [input, tensor1, tensor2], signature, value=value)
 
 
@@ -1543,6 +1550,7 @@ def Flip(input, dims, *arg_dims, signature = None):
 
 @_freeze_anno_if_dynamic('dim')
 def CumProd(input, dim, *, dtype=None, out=None, signature = None):
+    assert out is None
     dim_val = _unwrap_value(dim) % len(input.shape)
     edim_in = ShapeAnno.create_shape_str(input.shape)
     edim_in[dim_val] += '^'
@@ -1553,6 +1561,7 @@ def CumProd(input, dim, *, dtype=None, out=None, signature = None):
 @_freeze_anno_if_dynamic('dim')
 def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature = None):
     """torch.sort: the sorted dim cannot be partitioned, the other dims are kept."""
+    assert out is None
     dim_val = _unwrap_value(dim) % len(input.shape)
     edim_in = ShapeAnno.create_shape_str(input.shape)
     edim_in[dim_val] += '^'
@@ -1563,6 +1572,7 @@ def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature =
 @_freeze_anno_if_dynamic('dim')
 def CumMax(input, dim, *, out=None, signature = None):
     """torch.cummax: values and indices, with the scanned dim not partitionable."""
+    assert out is None
     dim_val = _unwrap_value(dim) % len(input.shape)
     edim_in = ShapeAnno.create_shape_str(input.shape)
     edim_in[dim_val] += '^'
@@ -1667,16 +1677,19 @@ def _reduce_frozen(create_fn: Callable, name: str, input, dim, keepdim, signatur
 
 @_ignore_anno_if_dynamic('dim', 'keepdim')
 def AMax(input, dim=(), keepdim=False, *, out=None, signature = None):
+    assert out is None
     return _reduce_frozen(AMax, 'amax', input, dim, keepdim, signature)
 
 
 @_ignore_anno_if_dynamic('dim', 'keepdim')
 def AMin(input, dim=(), keepdim=False, *, out=None, signature = None):
+    assert out is None
     return _reduce_frozen(AMin, 'amin', input, dim, keepdim, signature)
 
 
 @_ignore_anno_if_dynamic('dim', 'keepdim')
 def LogSumExp(input, dim, keepdim=False, *, out=None, signature = None):
+    assert out is None
     return _reduce_frozen(LogSumExp, 'logsumexp', input, dim, keepdim, signature)
 
 
