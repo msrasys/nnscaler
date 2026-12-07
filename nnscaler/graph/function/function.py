@@ -392,9 +392,13 @@ def _get_creator_anno_rules(size: Tuple[int], partitionable: bool) -> str:
         for dim in range(len(size)):
             def creator_modifier(kwargs: Dict, idx, dim, num: int, subnode_idx: int) -> Dict:
                 kwargs = dict(**kwargs)
-                size = list(kwargs['size'])
-                size[dim] = IRExpr.exact_div(size[dim], num)
-                kwargs['size'] = tuple(size)
+                raw_size = kwargs['size']
+                if isinstance(raw_size, (IRObject, IRExpr)):
+                    kwargs['size'] = IRExpr.partition_size(raw_size, dim, num)
+                else:
+                    size = list(raw_size)
+                    size[dim] = IRExpr.exact_div(size[dim], num)
+                    kwargs['size'] = tuple(size)
                 return kwargs
             rules.append(TransformRule([], [DimopSplit.D(dim)], creator_modifier))
     return anno, rules
@@ -542,13 +546,14 @@ def creation_function_size_check(op_name, size, *arg_size) -> Tuple[Union[int, I
     return size
 
 
-def creation_function_dim_track(resolved_size: Union[IRObject, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
-    if isinstance(resolved_size, IRObject):
+def creation_function_dim_track(resolved_size: Union[IRObject, IRExpr, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
+    if isinstance(resolved_size, (IRObject, IRExpr)):
         assert isinstance(resolved_size.value, (tuple, list))
+        deps = IR.get_objects(resolved_size)
         if len(resolved_size.value) == 0:
             # Scalar tensor is represented as shape (1,) in IRFullTensor.
-            return [ValueTrack.new([resolved_size])]
-        return [ValueTrack.new([resolved_size]) for _ in resolved_size.value]
+            return [ValueTrack.new(deps)]
+        return [ValueTrack.new(deps) for _ in resolved_size.value]
 
     if len(resolved_size) == 0:
         # Scalar tensor is represented as shape (1,) in IRFullTensor.

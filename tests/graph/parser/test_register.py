@@ -237,6 +237,52 @@ def test_register_partition_dynamic_kwarg_codegen():
             assert 'mock_view_with_obj(' in code and 'h=nnscaler.runtime.function.exact_div(h_' in code
             assert ' // 2)' in code
 
+
+@replace_all_device_with('cpu')
+def test_creator_partition_container_size_irobject():
+    import glob
+    from nnscaler.graph.function import function as F_op
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import OpPlan, OpPartition, get_pas_ops
+
+    # 1. Constant whole-container IRObject size (e.g. constant_folding=False)
+    for is_const in (True, False):
+        sz_obj = IRObject(name='sz', value=(8, 4), is_constant=is_const)
+        op = F_op.Zeros(sz_obj)
+        op.set_output(0, op.output(0).tosub())
+        subs = op.algorithm('dim').instantiate(idx=0, dim=0, num=2)
+        for sub in subs:
+            assert isinstance(sub.kwargs['size'], IRExpr) and sub.kwargs['size'].value == (4, 4)
+        # nested partition along dim 1
+        nested = subs[0].algorithm('dim').instantiate(idx=0, dim=1, num=2)
+        for sub in nested:
+            assert isinstance(sub.kwargs['size'], IRExpr) and sub.kwargs['size'].value == (4, 2)
+
+    # 2. End-to-end 2-way TP codegen for dynamic whole-container size
+    class DynSizeZerosModel(torch.nn.Module):
+        def forward(self, sz: tuple):
+            return torch.zeros(sz)
+
+    def pas_tp(graph, cfg):
+        for op in get_pas_ops(graph):
+            if op.signature == 'nnscaler.runtime.function.zeros':
+                yield OpPlan(op, partition=OpPartition(input=0, dim=0))
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        parallelize(
+            DynSizeZerosModel(),
+            {'sz': (8, 4)},
+            pas_tp,
+            ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+            gen_savedir=tempdir,
+            load_module=False,
+        )
+        gencodes = sorted(glob.glob(f'{tempdir}/**/gencode*.py', recursive=True))
+        assert len(gencodes) == 2
+        for path in gencodes:
+            code = open(path).read()
+            assert 'size=nnscaler.runtime.function.partition_size(sz_' in code
+
 def test_emit_context():
     from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
 

@@ -27,6 +27,13 @@ def exact_div(value: int, num: int) -> int:
     return value // num
 
 
+def partition_size(size, dim: int, num: int) -> tuple:
+    """Partition `size[dim]` by `num` for a runtime container size (checked exact division)."""
+    size = list(size)
+    size[dim] = exact_div(size[dim], num)
+    return tuple(size)
+
+
 def identity(tensor: torch.Tensor) -> torch.Tensor:
     """
     identity forward

@@ -163,7 +163,7 @@ def test_from_complex(tosub, requires_grad):
 
 def test_ir_expr_arithmetic_only():
     from nnscaler.ir.cten import IRExpr
-    from nnscaler.runtime.function import exact_div
+    from nnscaler.runtime.function import exact_div, partition_size
     h = IRObject(value=8, is_constant=False)
     expr = IRExpr.exact_div(IRExpr.leaf(h), 2) - 1
     assert expr.value == 3 and IR.get_objects(expr) == [h]
@@ -173,6 +173,14 @@ def test_ir_expr_arithmetic_only():
         IRExpr.exact_div(7, 2)
     with pytest.raises(ValueError):
         exact_div(7, 2)
+    # partition_size on whole-container IRObject and nested IRExpr
+    sz = IRObject(value=(8, 4), is_constant=False)
+    p1 = IRExpr.partition_size(sz, 0, 2)
+    p2 = IRExpr.partition_size(p1, 1, 2)
+    assert p1.value == (4, 4) and p2.value == (4, 2) and IR.get_objects(p2) == [sz]
+    assert partition_size((8, 4), 0, 2) == (4, 4)
+    with pytest.raises(ValueError):
+        partition_size((7, 4), 0, 2)
     # its runtime value is unknown, e.g. `assert h % num == 0` in a modifier must not be silently False
     for use in (lambda e: e % 2 == 0, lambda e: e > 1, lambda e: int(e), lambda e: bool(e), lambda e: [1] * e):
         with pytest.raises(TypeError, match='only supports arithmetic'):

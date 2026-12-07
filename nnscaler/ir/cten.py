@@ -636,6 +636,12 @@ def _exact_div(value, num):
     return value // num
 
 
+def _partition_size(size, dim: int, num: int) -> tuple:
+    size = list(size)
+    size[dim] = _exact_div(size[dim], num)
+    return tuple(size)
+
+
 class IRExpr:
     """Lightweight runtime arithmetic expression over IRObjects, emitted inline by codegen (e.g. `(h_1 // 2)`).
 
@@ -656,6 +662,7 @@ class IRExpr:
     # op name -> (runtime function emitted by codegen, function to compute the traced value)
     _CALL_OPS = {
         'exact_div': ('nnscaler.runtime.function.exact_div', _exact_div),
+        'partition_size': ('nnscaler.runtime.function.partition_size', _partition_size),
     }
 
     def __init__(self, op: Optional[str], operands: Tuple[Any, ...], value: Any):
@@ -691,6 +698,11 @@ class IRExpr:
         and a runtime value that is not divisible would silently give wrong shapes with `//`.
         """
         return cls.make('exact_div', value, num)
+
+    @classmethod
+    def partition_size(cls, size: Any, dim: int, num: int) -> Any:
+        """Partition `size[dim]` by `num` for a whole-container `IRObject` / `IRExpr` size at runtime."""
+        return cls.make('partition_size', size, dim, num)
 
     def _unsupported(self, *args):
         # `self` is the expression, or the operands of an unsupported operation (see `make`)
