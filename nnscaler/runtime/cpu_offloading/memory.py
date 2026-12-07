@@ -153,7 +153,8 @@ class _OffloadPool:
             counters = dict.fromkeys(('d2h_bytes', 'h2d_bytes', 'resident_reused_bytes',
                                       'offloaded_storages', 'prefetch_loads', 'demand_loads',
                                       'schedule_prefetch_calls', 'schedule_prefetch_loads', 'budget_fallback_bytes',
-                                      'headroom_fallback_bytes'), 0)
+                                      'headroom_fallback_bytes', 'demand_load_bytes', 'schedule_prefetch_bytes',
+                                      'schedule_lookahead_bytes'), 0)
             counters.update(self.stats)
             return dict(counters, allocated_cpu_bytes=self.allocated,
                         allocated_pinned_bytes=self.allocated_pinned,

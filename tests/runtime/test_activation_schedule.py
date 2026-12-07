@@ -267,6 +267,44 @@ def test_independent_submission_and_chunking_preserve_real_gradients(restore, fo
 
 
 @cuda
+def test_actual_h2d_bytes_distinguish_lookahead_from_current_backward_and_demand():
+    module, manager = module_and_manager(transfer_unit='scope', pipeline_prefetch_steps=2,
+                                         prefetch_trigger='backward')
+    size = 4096
+    tokens = []
+    with manager.schedule(((A, 0, 3), (B, 1, 5), (C, 2, 7))) as cursor:
+        for i, key in enumerate((A, B, C), 1):
+            with manager.scope(key, pipeline=True, backward_distance=3):
+                with CPUOffloadContext(module) as region:
+                    tokens.append(region._pack(torch.ones(i * size, device='cuda', dtype=torch.uint8)))
+        cursor.before(3)  # A at its backward, B two actions ahead; C is outside the window.
+        stats = manager.pool.snapshot()
+        assert stats['h2d_bytes'] == stats['schedule_prefetch_bytes'] == 3 * size
+        assert stats['schedule_lookahead_bytes'] == 2 * size
+        assert stats['demand_load_bytes'] == 0
+        tokens[0].unpack()  # An already-prefetched device copy is not charged twice.
+        tokens[2].unpack()
+        stats = manager.pool.snapshot()
+        assert stats['h2d_bytes'] == 6 * size
+        assert stats['schedule_prefetch_bytes'] == 3 * size
+        assert stats['schedule_lookahead_bytes'] == 2 * size
+        assert stats['demand_load_bytes'] == 3 * size
+        # A manually issued scope prefetch has no cursor-supplied lead.
+        with manager.scope(D, pipeline=True, backward_distance=3):
+            with CPUOffloadContext(module) as region:
+                tokens.append(region._pack(torch.ones(size, device='cuda', dtype=torch.uint8)))
+        assert manager.prefetch(D)
+        manager.finish(D)
+        stats = manager.pool.snapshot()
+        assert stats['h2d_bytes'] == 7 * size
+        assert stats['schedule_prefetch_bytes'] == 4 * size
+        assert stats['schedule_lookahead_bytes'] == 2 * size
+        tokens.clear()
+    torch.cuda.synchronize()
+    assert manager.pool.snapshot()['live_cpu_bytes'] == 0
+
+
+@cuda
 def test_scope_prefetch_retries_after_demand_frees_byte_capacity():
     size = 64*64*4
     module, manager = module_and_manager(max_prefetch_bytes=2*size, reload_on_compute_stream=False)

@@ -236,8 +236,16 @@ class ActivationOffloadManager(ActivationStore):
     def schedule(self, entries, *, backward_positions=None):
         plan = ActivationSchedulePlan(entries, backward_positions=backward_positions)
         steps = self.config.pipeline_prefetch_steps if self.config.prefetch_groups else 0
-        cursor = ActivationScheduleCursor(plan, steps, lambda key, lead: self.prefetch(key),
-                                          trigger=self.config.prefetch_trigger)
+        def request(key, lead):
+            # A request at the consuming backward has no intervening compute action.
+            # Account only bytes that the store actually submits during this request.
+            token = self._prefetch_ahead.set(lead > 0)
+            try:
+                return self.prefetch(key)
+            finally:
+                self._prefetch_ahead.reset(token)
+
+        cursor = ActivationScheduleCursor(plan, steps, request, trigger=self.config.prefetch_trigger)
         try:
             yield cursor
         finally:

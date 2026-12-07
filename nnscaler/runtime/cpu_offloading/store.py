@@ -239,8 +239,13 @@ class _StorageRecord:
                 self._register_restored_storage()
                 self.pool.stats['h2d_bytes'] += self.size
                 self.pool.stats['demand_loads' if demanded else 'prefetch_loads'] += 1
+                if demanded:
+                    self.pool.stats['demand_load_bytes'] += self.size
                 if from_schedule:
                     self.pool.stats['schedule_prefetch_loads'] += 1
+                    self.pool.stats['schedule_prefetch_bytes'] += self.size
+                    if self.store._prefetch_ahead.get():
+                        self.pool.stats['schedule_lookahead_bytes'] += self.size
             return True
 
     def unpack(self, value):
@@ -387,6 +392,7 @@ class ActivationStore:
             _release_pool(self.pool, self)
             raise
         self._active_batch = ContextVar('activation_store_batch', default=None)
+        self._prefetch_ahead = ContextVar('activation_prefetch_ahead', default=False)
         self._handles = weakref.WeakSet()
         self._lock = threading.RLock()
         self.checkpoint_submission = CheckpointSubmissionPolicy()
