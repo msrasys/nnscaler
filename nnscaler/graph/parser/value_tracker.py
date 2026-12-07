@@ -66,7 +66,7 @@ def _shape_source_tracks(obj: Any, own_track: ValueTrack = None) -> list[ValueTr
                 _walk(item)
         elif isinstance(v, slice):
             _walk([v.start, v.stop, v.step])
-        elif isinstance(v, (bool, str)):
+        elif v is None or isinstance(v, (bool, str)):
             has_flag = True
         elif isinstance(v, (int, float)):
             has_number = True

@@ -1667,3 +1667,61 @@ def test_container_object_preserves_item_tracks():
             if IR.is_object(out):
                 assert not IR.contains_object(out.value), f'nested IRObject in {node}: {out}'
 
+
+@replace_all_device_with('cpu')
+def test_dynamic_index_on_tensor_container():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, idx: int):
+            chunks = list(x.chunk(2, dim=0))
+            picked = chunks[idx] + 1
+            chunks[idx] = picked
+            return picked, chunks[0]
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': torch.randn(4, 8), 'idx': 0},
+                                 attr_savedir=tempdir, constant_folding=False)
+    picked, first = ir_graph.outputs()
+    assert not picked.dim_tracks[0].is_constant
+    assert not first.dim_tracks[0].is_constant
+    for node in ir_graph.nodes():
+        for out in node.outputs():
+            if IR.is_object(out):
+                assert not IR.contains_object(out.value), f'nested IRObject in {node}: {out}'
+
+
+@replace_all_device_with('cpu')
+def test_shared_new_output_dim_tracks():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, v: torch.Tensor):
+            c0, c1 = x.chunk(2, dim=0)
+            d = torch.diag(v, diagonal=1)
+            return c0, c1, d
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            MyModule(),
+            {'x': mark_dynamic(torch.randn(4, 8), [0]), 'v': mark_dynamic(torch.randn(3), [0])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    c0, c1, diag_out = ir_graph.outputs()
+    assert c0.dim_tracks[0].value_id == c1.dim_tracks[0].value_id
+    assert diag_out.dim_tracks[0].value_id == diag_out.dim_tracks[1].value_id
+
+
+@replace_all_device_with('cpu')
+def test_dynamic_none_dim_for_reductions():
+    class MyModule(torch.nn.Module):
+        def forward(self, x: torch.Tensor, dim):
+            return torch.sum(x, dim=dim), torch.mean(x, dim=dim), torch.any(x > 0, dim=dim)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': torch.randn(4, 8), 'dim': None},
+                                 attr_savedir=tempdir, constant_folding=False)
+    for sig in ('torch.sum', 'torch.mean', 'torch.any'):
+        node = [n for n in ir_graph.nodes() if n.signature == sig][0]
+        assert 'dim' in node.kwargs
+    for out in ir_graph.outputs():
+        assert not out.dim_tracks[0].is_constant
+
+

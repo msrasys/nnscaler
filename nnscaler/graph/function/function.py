@@ -43,6 +43,15 @@ Rules:
     - `?` marks the dim as unknown (never partitionable, `infer_shape` returns `None`),
       and `ValueTracker` automatically marks it dynamic depending on all dynamic inputs
       (unless the op already attached an explicit track/deps).
+12. Only reuse an input's `ValueTrack` or `IRTensor` (whose `dim_tracks` `parser.py` copies to the output)
+    when the runtime selection is fixed at trace time.
+    If a dynamic argument decides which element or dim is selected (e.g. `Size` with a dynamic `dim`,
+    or `GetItem` with a dynamic `index`), cut the track link:
+    create a fresh derived `ValueTrack` / `_derived_object` for non-tensor outputs,
+    and return `IRObject.missing` for tensor outputs so `parser.py` fills the frame tensor
+    and `ValueTracker` marks it dynamic conservatively.
+    For `IRDimops` decorated with `@_ignore_anno_if_dynamic`, the decorator rebuilds the op with `? -> ?`
+    and drops any manually attached output tracks automatically.
 """
 
 from typing import Any, Callable, List, Optional, Tuple, Dict, Union, Iterable
@@ -239,6 +248,9 @@ def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IR
     result = true_value if cond_val else false_value
     if isinstance(result, IRTensor):
         out = result
+    elif IR.contains_object(result, lambda o: isinstance(o, IRTensor)):
+        # Container holding tensors: let parser fill the frame tensor(s) instead of nesting them in an IRObject.
+        out = IRObject.missing
     elif isinstance(result, IRObject) and not result.is_constant:
         out = IRObject(name='ifexpr', value=_unwrap_value(result), is_constant=False, value_track=result.value_track)
     else:
@@ -2235,7 +2247,7 @@ def Sum(input, dim=None, keepdim=False, *, dtype=None, signature = None):
     if dim_val is None:
         einput = [edim + '+' for edim in einput]
         anno = OpAnno.create_op_str([einput], [['1']])
-        return IRDimops(Sum, 'sum', signature, [anno], [input])
+        return IRDimops(Sum, 'sum', signature, [anno], [input], dim=dim, keepdim=keepdim)
     else:
         dims = (dim_val,) if isinstance(dim_val, int) else tuple(dim_val)
         for dimidx in dims:
@@ -2264,7 +2276,7 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
     dim_value = _unwrap_value(dim)
     if dim_value is None:
         anno = OpAnno.create_op_str([einput], [['1']])
-        return IRDimops(TorchAny, 'any', signature, [anno], [input])
+        return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=dim, keepdim=keepdim)
     else:
         eoutput = copy.copy(einput)
         keepdim_value = _unwrap_value(keepdim)
@@ -2301,10 +2313,7 @@ def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
         eoutput = ['1']
         einput = [edim + '^' for edim in einput]
     anno = OpAnno.create_op_str([einput], [eoutput])
-    if dim_val is not None:
-        return IRDimops(Mean, 'mean', signature, [anno], [input], dim=dim, keepdim=keepdim)
-    else:
-        return IRDimops(Mean, 'mean', signature, [anno], [input])
+    return IRDimops(Mean, 'mean', signature, [anno], [input], dim=dim, keepdim=keepdim)
 
 
 @_ignore_anno_if_dynamic('dim0', 'dim1')
@@ -4149,8 +4158,12 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         assert obj.value is not None
         unwrap_index = _unwrap_value(index)
         val = obj.value[unwrap_index]
-        if isinstance(val, IRTensor):
+        if isinstance(val, IRTensor) and not _dynamic_arg_objects(index):
             out = val
+        elif IR.contains_object(val, lambda o: isinstance(o, IRTensor)):
+            # Dynamic index or slice producing tensors: let parser fill the frame tensor(s)
+            # instead of wrapping IRTensor inside a nested IRObject.
+            out = IRObject.missing
         else:
             if isinstance(val, IRObject) and not _dynamic_arg_objects(index):
                 # A wrapped graph input can hold an IRObject item; preserve its track without nesting.
@@ -4164,6 +4177,8 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         if not _dynamic_arg_objects(index):
             # Static index into a plain container: return the item or sliced container directly without nesting.
             return val
+        if IR.contains_object(val, lambda o: isinstance(o, IRTensor)):
+            return IRPyFunc(signature, [obj, index], [IRObject.missing])
         out = _derived_object('getitem', _unwrap_value(val), (index,))
         return IRPyFunc(signature, [obj, index], [out])
     return obj[index]
@@ -4230,6 +4245,8 @@ def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union
 
     raw_obj = copy.copy(obj.value if isinstance(obj, IRObject) else obj)
     raw_obj[unwrap_index] = val
+    if IR.contains_object(raw_obj, lambda o: isinstance(o, IRTensor)):
+        return IRPyFunc(signature, [__a, __b, __c], [IRObject.missing])
     out = _derived_object('object', _unwrap_value(raw_obj), (obj, index, val))
     return IRPyFunc(signature, [__a, __b, __c], [out])
 
@@ -4370,6 +4387,8 @@ def MakeTuple(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return tuple(inputs)
 
+    if isinstance(inputs, IRTensor) or IR.contains_object(inputs.value, lambda o: isinstance(o, IRTensor)):
+        return IRPyFunc(signature, inputs=[inputs], outputs=[IRObject.missing])
     ir_value = _derived_object('tuple', tuple(_unwrap_value(inputs.value)), (inputs,))
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
@@ -4384,6 +4403,8 @@ def MakeList(inputs: Iterable, signature=None):
     if not isinstance(inputs, IRObject):
         return list(inputs)
 
+    if isinstance(inputs, IRTensor) or IR.contains_object(inputs.value, lambda o: isinstance(o, IRTensor)):
+        return IRPyFunc(signature, inputs=[inputs], outputs=[IRObject.missing])
     ir_value = _derived_object('list', list(_unwrap_value(inputs.value)), (inputs,))
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 

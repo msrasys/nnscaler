@@ -380,6 +380,7 @@ class FxModuleParser:
 
         assert len(vals) == len(ir_node.outputs()), f'{vals}, {ir_node.outputs()}'
         contains_undefined_output = any(v is IRObject.missing for v in ir_node.outputs())
+        shared_tracks: Dict[int, ValueTrack] = {}
         for i in range(len(vals)):
             if isinstance(ir_node.output(i), IRTensor) or ir_node.output(i) is IRObject.missing:
                 # 1. output tensors are not set in function.py
@@ -397,8 +398,13 @@ class FxModuleParser:
                             # Preserve identity when an op (e.g. CubeArange, Expand)
                             # explicitly reuses an already-tracked ValueTrack from its inputs.
                             new_dim_tracks[dim] = ir_dt
+                        elif ir_dt.value_id in shared_tracks:
+                            # Preserve identity when an op (e.g. Chunk, Diag) shares a newly created
+                            # ValueTrack across multiple output dims of the same node.
+                            new_dim_tracks[dim] = shared_tracks[ir_dt.value_id]
                         else:
                             new_dim_tracks[dim].merge(ir_dt)
+                            shared_tracks[ir_dt.value_id] = new_dim_tracks[dim]
                     vals[i].dim_tracks = new_dim_tracks
                 ir_node.set_output(i, vals[i])
             elif isinstance(ir_node.output(i), IRObject) and ir_node.output(i).is_value_missing():
