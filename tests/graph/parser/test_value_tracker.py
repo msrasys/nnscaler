@@ -11,7 +11,7 @@ from nnscaler import register_op, mark_dynamic
 
 from nnscaler.graph.parser.value_tracker import _logger as value_tracker_logger
 from nnscaler.graph.function.function import _logger as _function_logger
-from nnscaler.ir.cten import IR, IRObject
+from nnscaler.ir.cten import IR, IRObject, IRTensor
 from nnscaler.graph.function.dimops import IRDimops
 
 from ...utils import replace_all_device_with, catch_log
@@ -409,6 +409,17 @@ def test_split_1d_dynamic():
         for out in ir_graph.outputs():
             assert not out.dim_tracks[0].is_constant
             assert x_in.dim_tracks[0].value_id in out.dim_tracks[0].deps
+
+    class BySections(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return x.split([3, 3])
+
+    # constant sections give constant outputs, since the split only works for a dim of their sum
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(BySections(), dummy_input, attr_savedir=tempdir, constant_folding=False)
+    split = [n for n in ir_graph.nodes() if n.signature == 'torch.split'][0]
+    assert str(split.anno) == '?^ -> 3^, 3^'
+    assert all(out.dim_tracks[0].is_constant for out in ir_graph.outputs())
 
 
 @replace_all_device_with('cpu')
@@ -1720,7 +1731,10 @@ def test_dynamic_none_dim_for_reductions():
                                  attr_savedir=tempdir, constant_folding=False)
     for sig in ('torch.sum', 'torch.mean', 'torch.any'):
         node = [n for n in ir_graph.nodes() if n.signature == sig][0]
-        assert 'dim' in node.kwargs
+        # the dim is kept as the dynamic object (not folded to the traced None),
+        # and the reduced dims are unknown
+        assert isinstance(node.kwargs['dim'], IRObject) and not node.kwargs['dim'].is_constant
+        assert str(node.anno) == '?^ -> ?^'
     for out in ir_graph.outputs():
         assert not out.dim_tracks[0].is_constant
 
@@ -1830,9 +1844,13 @@ def test_non_foldable_dim_and_review_regressions():
         )
     oh_node = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
     assert str(oh_node.anno) == 'a^ -> a^ ?^'
-    oh_out, z_out, _ = ir_graph.outputs()
+    oh_out, z_out, s_out = ir_graph.outputs()
+    assert [dt.is_constant for dt in oh_out.dim_tracks] == [True, False]
     assert not z_out.dim_tracks[0].is_constant
-    assert any(n.signature == '_operator.getitem' for n in ir_graph.nodes())
+    # x.shape picked by a conditional index is a dynamic scalar, which does not change the dims of x
+    getitem = [n for n in ir_graph.nodes() if n.signature == '_operator.getitem'][0]
+    assert not getitem.output(0).is_constant
+    assert all(dt.is_constant for dt in s_out.dim_tracks)
 
     # 6. Multi-tensor unregistered torch.* ops (e.g. torch.var_mean) must generate backward ops and gradients.
     class VarMeanMod(torch.nn.Module):
@@ -1853,6 +1871,29 @@ def test_non_foldable_dim_and_review_regressions():
     assert fc_linear.mirror is not None
 
 
+@replace_all_device_with('cpu')
+def test_ops_taking_training_keep_static_dims():
+    class MyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.drop2d = torch.nn.Dropout2d(0.1)
+            self.conv = torch.nn.Conv2d(4, 4, 3)
+            self.rrelu = torch.nn.RReLU()
+            self.alpha = torch.nn.AlphaDropout(0.1)
 
+        def forward(self, x: torch.Tensor):
+            y = self.conv(self.drop2d(x))
+            return self.alpha(self.rrelu(y)).sum()
 
-
+    # `self.training` is not foldable, so an unknown op taking it would make the dims after it dynamic
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(MyModule(), {'x': torch.randn(2, 4, 8, 8)},
+                                 attr_savedir=tempdir, constant_folding=True)
+    for node in ir_graph.nodes():
+        for t in node.inputs() + node.outputs():
+            if isinstance(t, IRTensor):
+                assert all(dt.is_constant for dt in t.dim_tracks), node
+    drop2d = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.dropout2d'][0]
+    # a channel shares one mask over the spatial dims, which are not partitioned
+    assert str(drop2d.anno) == 'a b c^ d^ -> a b c^ d^'
+    assert isinstance(drop2d.kwargs['training'], IRObject)

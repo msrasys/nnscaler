@@ -1968,6 +1968,80 @@ def Dropout(input, p=0.5, training=True, inplace=False, signature = None):
                     p=p, training=training, inplace=inplace)
 
 
+# Ops taking `training` (e.g. `self.training` of a module), which is not foldable.
+# Without them, the unknown op has a dynamic input,
+# so all its output dims are conservatively dynamic even in a static model,
+# and the following ops cannot be partitioned on them.
+def AlphaDropout(input, p=0.5, training=False, inplace=False, signature = None):
+    """
+    torch.nn.functional.alpha_dropout(input, p=0.5, training=False, inplace=False)
+    """
+    signature = 'torch.nn.functional.alpha_dropout'
+    return IRDimops(AlphaDropout, 'alpha_dropout', signature, ['* -> *'], [input],
+                    p=p, training=training, inplace=inplace)
+
+
+def RReLU(input, lower=1. / 8, upper=1. / 3, training=False, inplace=False, signature = None):
+    """
+    torch.nn.functional.rrelu(input, lower=1./8, upper=1./3, training=False, inplace=False)
+    """
+    signature = 'torch.nn.functional.rrelu'
+    return IRDimops(RReLU, 'rrelu', signature, ['* -> *'], [input],
+                    lower=lower, upper=upper, training=training, inplace=inplace)
+
+
+def _channel_dropout(create_fn: Callable, name: str, input, nkept: int, signature, **kwargs) -> IRDimops:
+    """A dropout of whole channels: one mask value for each (batch, channel), shared by the other dims.
+
+    The dims after the first `nkept` dims (the batch and channel dims) are frozen,
+    since partitioning them would give each shard its own mask of a channel,
+    so a channel could be dropped in some shards but not in others.
+    """
+    edim_in = ShapeAnno.create_shape_str(input.shape)
+    edim_in = edim_in[:nkept] + [e + '^' for e in edim_in[nkept:]]
+    anno = OpAnno.create_op_str([edim_in], [edim_in])
+    return IRDimops(create_fn, name, signature, [anno], [input], **kwargs)
+
+
+def _dropout_nd(create_fn: Callable, name: str, nspatial: int, input, p, training, inplace, signature) -> IRDimops:
+    # The input is (N, C, *spatial) or (C, *spatial) without a batch dim.
+    nkept = 2 if len(input.shape) >= nspatial + 2 else 1
+    return _channel_dropout(create_fn, name, input, nkept, f'torch.nn.functional.{name}',
+                            p=p, training=training, inplace=inplace)
+
+
+def Dropout1d(input, p=0.5, training=True, inplace=False, signature = None):
+    """
+    torch.nn.functional.dropout1d(input, p=0.5, training=True, inplace=False)
+    """
+    return _dropout_nd(Dropout1d, 'dropout1d', 1, input, p, training, inplace, signature)
+
+
+def Dropout2d(input, p=0.5, training=True, inplace=False, signature = None):
+    """
+    torch.nn.functional.dropout2d(input, p=0.5, training=True, inplace=False)
+    """
+    return _dropout_nd(Dropout2d, 'dropout2d', 2, input, p, training, inplace, signature)
+
+
+def Dropout3d(input, p=0.5, training=True, inplace=False, signature = None):
+    """
+    torch.nn.functional.dropout3d(input, p=0.5, training=True, inplace=False)
+    """
+    return _dropout_nd(Dropout3d, 'dropout3d', 3, input, p, training, inplace, signature)
+
+
+def FeatureAlphaDropout(input, p=0.5, training=False, inplace=False, signature = None):
+    """
+    torch.nn.functional.feature_alpha_dropout(input, p=0.5, training=False, inplace=False)
+
+    The input is (N, C, *), and each channel of a sample is masked as a whole.
+    """
+    return _channel_dropout(FeatureAlphaDropout, 'feature_alpha_dropout', input, min(2, len(input.shape)),
+                            'torch.nn.functional.feature_alpha_dropout',
+                            p=p, training=training, inplace=inplace)
+
+
 def nnDropout(input, p=0.5, inplace=False, signature=None):
     """
     torch.nn.Dropout(p=0.5, inplace=False)
@@ -2290,7 +2364,13 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
     dim_value = _unwrap_value(dim)
     if dim_value is None:
         anno = OpAnno.create_op_str([einput], [['1']])
-        return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=dim, keepdim=keepdim)
+        # Compatibility with older torch: `torch.any(x, dim=None)` fails on torch 2.1
+        # (it takes None as a dim name), while torch 2.9 and later accept it.
+        # So without a dim (`x.any()` or a constant `dim=None`), the op is emitted as `torch.any(x)`.
+        # A dim given as an IRObject (e.g. a dynamic dim traced as None) is still passed,
+        # so the generated code takes its runtime value.
+        kwargs = {'dim': dim, 'keepdim': keepdim} if isinstance(dim, IRObject) else {}
+        return IRDimops(TorchAny, 'any', signature, [anno], [input], **kwargs)
     else:
         eoutput = copy.copy(einput)
         keepdim_value = _unwrap_value(keepdim)

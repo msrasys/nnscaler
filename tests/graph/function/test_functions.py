@@ -373,6 +373,13 @@ def test_GetItem():
 
 
 
+def test_any_without_dim():
+    # `torch.any(x, dim=None)` is rejected by older versions of torch, so no dim is given
+    op = F.TorchAny(IRFullTensor((2, 4), dtype=torch.bool).tosub())
+    assert op.kwargs == {}
+    assert str(op.anno) == 'a^ b^ -> 1^'
+
+
 def test_irobject_args_constant_folding_false():
     def T(*shape, dtype=torch.float32):
         return IRFullTensor(shape, dtype=dtype).tosub()
