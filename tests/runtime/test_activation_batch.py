@@ -166,3 +166,28 @@ def test_scope_restore_submits_consumer_groups_together_in_backward_order():
     queue.seal([SimpleNamespace(records=[weakref.ref(record)]) for record in records])
     assert queue.prefetch(from_schedule=True)
     assert history==['begin',1,0,'publish']
+
+@pytest.mark.parametrize('target,expected', [
+    (0, [(4, 3, 2, 1, 0)]),
+    (8, [(4,), (3,), (2, 1), (0,)]),
+])
+def test_restore_prefix_fences_preserve_storage_and_group_order(monkeypatch, target, expected):
+    module, manager, _ = setup_manager(monkeypatch, transfer_unit='scope', scope_restore_batch_bytes=target)
+    records = [Record(i, size) for i, size in enumerate((5, 3, 4, 9, 2))]
+    batches = []
+
+    @contextmanager
+    def track_completion():
+        before = [len(record.prefetch_calls) for record in records]
+        yield
+        batches.append(tuple(record.uid for record in reversed(records)
+                             if len(record.prefetch_calls) > before[record.uid]))
+
+    monkeypatch.setattr(manager.transport, 'prefetch_batch', track_completion)
+    with manager.scope('unit', pipeline=True):
+        save_group(module, records[:3])
+        save_group(module, records[2:])  # One saved storage also appears in the preceding group.
+    assert manager.prefetch('unit')
+    assert batches == expected
+    assert all(record.prefetch_calls == [True] for record in records)
+    manager.finish('unit')

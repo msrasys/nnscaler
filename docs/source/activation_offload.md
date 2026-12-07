@@ -30,6 +30,8 @@ D2H throttling checks the outstanding queue at the start of each commit batch, b
 
 The store preserves strides, storage offsets and ordinary alias relationships. Saved values must stay immutable until their last consumer. A custom kernel that writes to a saved tensor must follow PyTorch's version-counter rules. A producer on a separate CUDA stream must publish its result to the stream that saves it. Unsupported layouts and views with lazy conjugate or negative metadata can stay resident.
 
+With scope restores, `scope_restore_batch_bytes` bounds the target bytes sharing one H2D completion event. Earlier backward consumers can proceed when their prefix finishes. A single larger storage gets its own batch. The default of zero shares a fence across the whole admitted prefix. `max_prefetch_bytes` still limits total speculative device storage.
+
 For a tensor whose lifetime your application owns, the same storage and transfer logic is available through an explicit handle. Dropping the original reference lets the saved storage leave the GPU once its copy completes.
 
 ```python

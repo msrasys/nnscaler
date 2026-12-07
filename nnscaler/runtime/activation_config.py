@@ -54,6 +54,10 @@ class CPUOffloadConfig:
     h2d_backend: str = 'dma'
     d2h_backend: str = 'dma'
 
+    # Target H2D bytes per completion fence inside a logical restore scope.
+    # Zero publishes the whole admitted prefix together. Storages stay indivisible.
+    scope_restore_batch_bytes: int = 0
+
     def __post_init__(self):
         for name, value in vars(self).items():
             if name in ('h2d_backend', 'd2h_backend'):

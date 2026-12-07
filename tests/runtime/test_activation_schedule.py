@@ -431,3 +431,22 @@ def test_immediate_pipeline_backward_keeps_the_whole_scope_resident():
     y.sum().backward()
     manager.finish(A)
     assert manager.pool.snapshot()['d2h_bytes'] == 0
+
+
+@cuda
+def test_scope_restore_fences_publish_independent_cuda_prefixes():
+    size = 4096
+    module, manager = module_and_manager(transfer_unit='scope', reload_on_compute_stream=False,
+                                         scope_restore_batch_bytes=2 * size)
+    tokens = []
+    with manager.scope(A, pipeline=True):
+        with CPUOffloadContext(module) as region:
+            for i in range(5):
+                tokens.append(region._pack(torch.full((size,), i, dtype=torch.uint8, device='cuda')))
+    assert manager.prefetch(A)
+    fences = [token.record.h2d_event for token in reversed(tokens)]
+    assert fences[0] is fences[1] and fences[2] is fences[3]
+    assert len(set(fences)) == 3
+    for i, token in enumerate(tokens):
+        torch.testing.assert_close(token.unpack(), torch.full((size,), i, device='cuda', dtype=torch.uint8))
+    manager.finish(A)

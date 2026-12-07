@@ -156,14 +156,11 @@ class ScopeRestoreQueue:
     def seal(self, groups):
         seen = set()
         for group in reversed(groups):
-            pending = deque()
             for ref in reversed(group.records):
                 record = ref()
                 if record is not None and record.uid not in seen:
                     seen.add(record.uid)
-                    pending.append(ref)
-            if pending:
-                self.pending.append(pending)
+                    self.pending.append(ref)
         self.ready = True
         self.store.pool.stats['scope_commits'] += 1
 
@@ -173,25 +170,25 @@ class ScopeRestoreQueue:
     def prefetch(self, *, from_schedule=False):
         if not self.ready:
             return False
-        if not self.pending:
-            return True
-        # A scope request submits its admitted prefix together. Budget pressure
-        # closes that batch before returning; the next request resumes exactly
-        # where it stopped. Group transfer mode remains available for finer
-        # completion granularity instead of changing the native backend.
-        with self.store.transport.prefetch_batch():
-            while self.pending:
-                group = self.pending[0]
-                while group:
-                    record = group[0]()
+        target = self.store.config.scope_restore_batch_bytes
+        # The nearest consumer keeps priority across physical fence boundaries
+        # and budget retries. Each batch exit publishes the prefix already issued.
+        while self.pending:
+            submitted = 0
+            with self.store.transport.prefetch_batch():
+                while self.pending:
+                    record = self.pending[0]()
                     if record is None or record.d2h_event is None:
-                        group.popleft()
-                    elif record.prefetch(from_schedule=from_schedule):
-                        group.popleft()
+                        self.pending.popleft()
+                        continue
+                    size = record.size if target and record.device_tensor is None else 0
+                    if size and submitted and submitted + size > target:
+                        break
+                    if record.prefetch(from_schedule=from_schedule):
+                        submitted += size
                     elif record.size > self.store.config.max_prefetch_bytes:
-                        group.popleft()
                         self.store.pool.stats['scope_prefetch_oversize_bytes'] += record.size
                     else:
                         return False
-                self.pending.popleft()
+                    self.pending.popleft()
         return True
