@@ -38,6 +38,28 @@ class _ResidentTensorRef:
         return self.tensor
 
 
+class _MarkedConstantRef(_ResidentTensorRef):
+    """Reuse an externally owned constant, keeping only its detached view alive."""
+    def __init__(self, tensor):
+        super().__init__(tensor, 'marked_resident')
+        self.original = weakref.ref(tensor)
+
+    def unpack(self):
+        saved = super().unpack()
+        original = self.original()
+        # Object identity is significant for weak tensor-keyed caches such as
+        # packed MX weight scales. The strong fallback still captures the saved
+        # layout if the application has released or rebound its tensor.
+        if (original is not None and not original.requires_grad
+                and not original.is_nested and not original.is_quantized
+                and not original.has_names() and not saved.has_names()
+                and original.layout == torch.strided and original.device == saved.device
+                and original.dtype == saved.dtype and original.is_conj() == saved.is_conj()
+                and original.is_neg() == saved.is_neg() and original.is_set_to(saved)):
+            return original
+        return saved
+
+
 def _raise_activation_mutation(phase, expected, actual):
     raise RuntimeError(
         f'CPU activation offload: an activation retained by the store was modified by an inplace operation '
@@ -538,6 +560,9 @@ class ActivationStore:
     def _resident(self, tensor, reason):
         if reason == 'exceeds_host_budget':
             self.pool.stats['budget_fallback_bytes'] += tensor.untyped_storage().nbytes()
+        if (reason == 'marked_resident' and type(tensor) is torch.Tensor
+                and not tensor.requires_grad and not torch.is_inference(tensor)):
+            return _MarkedConstantRef(tensor)
         return _ResidentTensorRef(tensor, reason)
 
     def pool_stats(self):

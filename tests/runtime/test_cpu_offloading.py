@@ -611,6 +611,66 @@ def test_views_shared_across_regions_and_repeated_backward():
 
 
 @cuda
+def test_saved_marked_constant_keeps_live_cache_key_without_owning_it():
+    model = OffloadModule()
+    scale = mark_activation_resident(torch.randn(64, device='cuda'))
+    owner = weakref.ref(scale)
+    observed = []
+
+    class Multiply(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, constant):
+            ctx.save_for_backward(constant)
+            return x * constant
+
+        @staticmethod
+        def backward(ctx, grad):
+            constant, = ctx.saved_tensors
+            observed.append(constant is owner())
+            return grad * constant, None
+
+    x = torch.ones_like(scale, requires_grad=True)
+    with model.cpu_offloading_hooks():
+        out = Multiply.apply(x, scale)
+    out.sum().backward()
+    assert observed == [True]
+    torch.testing.assert_close(x.grad, scale, rtol=0, atol=0)
+    # A packed reference must not keep the original Python object or its edges alive.
+    with model.cpu_offloading_hooks() as region:
+        packed = region._pack(scale)
+    expected = scale.clone()
+    del scale
+    gc.collect()
+    assert owner() is None
+    torch.testing.assert_close(packed.unpack(), expected, rtol=0, atol=0)
+
+
+def test_marked_constants_without_is_set_to_dispatch_use_saved_view():
+    from nnscaler.runtime.cpu_offloading.store import _MarkedConstantRef
+    quantized = torch.quantize_per_tensor(torch.arange(4, dtype=torch.float), 0.1, 0, torch.qint8)
+    named = torch.arange(4, dtype=torch.float).refine_names('x')
+    for value in (quantized, named):
+        packed = _MarkedConstantRef(value)
+        assert packed.unpack() is packed.tensor
+    # The owner may gain names after the capture.
+    plain = torch.ones(4)
+    packed = _MarkedConstantRef(plain)
+    plain.rename_('x')
+    assert packed.unpack() is packed.tensor
+
+
+@cuda
+def test_saved_marked_constant_uses_captured_layout_if_owner_rebound():
+    model = OffloadModule()
+    value = mark_activation_resident(torch.ones(64, device='cuda'))
+    with model.cpu_offloading_hooks() as region:
+        packed = region._pack(value)
+    value.data = torch.zeros_like(value)
+    assert packed.unpack() is not value
+    torch.testing.assert_close(packed.unpack(), torch.ones_like(value), rtol=0, atol=0)
+
+
+@cuda
 def test_parameters_buffers_and_cached_weight_views_are_resident():
     module = OffloadModule()
     cached = mark_activation_resident(torch.randn(64, 64, device='cuda'))
