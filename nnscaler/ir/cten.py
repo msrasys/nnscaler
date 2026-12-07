@@ -624,7 +624,7 @@ class IRCell:
         if isinstance(val, slice):
             return slice(rcall(val.start, modifier), rcall(val.stop, modifier), rcall(val.step, modifier))
         if isinstance(val, IRExpr):
-            return IRExpr(val.op, rcall(val.operands, modifier), val.value)
+            return IRExpr(val.op, rcall(val.operands, modifier))
         if isinstance(val, IRObject):
             return modifier(val)
         return val
@@ -665,14 +665,26 @@ class IRExpr:
         'partition_size': ('nnscaler.runtime.function.partition_size', _partition_size),
     }
 
-    def __init__(self, op: Optional[str], operands: Tuple[Any, ...], value: Any):
+    def __init__(self, op: Optional[str], operands: Tuple[Any, ...]):
         self.op = op
         self.operands = operands
-        self.value = value
+
+    @classmethod
+    def _eval_fn(cls, op: str, arity: int) -> Callable:
+        if op in cls._CALL_OPS:
+            return cls._CALL_OPS[op][1]
+        return cls._UNARY_OPS[op] if arity == 1 else cls._BINARY_OPS[op]
+
+    @property
+    def value(self) -> Any:
+        if self.op is None:
+            return IR.try_unwrap(self.operands[0])
+        fn = self._eval_fn(self.op, len(self.operands))
+        return fn(*(IR.try_unwrap(o) for o in self.operands))
 
     @classmethod
     def leaf(cls, obj: 'IRObject') -> 'IRExpr':
-        return cls(None, (obj,), obj.value)
+        return cls(None, (obj,))
 
     @classmethod
     def make(cls, op: str, *operands: Any) -> Any:
@@ -681,14 +693,13 @@ class IRExpr:
                 and not all(isinstance(x, (int, float, IRObject, IRExpr)) for x in unwrapped):
             # e.g. `[1] * h`, which would only fail later when the result is used
             cls._unsupported(operands)
-        if op in cls._CALL_OPS:
-            fn = cls._CALL_OPS[op][1]
-        else:
-            fn = cls._UNARY_OPS[op] if len(unwrapped) == 1 else cls._BINARY_OPS[op]
+        fn = cls._eval_fn(op, len(unwrapped))
         if not any(isinstance(x, (IRObject, IRExpr)) for x in unwrapped):
             return fn(*unwrapped)
-        vals = tuple(IR.try_unwrap(x) for x in unwrapped)
-        return cls(op, unwrapped, fn(*vals))
+        expr = cls(op, unwrapped)
+        # Validate the traced value eagerly (e.g. exact_div divisibility check).
+        _ = expr.value
+        return expr
 
     @classmethod
     def exact_div(cls, value: Any, num: int) -> Any:
@@ -736,10 +747,10 @@ class IRExpr:
         if self.op is None:
             return f'IRExpr({self.operands[0]!r})'
         if self.op in self._CALL_OPS:
-            return f'IRExpr({self.op}({", ".join(repr(o) for o in self.operands)}), val={self.value!r})'
+            return f'IRExpr({self.op}({", ".join(repr(o) for o in self.operands)}))'
         if len(self.operands) == 1:
-            return f'IRExpr({self.op}{self.operands[0]!r}, val={self.value!r})'
-        return f'IRExpr({self.operands[0]!r} {self.op} {self.operands[1]!r}, val={self.value!r})'
+            return f'IRExpr({self.op}{self.operands[0]!r})'
+        return f'IRExpr({self.operands[0]!r} {self.op} {self.operands[1]!r})'
 
 
 class SymExpr:

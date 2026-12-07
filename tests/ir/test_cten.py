@@ -181,6 +181,17 @@ def test_ir_expr_arithmetic_only():
     assert partition_size((8, 4), 0, 2) == (4, 4)
     with pytest.raises(ValueError):
         partition_size((7, 4), 0, 2)
+    # Replacing an operand via IR.modify_objects recomputes `.value` dynamically (never stale)
+    # and still supports non-evaluable codegen substitutions (e.g. IRValue).
+    h2 = IRObject(value=12, is_constant=False)
+    div_expr = IRExpr.exact_div(h, 2)
+    assert div_expr.value == 4
+    replaced = IR.modify_objects(div_expr, lambda o: h2 if o is h else o)
+    assert replaced.value == 6 and IR.try_unwrap(replaced) == 6
+    const_replaced = IR.modify_objects(div_expr, lambda o: 12 if o is h else o)
+    assert const_replaced.value == 6
+    codegen_replaced = IR.modify_objects(div_expr, lambda o: 'h_1')
+    assert 'h_1' in repr(codegen_replaced)
     # its runtime value is unknown, e.g. `assert h % num == 0` in a modifier must not be silently False
     for use in (lambda e: e % 2 == 0, lambda e: e > 1, lambda e: int(e), lambda e: bool(e), lambda e: [1] * e):
         with pytest.raises(TypeError, match='only supports arithmetic'):
