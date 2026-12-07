@@ -7,7 +7,7 @@ import logging
 
 import torch
 
-from nnscaler.ir.cten import IRCell, IRTensor, IRObject
+from nnscaler.ir.cten import IRCell, IRTensor, IRObject, IRExpr
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
@@ -64,6 +64,16 @@ def _safe_repr_value(val: Any, prefix_attr: Optional[str] = None,
         if prefix_attr is not None and val.is_attr():
             name = prefix_attr + name
         return IRValue(name)
+    elif isinstance(val, IRExpr):
+        ops = [repr(_safe_repr_value(o, prefix_attr, strip_star=strip_star)) for o in val.operands]
+        if val.op is None:
+            return IRValue(ops[0])
+        if val.op in IRExpr._CALL_OPS:
+            return IRValue(f"{IRExpr._CALL_OPS[val.op][0]}({', '.join(ops)})")
+        if len(ops) == 1:
+            return IRValue(f'({val.op}{ops[0]})')
+        assert len(ops) == 2, f"Unsupported number of operands for binary operation: {len(ops)}"
+        return IRValue(f'({ops[0]} {val.op} {ops[1]})')
     elif isinstance(val, slice):
         return slice(_safe_repr_value(val.start, prefix_attr, strip_star=strip_star), _safe_repr_value(val.stop, prefix_attr, strip_star=strip_star), _safe_repr_value(val.step, prefix_attr, strip_star=strip_star))
     elif isinstance(val, dict):

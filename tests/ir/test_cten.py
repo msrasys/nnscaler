@@ -159,3 +159,21 @@ def test_from_complex(tosub, requires_grad):
         and y.shape == (2,) and y.origin_shape == (2,) and y.dtype == torch.float \
         and y.requires_grad == rgt and not y.is_constant \
         and y.name == 'n'
+
+
+def test_ir_expr_arithmetic_only():
+    from nnscaler.ir.cten import IRExpr
+    from nnscaler.runtime.function import exact_div
+    h = IRObject(value=8, is_constant=False)
+    expr = IRExpr.exact_div(IRExpr.leaf(h), 2) - 1
+    assert expr.value == 3 and IR.get_objects(expr) == [h]
+    # plain values are computed directly, and must divide exactly
+    assert IRExpr.exact_div(8, 2) == 4
+    with pytest.raises(ValueError):
+        IRExpr.exact_div(7, 2)
+    with pytest.raises(ValueError):
+        exact_div(7, 2)
+    # its runtime value is unknown, e.g. `assert h % num == 0` in a modifier must not be silently False
+    for use in (lambda e: e % 2 == 0, lambda e: e > 1, lambda e: int(e), lambda e: bool(e), lambda e: [1] * e):
+        with pytest.raises(TypeError, match='only supports arithmetic'):
+            use(IRExpr.leaf(h))

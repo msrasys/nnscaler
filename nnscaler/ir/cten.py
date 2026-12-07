@@ -595,6 +595,8 @@ class IRCell:
                 IRCell.get_objects_from_complex(value, _objects)
         elif isinstance(val, slice):
             IRCell.get_objects_from_complex([val.start, val.stop, val.step], _objects)
+        elif isinstance(val, IRExpr):
+            IRCell.get_objects_from_complex(val.operands, _objects)
         elif isinstance(val, IRObject):
             _objects.append(val)
         return _objects
@@ -621,9 +623,111 @@ class IRCell:
             return {rcall(key, modifier):rcall(value, modifier) for key, value in val.items()}
         if isinstance(val, slice):
             return slice(rcall(val.start, modifier), rcall(val.stop, modifier), rcall(val.step, modifier))
+        if isinstance(val, IRExpr):
+            return IRExpr(val.op, rcall(val.operands, modifier), val.value)
         if isinstance(val, IRObject):
             return modifier(val)
         return val
+
+
+def _exact_div(value, num):
+    if value % num != 0:
+        raise ValueError(f'{value} is not divisible by {num}')
+    return value // num
+
+
+class IRExpr:
+    """Lightweight runtime arithmetic expression over IRObjects, emitted inline by codegen (e.g. `(h_1 // 2)`).
+
+    `operands` holds 1 item for a leaf (`op is None`, wrapping an `IRObject`) or unary op,
+    and 2 items `(lhs, rhs)` for a binary op.
+    A call op (e.g. `exact_div`) is emitted as a call of its runtime function.
+
+    Its value at runtime is unknown,
+    so it only supports arithmetic, while comparisons and conversions (e.g. `==`, `<`, `bool()`, `int()`) raise:
+    otherwise `assert h % num == 0` in a modifier would silently be False (the default `==` compares identity),
+    and `int(h)` would bake the traced value.
+    """
+    _UNARY_OPS = {'-': operator.neg}
+    _BINARY_OPS = {
+        '+': operator.add, '-': operator.sub, '*': operator.mul,
+        '//': operator.floordiv, '/': operator.truediv, '%': operator.mod,
+    }
+    # op name -> (runtime function emitted by codegen, function to compute the traced value)
+    _CALL_OPS = {
+        'exact_div': ('nnscaler.runtime.function.exact_div', _exact_div),
+    }
+
+    def __init__(self, op: Optional[str], operands: Tuple[Any, ...], value: Any):
+        self.op = op
+        self.operands = operands
+        self.value = value
+
+    @classmethod
+    def leaf(cls, obj: 'IRObject') -> 'IRExpr':
+        return cls(None, (obj,), obj.value)
+
+    @classmethod
+    def make(cls, op: str, *operands: Any) -> Any:
+        unwrapped = tuple(x.operands[0] if isinstance(x, cls) and x.op is None else x for x in operands)
+        if any(isinstance(x, cls) for x in operands) \
+                and not all(isinstance(x, (int, float, IRObject, IRExpr)) for x in unwrapped):
+            # e.g. `[1] * h`, which would only fail later when the result is used
+            cls._unsupported(operands)
+        if op in cls._CALL_OPS:
+            fn = cls._CALL_OPS[op][1]
+        else:
+            fn = cls._UNARY_OPS[op] if len(unwrapped) == 1 else cls._BINARY_OPS[op]
+        if not any(isinstance(x, (IRObject, IRExpr)) for x in unwrapped):
+            return fn(*unwrapped)
+        vals = tuple(IR.try_unwrap(x) for x in unwrapped)
+        return cls(op, unwrapped, fn(*vals))
+
+    @classmethod
+    def exact_div(cls, value: Any, num: int) -> Any:
+        """`value // num` for a partitioned length or argument, checked to be exact at runtime.
+
+        A traced value is only checked when tracing,
+        and a runtime value that is not divisible would silently give wrong shapes with `//`.
+        """
+        return cls.make('exact_div', value, num)
+
+    def _unsupported(self, *args):
+        # `self` is the expression, or the operands of an unsupported operation (see `make`)
+        raise TypeError(
+            f'{self!r} is computed at runtime and only supports arithmetic (+, -, *, //, /, %). '
+            f'It cannot be compared or converted (e.g. ==, <, bool(), int()), '
+            f'e.g. in a partition modifier.'
+        )
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _unsupported
+    __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
+    # keep the identity hash, which defining __eq__ would remove
+    __hash__ = object.__hash__
+
+    def __neg__(self): return self.make('-', self)
+    def __pos__(self): return self
+    def __add__(self, other): return self.make('+', self, other)
+    def __radd__(self, other): return self.make('+', other, self)
+    def __sub__(self, other): return self.make('-', self, other)
+    def __rsub__(self, other): return self.make('-', other, self)
+    def __mul__(self, other): return self.make('*', self, other)
+    def __rmul__(self, other): return self.make('*', other, self)
+    def __floordiv__(self, other): return self.make('//', self, other)
+    def __rfloordiv__(self, other): return self.make('//', other, self)
+    def __truediv__(self, other): return self.make('/', self, other)
+    def __rtruediv__(self, other): return self.make('/', other, self)
+    def __mod__(self, other): return self.make('%', self, other)
+    def __rmod__(self, other): return self.make('%', other, self)
+
+    def __repr__(self) -> str:
+        if self.op is None:
+            return f'IRExpr({self.operands[0]!r})'
+        if self.op in self._CALL_OPS:
+            return f'IRExpr({self.op}({", ".join(repr(o) for o in self.operands)}), val={self.value!r})'
+        if len(self.operands) == 1:
+            return f'IRExpr({self.op}{self.operands[0]!r}, val={self.value!r})'
+        return f'IRExpr({self.operands[0]!r} {self.op} {self.operands[1]!r}, val={self.value!r})'
 
 
 class SymExpr:
@@ -1241,6 +1345,8 @@ class IR:
             return any(cls.contains_object(v, condition) for v in val)
         elif isinstance(val, slice):
             return any(cls.contains_object(v, condition) for v in (val.start, val.stop, val.step))
+        elif isinstance(val, IRExpr):
+            return cls.contains_object(val.operands, condition)
         elif isinstance(val, IRObject):
             return condition is None or condition(val)
         else:
@@ -1301,6 +1407,8 @@ class IR:
         if isinstance(val, slice):
             for v in (val.start, val.stop, val.step):
                 rcall(v, modifier)
+        if isinstance(val, IRExpr):
+            rcall(val.operands, modifier)
         if isinstance(val, IRObject):
             modifier(val)
         return val
@@ -1330,6 +1438,8 @@ class IR:
         Returns:
             Any: the original value
         """
+        if isinstance(x, IRExpr):
+            return x.value
         if isinstance(x, IRObject):
             if not isinstance(x, IRTensor) or unwrap_ir_tensor:
                 return x.value
