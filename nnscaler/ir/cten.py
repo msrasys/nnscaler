@@ -873,6 +873,7 @@ class IRObject:
         is_constant: Optional[bool] = None,
         *,
         value_track: Optional[ValueTrack] = None,
+        is_foldable: bool = True,
     ) -> None:
         """
         Args:
@@ -880,7 +881,6 @@ class IRObject:
             tid (int): object unique id
             val (Any): the value of this object
             is_constant (bool): if the value is a constant during the whole training / inference
-                This flag is only used in constant_folding mode, to prevent the object from being folded.
                 An IROject is considered not constant when either of two satisifies:
                     1. val is a tensor
                     2. val is model input, or is the result of a non-torch operation on another not constant IRObject
@@ -890,6 +890,9 @@ class IRObject:
                 If both is_constant and value_track are provided,
                 `value_track.is_constant` will be overrided by this flag.
             value_track (ValueTrack): the value track info of this object
+            is_foldable (bool): whether this object can be constant-folded by the parser.
+                Used for objects that must stay in the graph (e.g. `self.training`, `Ifexpr`)
+                without being marked dynamic for shape tracking.
         """
         self._id: int = tid if isinstance(tid, int) else IDGenerator().gen_tensor_id()
         self.name: str = name if name else 'obj'
@@ -897,6 +900,7 @@ class IRObject:
         self._is_attr: bool = False
         self._value: Any = value
         self._value_track: ValueTrack = value_track or ValueTrack()
+        self.is_foldable: bool = is_foldable
         if is_constant is not None:
             self._value_track.is_constant = is_constant
 

@@ -473,11 +473,19 @@ class FxModuleParser:
             # use a white list instead of a black list
             return isinstance(val, (int, float, bool, type(None), str, type(Ellipsis)))
 
+        # Propagate non-foldability (e.g. from `self.training`) to non-tensor outputs
+        # so downstream expressions like `not self.training` are not constant-folded
+        # without marking them dynamic for shape tracking.
+        if any(not o.is_foldable for o in ir_node.iobjs() if not isinstance(o, IRTensor)):
+            for o in ir_node.oobjs():
+                if not isinstance(o, IRTensor):
+                    o.is_foldable = False
+
         if constant_folding and ir_node.constant_foldable \
             and len(ir_node.outputs()) == 1 \
             and not contains_undefined_output \
             and not ir_node.signature.startswith(nnscaler.runtime.function.__name__ + '.')\
-            and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant) \
+            and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant or not x.is_foldable) \
             and _is_primitive_type(cval := IR.try_unwrap(ir_node.output(0))):
             # TODO:
             # This will break the value tracking graph
@@ -537,11 +545,13 @@ class FxModuleParser:
             assert isinstance(node.target, str), f"GetAttrPrim: expect `node.target` to be str but got {type(node.target)}"
             # in sub modules, the target is full qualified name (for example `embeddings.dropout.training`)
             if node.target.split('.')[-1] == 'training':
-                # Let's just support `self.training` and ignore all other cases for now
+                # Let's just support `self.training` and ignore all other cases for now.
+                # Mark non-foldable (not dynamic) so `self.training` stays in the graph
+                # without making shapes dynamic.
                 if isinstance(output := self.frame.get_var(node.name), IRObject):
-                    output.is_constant = False
+                    output.is_foldable = False
                 else:
-                    output = IRObject(name=node.name, value=output, is_constant=False)
+                    output = IRObject(name=node.name, value=output, is_constant=True, is_foldable=False)
                 ir_node = IRPyFunc(SELF_GETATTR_SIG, ['training'], [output])
                 self._set_node_meta(node, ir_node)
                 self.frame.set_var(node.name, output)

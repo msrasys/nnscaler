@@ -1711,16 +1711,26 @@ def test_shared_new_output_dim_tracks():
 
 @replace_all_device_with('cpu')
 def test_dynamic_none_dim_for_reductions():
-    class MyModule(torch.nn.Module):
+    class WithAny(torch.nn.Module):
         def forward(self, x: torch.Tensor, dim):
             return torch.sum(x, dim=dim), torch.mean(x, dim=dim), torch.any(x > 0, dim=dim)
 
     with tempfile.TemporaryDirectory() as tempdir:
-        ir_graph = convert_model(MyModule(), {'x': torch.randn(4, 8), 'dim': None},
+        ir_graph = convert_model(WithAny(), {'x': torch.randn(4, 8), 'dim': None},
                                  attr_savedir=tempdir, constant_folding=False)
     for sig in ('torch.sum', 'torch.mean', 'torch.any'):
         node = [n for n in ir_graph.nodes() if n.signature == sig][0]
         assert 'dim' in node.kwargs
+    for out in ir_graph.outputs():
+        assert not out.dim_tracks[0].is_constant
+
+    class WithAmax(torch.nn.Module):
+        def forward(self, x: torch.Tensor, dim):
+            return torch.sum(x, dim=dim), torch.mean(x, dim=dim), torch.amax(x, dim=dim)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(WithAmax(), {'x': torch.randn(4, 8), 'dim': ()},
+                                 attr_savedir=tempdir, constant_folding=False)
     for out in ir_graph.outputs():
         assert not out.dim_tracks[0].is_constant
 

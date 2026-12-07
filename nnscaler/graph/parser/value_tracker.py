@@ -31,52 +31,21 @@ class _TensorItem:
         self.tensor = tensor
 
 
-def _shape_source_tracks(obj: Any, own_track: ValueTrack = None) -> list[ValueTrack]:
-    """All tracks that can have an effect on the shape through `obj`.
-    For example, `dtype` will not affect the shape, so it does not contribute any tracks even if it is dynamic.
+def _shape_source_tracks(obj: IRObject) -> list[ValueTrack]:
+    """Tracks that can affect an output shape through `obj` (a tensor or IRObject input).
 
-    `is_constant=False` of an object means it cannot be folded, not that it changes shapes:
     1. A tensor gives the tracks of its dims.
-    2. An object with numbers (e.g. an int, or a list of ints given as a graph input) gives its own track.
-    3. An object holding tensors or other objects (e.g. the tuple returned by an unregistered `torch.unbind`)
-       gives the tracks of what it holds instead of its own track,
-       which only tells that the container itself cannot be folded.
-    4. An object with bools or strings gives its own track only if it is dynamic by its origin:
-       a graph input (e.g. a `full` flag or a loss `reduction`), or computed from dynamic values (e.g. `n > 2`).
-       A value that is only not foldable (e.g. `self.training`) gives nothing.
-    5. Other values (e.g. a dtype) give nothing.
-    Otherwise a fully static model gets dynamic dims through such objects,
-    e.g. `x.unbind(1)[0]` or a registered op with a `training` argument.
+    2. A wrapped graph input container (e.g. `batch = {'x': IRTensor, 'n': IRObject}`)
+       gives the tracks of its elements instead of the container's own track.
+    3. Any leaf IRObject gives its own track.
+       Objects that are only non-foldable (e.g. `self.training`, `Ifexpr` static branch)
+       keep `is_constant=True, is_foldable=False`, so they do not make shapes dynamic.
     """
-    tracks: list[ValueTrack] = []
-    has_number = False
-    has_flag = False
-
-    def _walk(v):
-        nonlocal has_number, has_flag
-        if isinstance(v, IRTensor):
-            tracks.extend(v.dim_tracks)
-        elif isinstance(v, IRObject):
-            tracks.extend(_shape_source_tracks(v.value, v.value_track))
-        elif isinstance(v, (list, tuple, set)):
-            for item in v:
-                _walk(item)
-        elif isinstance(v, dict):
-            for item in v.values():
-                _walk(item)
-        elif isinstance(v, slice):
-            _walk([v.start, v.stop, v.step])
-        elif v is None or isinstance(v, (bool, str)):
-            has_flag = True
-        elif isinstance(v, (int, float)):
-            has_number = True
-
-    _walk(obj)
-    if own_track is not None and (has_number or (
-        has_flag and (own_track.is_dynamic_input or bool(own_track.deps))
-    )):
-        tracks.append(own_track)
-    return tracks
+    if isinstance(obj, IRTensor):
+        return list(obj.dim_tracks)
+    if IR.contains_object(obj.value):
+        return [t for child in IR.get_objects(obj.value) for t in _shape_source_tracks(child)]
+    return [obj.value_track]
 
 
 class ValueTracker:
