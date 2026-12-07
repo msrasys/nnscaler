@@ -202,11 +202,11 @@ class DimSplitEinops(GenericDistAlgo):
 
     def infer(self, idx: int, dim: Union[int, str], num: int) -> Optional[TransformRule]:
         """
-        Given the partition choice on `dim` dimension of idx-th input,
-        return the partitioning of the output tensor.
+        Given the partition choice on `dim` dimension of the idx-th input/output tensor,
+        return the partitioning transformation rule.
 
         Args:
-            idx (int): the input index
+            idx (int): input/output index (idx-th input tensor, or (idx - len(inputs))-th output tensor)
             dim (int): the dimension to partition
             num (int): the number of partitions
 
@@ -216,12 +216,13 @@ class DimSplitEinops(GenericDistAlgo):
         node: IRDimops = self.node
         assert isinstance(dim, int) or dim == 'v', f"expect dim to be int or 'v'"
         # check node special rules first
+        tensors = node.inputs() + node.outputs()
         for r in node.transform_rules:
             splits = r.inputs() + r.outputs()
             if isinstance(dim, int):
                 if splits[idx].isD():
                     # make negative offset to be possitive
-                    ndims = len(node.input(idx).shape)
+                    ndims = len(tensors[idx].shape)
                     rdims = tuple((d + ndims) % ndims for d in splits[idx].dims)
                     if dim in rdims:
                         return r

@@ -1755,4 +1755,62 @@ def test_non_foldable_training_preserved_in_folding_and_partition():
         assert IR.is_object(sub.kwargs['p']) and not sub.kwargs['p'].is_foldable
 
 
+@replace_all_device_with('cpu')
+def test_non_foldable_dim_and_review_regressions():
+    # 1. Non-foldable dim (e.g. `0 if self.training else 1`) must freeze softmax dims
+    #    so column sharding is refused, while static shape constness is preserved.
+    class SoftmaxCondDim(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            dim = 0 if self.training else 1
+            return torch.nn.functional.softmax(x, dim=dim)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(SoftmaxCondDim(), {'x': torch.randn(4, 8)},
+                                 attr_savedir=tempdir, constant_folding=True)
+    sm = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.softmax'][0]
+    assert str(sm.anno) == 'a^ b^ -> a^ b^'
+    assert not sm.algorithm('dim').satisfy(idx=0, dim=1, num=2)
+    assert all(dt.is_constant for dt in ir_graph.outputs()[0].dim_tracks)
+
+    # 2. OneHot with dynamic positive num_classes must freeze input dims (may become -1 at runtime).
+    class DynOneHot(torch.nn.Module):
+        def forward(self, x: torch.Tensor, n: int):
+            return torch.nn.functional.one_hot(x, num_classes=n)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(DynOneHot(), {'x': torch.tensor([0, 1, 2, 3]), 'n': 4},
+                                 attr_savedir=tempdir, constant_folding=False)
+    oh = [n for n in ir_graph.nodes() if n.signature == 'torch.nn.functional.one_hot'][0]
+    assert str(oh.anno) == 'a^ -> a^ ?^'
+    assert not oh.algorithm('dim').satisfy(idx=0, dim=0, num=2)
+
+    # 3. Partitioning a creator op (`x.new_zeros`) must invoke the 5-arg creator_modifier without TypeError.
+    class NewZerosMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return x.new_zeros((4, 8))
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(NewZerosMod(), {'x': torch.randn(2)},
+                                 attr_savedir=tempdir, constant_folding=False)
+    zeros = [n for n in ir_graph.nodes() if n.signature == 'nnscaler.runtime.function.zeros'][0]
+    subs = zeros.algorithm('dim').instantiate(idx=0, dim=0, num=2)
+    assert [sub.kwargs['size'] for sub in subs] == [(2, 8), (2, 8)]
+
+    # 4. `builtins.next` must not be constant-folded when iterating mixed constant/dynamic dims.
+    class IterShapeMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            dims = []
+            for d in x.shape:
+                dims.append(d)
+            return torch.zeros(dims[0], dims[1])
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(IterShapeMod(), {'x': mark_dynamic(torch.randn(6, 4), [1])},
+                                 attr_savedir=tempdir, constant_folding=True)
+    next_nodes = [n for n in ir_graph.nodes() if n.signature == 'builtins.next']
+    assert len(next_nodes) == 2
+    assert [dt.is_constant for dt in ir_graph.outputs()[0].dim_tracks] == [True, False]
+
+
+
 

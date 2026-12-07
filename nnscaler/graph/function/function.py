@@ -161,7 +161,10 @@ def _ignore_anno_if_dynamic(*param_names: str, freeze_only: bool = False):
             dyn_param = None
             for name in param_names:
                 val = bound.arguments[name] if name in bound.arguments else var_kw.get(name)
-                if _dynamic_arg_objects(val):
+                if any(
+                    not isinstance(o, IRTensor) and (not o.is_constant or not o.is_foldable)
+                    for o in IR.get_objects(val)
+                ):
                     dyn_param = (name, val)
                     break
             op = fn(*args, **kwargs)
@@ -388,7 +391,7 @@ def _get_creator_anno_rules(size: Tuple[int], partitionable: bool) -> str:
     rules = []
     if partitionable:
         for dim in range(len(size)):
-            def creator_modifier(kwargs: Dict, idx, dim, num: int) -> Dict:
+            def creator_modifier(kwargs: Dict, idx, dim, num: int, subnode_idx: int) -> Dict:
                 kwargs = dict(**kwargs)
                 size = list(kwargs['size'])
                 size[dim] = size[dim] // num
@@ -1600,10 +1603,11 @@ def OneHot(tensor, num_classes=-1, signature = None):
     """
     signature = 'torch.nn.functional.one_hot'
     classes = _unwrap_value(num_classes)
-    # With `num_classes=-1`, the classes come from the max of the whole tensor,
-    # which a shard does not know, so the tensor cannot be partitioned.
-    edim_in = ShapeAnno.create_shape_str(tensor.shape, reduction='^' if classes == -1 else '')
     is_dynamic = classes == -1 or (isinstance(num_classes, IRObject) and not num_classes.is_constant)
+    # With `num_classes=-1` (or a dynamic `num_classes` that may become `-1` at runtime),
+    # the classes come from the max of the whole tensor, which a shard does not know,
+    # so the tensor cannot be partitioned.
+    edim_in = ShapeAnno.create_shape_str(tensor.shape, reduction='^' if is_dynamic else '')
     edim_ou = edim_in + ['?' if is_dynamic else str(classes)]
     anno = OpAnno.create_op_str([edim_in], [edim_ou])
     op = IRDimops(OneHot, 'one_hot', signature, [anno], [tensor], num_classes=num_classes,

@@ -491,6 +491,7 @@ class FxModuleParser:
         if constant_folding and ir_node.constant_foldable \
             and len(ir_node.outputs()) == 1 \
             and not contains_undefined_output \
+            and ir_node.signature != 'builtins.next' \
             and not ir_node.signature.startswith(nnscaler.runtime.function.__name__ + '.')\
             and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant or not x.is_foldable) \
             and _is_primitive_type(cval := IR.try_unwrap(ir_node.output(0))):
