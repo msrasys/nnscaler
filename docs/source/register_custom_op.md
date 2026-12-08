@@ -153,6 +153,12 @@ This function has the following parameters:
     values inside input tensors (e.g., `nonzero`-like ops or boolean-mask selection) rather than only on input shapes
     and arguments. When `True`, those `'?'` output dimensions are always tracked as dynamic even if all input shapes
     and non-tensor arguments are constant. Default: `False`.
+- `shape_fn` (`Callable | None`): optional callback to specify symbolic output shapes or scalar relationships
+    that cannot be expressed by the Einstein annotation alone (e.g., `(x.shape[1] - 1) // stride + 1` for a `'?'`
+    dimension). It receives the same inputs and kwargs as the operator, with tensors wrapped in lightweight proxies
+    whose `.shape` / `.size()` yield `SymDim`s supporting `+`, `-`, `*`, `//` and integer `IRObject` kwargs wrapped
+    as `SymDim`s. Return a shape tuple (using `None` for dims left to the annotation) for a single output, or a tuple
+    of per-output specs for multiple outputs. Default: `None`.
 
 ## Fake Function (`fake_fn`)
 

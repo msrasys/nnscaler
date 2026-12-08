@@ -6,7 +6,7 @@ Register cutomized function
 """
 
 from dataclasses import dataclass
-from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from functools import partial
 import inspect
 import logging
@@ -20,6 +20,7 @@ from nnscaler.graph.tracer.wrap_utils import (
     is_autograd_op,
     is_default_leaf_function,
 )
+from nnscaler.ir.cten import IR, IRObject, SymExpr, ValueTrack
 from nnscaler.ir.operator import IRTensor, IRFwOperation
 from nnscaler.utils import _PUBLIC_TORCH_NAMESPACES, get_full_qualified_name, load_type
 
@@ -134,6 +135,183 @@ def accepts_emit_context(emit_fn: Callable) -> bool:
     )
 
 
+class SymDim:
+    """Symbolic integer dimension passed to `register_op(..., shape_fn=...)`.
+
+    Supports `+`, `-`, `*`, `//` with other `SymDim`s or plain `int`s, recording both
+    the traced integer value and the `ValueTrack` dependencies / `SymExpr` formula.
+
+    `track` is set only on an unmodified input `SymDim` (e.g. `x.shape[0]`) so `to_track()`
+    reuses the input `ValueTrack` directly.
+    `deps` holds all input `ValueTrack`s this value depends on (including `[track]` for inputs);
+    any arithmetic produces a derived `SymDim` with `track=None` and merged `deps`,
+    distinguishing pass-through (`x.shape[0]`) from single-dep derivation (`x.shape[0] // 2`).
+    """
+
+    def __init__(self, value: int, expr: Any, deps: List[ValueTrack], track: Optional[ValueTrack] = None):
+        self.value = value
+        self.expr = expr
+        self.deps = deps
+        self.track = track
+
+    @classmethod
+    def _bin(cls, op: str, lhs: Any, rhs: Any) -> 'SymDim':
+        if not isinstance(lhs, (cls, int)) or isinstance(lhs, bool) \
+                or not isinstance(rhs, (cls, int)) or isinstance(rhs, bool):
+            raise TypeError(f'SymDim only supports arithmetic with int or SymDim, got {type(lhs)} and {type(rhs)}')
+        lv, le, ld = (lhs.value, lhs.expr, lhs.deps) if isinstance(lhs, cls) else (lhs, lhs, [])
+        rv, re, rd = (rhs.value, rhs.expr, rhs.deps) if isinstance(rhs, cls) else (rhs, rhs, [])
+        seen = set()
+        deps: List[ValueTrack] = []
+        for dt in ld + rd:
+            if dt.value_id not in seen:
+                seen.add(dt.value_id)
+                deps.append(dt)
+        return cls(SymExpr.OPS[op](lv, rv), SymExpr.op(op, le, re), deps, track=None)
+
+    def __pos__(self) -> 'SymDim': return self
+    def __neg__(self) -> 'SymDim': return self._bin('sub', 0, self)
+    def __add__(self, other: Any) -> 'SymDim': return self._bin('add', self, other)
+    def __radd__(self, other: Any) -> 'SymDim': return self._bin('add', other, self)
+    def __sub__(self, other: Any) -> 'SymDim': return self._bin('sub', self, other)
+    def __rsub__(self, other: Any) -> 'SymDim': return self._bin('sub', other, self)
+    def __mul__(self, other: Any) -> 'SymDim': return self._bin('mul', self, other)
+    def __rmul__(self, other: Any) -> 'SymDim': return self._bin('mul', other, self)
+    def __floordiv__(self, other: Any) -> 'SymDim': return self._bin('floordiv', self, other)
+    def __rfloordiv__(self, other: Any) -> 'SymDim': return self._bin('floordiv', other, self)
+
+    def to_track(self) -> ValueTrack:
+        if self.track is not None:
+            return self.track
+        vt = ValueTrack.new(self.deps)
+        if not vt.is_constant and isinstance(self.expr, (str, tuple)):
+            vt.sym_expr = self.expr
+        return vt
+
+    def __repr__(self) -> str:
+        return f'SymDim(value={self.value}, expr={self.expr!r})'
+
+
+class _ShapeTensorProxy:
+    """Lightweight tensor proxy exposing `.shape` / `.size()` / `.ndim` / `.dtype` of `SymDim`s to `shape_fn`."""
+
+    def __init__(self, tensor: IRTensor):
+        self.shape: Tuple[SymDim, ...] = tuple(
+            SymDim(
+                tensor.shape[d],
+                SymExpr.dim(tensor, d),
+                [tensor.dim_tracks[d]],
+                track=tensor.dim_tracks[d],
+            )
+            for d in range(len(tensor.shape))
+        )
+        self.ndim: int = len(tensor.shape)
+        self.dtype = tensor.dtype
+
+    def size(self, dim: Optional[int] = None) -> Union[Tuple[SymDim, ...], SymDim]:
+        return self.shape if dim is None else self.shape[dim]
+
+
+def _wrap_shape_fn_arg(arg: Any) -> Any:
+    """Wrap an operator input/kwarg for `shape_fn`:
+    - `IRTensor` -> `_ShapeTensorProxy` (exposing `.shape` / `.size()` of `SymDim`s);
+    - integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`;
+    - other `IRObject` -> its unwrapped concrete `.value`;
+    - plain `tuple` / `list` -> recursively wrapped element-wise;
+    - other plain values (e.g. `int`, `bool`, `str`, `dict`, `None`) -> passed through unchanged.
+    """
+    if isinstance(arg, IRTensor):
+        return _ShapeTensorProxy(arg)
+    if IR.is_object(arg):
+        if isinstance(arg.value, int) and not isinstance(arg.value, bool):
+            return SymDim(arg.value, SymExpr.value(arg), [arg.value_track], track=arg.value_track)
+        return arg.value
+    if isinstance(arg, (tuple, list)):
+        return type(arg)(_wrap_shape_fn_arg(x) for x in arg)
+    return arg
+
+
+# Type aliases for `register_op(..., shape_fn=...)`.
+# Inputs (mirroring the registered op's `*args, **kwargs`, wrapped via `_wrap_shape_fn_arg`):
+# - tensor args -> `_ShapeTensorProxy` (exposing `.shape` / `.size()` of `SymDim`s, `.ndim`, `.dtype`),
+# - integer `IRObject` kwargs -> `SymDim`,
+# - plain `tuple` / `list` -> recursively wrapped element-wise,
+# - other args/kwargs -> plain concrete Python values (`int`, `bool`, `str`, `None`, etc.).
+# Return value:
+# - single output -> `OutputShapeSpec` (a shape tuple/list for a tensor, or a `DimSpec` for a scalar),
+# - multiple outputs -> a tuple/list of `OutputShapeSpec`s (one per output),
+# - `None` -> leave all outputs to the annotation.
+DimSpec = Optional[Union[int, SymDim]]
+OutputShapeSpec = Optional[Union[DimSpec, Tuple[DimSpec, ...], List[DimSpec]]]
+ShapeFn = Callable[..., Optional[Union[OutputShapeSpec, Tuple[OutputShapeSpec, ...], List[OutputShapeSpec]]]]
+
+
+def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
+    """Run a custom op's `shape_fn` and attach resulting `ValueTrack`s / `sym_expr`s to `ir_node.outputs()`."""
+    wrapped_inputs = [_wrap_shape_fn_arg(x) for x in ir_node.inputs()]
+    wrapped_kwargs = {k: _wrap_shape_fn_arg(v) for k, v in ir_node.kwargs.items()}
+    specs = shape_fn(*wrapped_inputs, **wrapped_kwargs)
+    if specs is None:
+        return
+
+    outputs = ir_node.outputs()
+    if len(outputs) == 1:
+        spec_list = [specs]
+    else:
+        if not isinstance(specs, (tuple, list)) or len(specs) != len(outputs):
+            raise ValueError(
+                f'shape_fn for {ir_node.signature} must return {len(outputs)} specs matching outputs, got {specs!r}'
+            )
+        spec_list = list(specs)
+
+    sym_to_track: Dict[int, ValueTrack] = {}
+
+    def _resolve_track(spec: Any, actual_val: Any, desc: str) -> Optional[ValueTrack]:
+        if spec is None:
+            return None
+        if isinstance(spec, SymDim):
+            if spec.value != actual_val:
+                raise ValueError(
+                    f'shape_fn for {ir_node.signature} returned {spec.value} for {desc}, '
+                    f'which does not match traced value {actual_val}'
+                )
+            key = id(spec)
+            if key not in sym_to_track:
+                sym_to_track[key] = spec.to_track()
+            return sym_to_track[key]
+        if isinstance(spec, int) and not isinstance(spec, bool):
+            if spec != actual_val:
+                raise ValueError(
+                    f'shape_fn for {ir_node.signature} returned {spec} for {desc}, '
+                    f'which does not match traced value {actual_val}'
+                )
+            return ValueTrack.new([])
+        raise TypeError(f'shape_fn for {ir_node.signature} returned unsupported spec {spec!r} for {desc}')
+
+    for out_idx, (out_obj, spec) in enumerate(zip(outputs, spec_list)):
+        if spec is None:
+            continue
+        if isinstance(out_obj, IRTensor):
+            if not isinstance(spec, (tuple, list)) or len(spec) != len(out_obj.shape):
+                raise ValueError(
+                    f'shape_fn for {ir_node.signature} output {out_idx}: '
+                    f'expected {len(out_obj.shape)} dim specs, got {spec!r}'
+                )
+            # `apply_shape_fn` runs before `ValueTracker.track_nodes` on fresh frame tensors
+            # whose default `dim_tracks` have no deps/equivalences yet, so replace directly
+            # instead of merging to preserve reused input tracks and shared `SymDim` tracks.
+            new_tracks = list(out_obj.dim_tracks)
+            for dim, dim_spec in enumerate(spec):
+                vt = _resolve_track(dim_spec, out_obj.shape[dim], f'output {out_idx} dim {dim}')
+                if vt is not None:
+                    new_tracks[dim] = vt
+            out_obj.dim_tracks = new_tracks
+        elif IR.is_object(out_obj):
+            vt = _resolve_track(spec, out_obj.value, f'output {out_idx}')
+            if vt is not None:
+                out_obj.value_track = vt
+
+
 class CustomizedOps:
     """Customized op registry."""
 
@@ -154,6 +332,8 @@ class CustomizedOps:
     # It accepts the IRFwOperation as input and returns the list of input tensors, which is used
     # during operator profiling.
     kOpInputGen: Dict[str, Callable[[IRFwOperation], List[torch.Tensor]]] = {}
+    # signature -> shape_fn callback for custom dynamic shape / sym_expr tracking
+    kOpShapeFn: Dict[str, ShapeFn] = {}
     @staticmethod
     def map(signature: str) -> Callable:
         """Get IRDimop creation function by signature
@@ -179,7 +359,8 @@ class CustomizedOps:
         *,
         emit_fn: Optional[EmitFn] = None,
         input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = None,
-        fake_fn: Optional[Callable] = None
+        fake_fn: Optional[Callable] = None,
+        shape_fn: Optional[ShapeFn] = None,
     ) -> None:
         """Register an operator
 
@@ -217,6 +398,8 @@ class CustomizedOps:
             CustomizedOps.kOpEmit[signature] = emit_fn
         if input_gen_fn is not None:
             CustomizedOps.kOpInputGen[signature] = input_gen_fn
+        if shape_fn is not None:
+            CustomizedOps.kOpShapeFn[signature] = shape_fn
 
 
 def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
@@ -227,6 +410,7 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
                 input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = None,
                 fake_fn: Optional[Callable] = None,
                 data_dependent_shape: bool = False,
+                shape_fn: Optional[ShapeFn] = None,
     ) -> Callable:
     """
     Register a function with IRDimops annotations.
@@ -308,6 +492,12 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             If True, these dims are always treated as dynamic.
             Otherwise, they are taken as derived from the inputs, and are dynamic only when an input is.
             Default: False.
+        shape_fn (Callable | None): optional callback to specify symbolic output shapes / scalar relationships
+            that cannot be expressed in the annotation (e.g. `(x.shape[1] - 1) // stride + 1` for a `'?'` dim).
+            Receives lightweight tensor proxies (whose `.shape` / `.size()` yield `SymDim`s supporting
+            `+`, `-`, `*`, `//`) and `SymDim`s for integer `IRObject` kwargs.
+            Return a shape tuple (with `None` for dims left to the annotation) for a single output,
+            or a tuple of per-output specs for multiple outputs. Default: None.
 
     Returns:
         fn (Callable): the runtime function
@@ -321,6 +511,9 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
 
         if fake_fn is not None and not callable(fake_fn):
             raise TypeError("Expected a fake function")
+
+        if shape_fn is not None and not callable(shape_fn):
+            raise TypeError("Expected a shape_fn function")
 
         if data_dependent_shape and isinstance(annotation, str) and '?' not in annotation.split('->')[-1]:
             # The flag only applies to output dims annotated with '?'.
@@ -437,7 +630,8 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             fsig, udfop, code, fn,
             emit_fn=emit_fn,
             input_gen_fn=input_gen_fn,
-            fake_fn=fake_fn
+            fake_fn=fake_fn,
+            shape_fn=shape_fn,
         )
         return fn
 
