@@ -6,6 +6,7 @@ import logging
 from typing import Any, Optional
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
+from nnscaler.graph.parser.register import CustomizedOps
 from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack, SymExpr
 from nnscaler.ir.operator import IRFwOperation
 
@@ -528,7 +529,10 @@ class ValueTracker:
                     non_hidden_ivt[identifiers[0]].append(dim_track)
                     iden_sym.setdefault(identifiers[0], SymExpr.dim(input_tensor, dim_idx))
                 elif not identifiers and len(dim.identifiers) == 1 and dim.identifiers[0] != '?':
-                    if not dim_track.is_constant:
+                    # Only warn for user-registered custom ops: built-in ops (e.g. `Diag` or broadcast ops
+                    # annotating a dynamic dim traced as 1 with `'1'`) deliberately place traced numbers on
+                    # non-partitioned input dims while handling output tracks and freezing explicitly.
+                    if not dim_track.is_constant and node.signature in CustomizedOps.kOpMap:
                         _logger.warning(
                             f'{node.signature}: input {i} dim {dim_idx} is dynamic, '
                             f'but annotated with constant {dim.identifiers[0]} in {node.anno}'
