@@ -142,6 +142,8 @@ class ValueTracker:
         for vt in tracks:
             vt.is_constant = not vt.is_dynamic_input and vt.is_constant \
                 and all(self._vtm[dep].is_constant for dep in vt.deps or [])
+            if vt.is_constant:
+                vt.sym_expr = None
 
     def track_nodes(self, nodes: list[IRFwOperation]):
         """
@@ -481,8 +483,8 @@ class ValueTracker:
             return
         if dim_track.deps is None:
             dim_track.deps = list(in_ids)
-        if data_dependent:
-            dim_track.is_constant = False
+            if data_dependent:
+                dim_track.is_constant = False
 
     def _track_dims(self, node: IRDimops):
         """
@@ -509,23 +511,32 @@ class ValueTracker:
         # ivt => identifier_value_track_map
         hidden_ivt: dict[str, set[int]] = defaultdict(set)
         non_hidden_ivt: dict[str, list[ValueTrack]] = defaultdict(list)
-        # save identifiers from all hidden input dims, e.g. ['h', 'a'] of `(h a)`
-        hidden_dims: list[list[str]] = []
+        # identifier -> symbolic length expression (int, '#vid', or SymExpr tuple)
+        iden_sym: dict[str, Any] = {}
+        # (input_tensor, dim_idx, dim_anno, dim_track, identifiers) of each hidden input dim
+        hidden_dims: list[tuple[IRTensor, int, Any, ValueTrack, list[str]]] = []
 
         for i, input_tensor in enumerate(node.inputs()):
             if not isinstance(input_tensor, IRTensor) or node.ianno(i).ignore:
                 continue
 
             ianno = node.ianno(i)
-            for dim, dim_track in zip(ianno.dims, input_tensor.dim_tracks):
-                identifiers = [i for i in dim.identifiers if not str.isdecimal(i) and i != '?']
+            for dim_idx, (dim, dim_track) in enumerate(zip(ianno.dims, input_tensor.dim_tracks)):
+                identifiers = [x for x in dim.identifiers if not str.isdecimal(x) and x != '?']
                 if len(identifiers) == 1 and len(dim.identifiers) == 1:
                     # not hidden dimension
                     non_hidden_ivt[identifiers[0]].append(dim_track)
+                    iden_sym.setdefault(identifiers[0], SymExpr.dim(input_tensor, dim_idx))
+                elif not identifiers and len(dim.identifiers) == 1 and dim.identifiers[0] != '?':
+                    if not dim_track.is_constant:
+                        _logger.warning(
+                            f'{node.signature}: input {i} dim {dim_idx} is dynamic, '
+                            f'but annotated with constant {dim.identifiers[0]} in {node.anno}'
+                        )
                 else:
                     for iden in identifiers:
                         hidden_ivt[iden].add(dim_track.value_id)
-                    hidden_dims.append(identifiers)
+                    hidden_dims.append((input_tensor, dim_idx, dim, dim_track, identifiers))
 
         # Identifiers whose lengths are given by int arguments (see `IRDimops.align`),
         # e.g. n in `a -> a n` or h in `(h a) b -> h (a b)` with the argument `h`.
@@ -541,12 +552,17 @@ class ValueTracker:
         }
         for vt in kwarg_ivt.values():
             self._add_track_value(vt)
+        for name, v in node.kwargs.items():
+            if name not in non_hidden_ivt and name not in iden_sym:
+                sym = SymExpr.value(v)
+                if sym is not None:
+                    iden_sym[name] = sym
 
         # A hidden identifier is the input dim divided by the other identifiers of that dim,
         # e.g. a in `(h a)` is `(h * a) // h`,
         # so it also depends on them, e.g. on a dynamic argument h.
         # Otherwise `(h a) b -> h (a b)` with a static input dim takes `(a b)` as constant.
-        for identifiers in hidden_dims:
+        for input_tensor, dim_idx, dim, _, identifiers in hidden_dims:
             for iden in identifiers:
                 for sibling in identifiers:
                     if sibling == iden:
@@ -555,6 +571,21 @@ class ValueTracker:
                     hidden_ivt[iden].update(hidden_ivt.get(sibling, ()))
                     if sibling in kwarg_ivt:
                         hidden_ivt[iden].add(kwarg_ivt[sibling].value_id)
+            # Infer symbolic expression of a single unknown identifier in a compound input dim,
+            # e.g. `(2 h)` -> `h = in_dim // 2` or `(ps w)` with known `ps` -> `w = in_dim // ps`.
+            unknowns = [x for x in identifiers if x not in iden_sym]
+            if len(unknowns) == 1 and '?' not in dim.identifiers \
+                and (in_expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
+                known_prod: Any = 1
+                for part in dim.identifiers:
+                    if part == unknowns[0]:
+                        continue
+                    factor = int(part) if str.isdecimal(part) else iden_sym[part]
+                    known_prod = SymExpr.op('mul', known_prod, factor)
+                if known_prod is not None and (not isinstance(known_prod, int) or known_prod > 0):
+                    sym = SymExpr.op('floordiv', in_expr, known_prod)
+                    if sym is not None:
+                        iden_sym[unknowns[0]] = sym
 
         for iden, iden_infos in non_hidden_ivt.items():
             # merge all not-hidden-dimension infos together
@@ -583,7 +614,8 @@ class ValueTracker:
                             # e.g. a count returned by a registered op with `data_dependent_shape=True`
                             # this logic is for custom ops only (registered ops with `data_dependent_shape=True`)
                             # builtin ops are already done in op implementation.
-                            obj.value_track.is_constant = False
+                            if obj.value_track.value_id not in in_ids and obj.value_track.deps is None:
+                                obj.value_track.is_constant = False
                 continue
 
             oanno = node.oanno(i)
@@ -612,6 +644,10 @@ class ValueTracker:
                             # this identifier is used together with other identifiers in the inputs,
                             # so it is just a dependency.
                             dim_track.deps = list(set(dim_track.deps or []).union(hidden_ivt[ident]))
+                            if dim_track.sym_expr is None and ident in iden_sym \
+                                    and isinstance(iden_sym[ident], (str, tuple)) \
+                                    and any(not self._vtm[d].is_constant for d in dim_track.deps):
+                                dim_track.sym_expr = iden_sym[ident]
                     elif dim_track.value_id not in in_ids:
                         # If `dim_track.value_id in in_ids`, the op reuses an input track for this output dim
                         # (e.g. eye(n) reuses n's track, view(2, b, 4) reuses b's track),
@@ -625,6 +661,15 @@ class ValueTracker:
                             if ident in kwarg_ivt:
                                 dim_track.deps.append(kwarg_ivt[ident].value_id)
                         dim_track.deps = list(set(dim_track.deps))
+                        if dim_track.sym_expr is None and len(dim.identifiers) > 1 \
+                                and any(not self._vtm[d].is_constant for d in dim_track.deps):
+                            # Derive product sym_expr for compound output dims (e.g. `(n l)`, `(4 C)`).
+                            prod_expr: Any = 1
+                            for part in dim.identifiers:
+                                factor = int(part) if str.isdecimal(part) else iden_sym.get(part)
+                                prod_expr = SymExpr.op('mul', prod_expr, factor)
+                            if isinstance(prod_expr, (str, tuple)):
+                                dim_track.sym_expr = prod_expr
 
     def _add_equiv_value(self, value_id, other_value_id):
         self._equiv_value_ids[value_id].update(self._equiv_value_ids[other_value_id])

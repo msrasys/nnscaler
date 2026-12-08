@@ -46,6 +46,55 @@ def mock_view_with_rule(x, h):
     return x.view(h, -1)
 
 
+@nnscaler.register_op('n l h^ -> (n l) h^')
+def mock_flatten_nl(x: torch.Tensor):
+    return x.reshape(-1, x.shape[-1])
+
+
+@nnscaler.register_op('(2 h) b -> h (2 b)')
+def mock_halve_double(x: torch.Tensor):
+    return x.reshape(x.shape[0] // 2, x.shape[1] * 2)
+
+
+@nnscaler.register_op(
+    'b s h -> b ? h',
+    shape_fn=lambda x, stride=2: (None, (x.shape[1] - 1) // stride + 1, None),
+)
+def mock_downsample(x: torch.Tensor, stride: int = 2):
+    return x[:, ::stride, :]
+
+
+@nnscaler.register_op(
+    'b s h -> b ? h, ?',
+    shape_fn=lambda x: ((None, x.shape[1] // 2, None), x.shape[1] // 2),
+)
+def mock_half_with_len(x: torch.Tensor):
+    n = x.shape[1] // 2
+    return x[:, :n, :], n
+
+
+@nnscaler.register_op(
+    's -> ? ?',
+    shape_fn=lambda x: ((d := x.shape[0] // 2), d),
+)
+def mock_half_square(x: torch.Tensor):
+    n = x.shape[0] // 2
+    return x.new_zeros((n, n))
+
+
+@nnscaler.register_op(
+    'b s -> b ?',
+    shape_fn=lambda x: (None, x.shape[1] + 99),
+)
+def mock_bad_shape_fn(x: torch.Tensor):
+    return x
+
+
+@nnscaler.register_op('4 h -> 4 h')
+def mock_fixed_first_dim(x: torch.Tensor):
+    return x * 2
+
+
 class MockAGF(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, y: torch.Tensor):
@@ -282,6 +331,121 @@ def test_creator_partition_container_size_irobject():
         for path in gencodes:
             code = open(path).read()
             assert 'size=nnscaler.runtime.function.partition_size(sz_' in code
+
+
+@replace_all_device_with('cpu')
+def test_register_op_anno_auto_sym_expr():
+    from nnscaler import mark_dynamic
+
+    class MergeThenSplit(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            n, l, h = x.shape
+            y = mock_flatten_nl(x)
+            return y.view(n, l, h)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            MergeThenSplit(),
+            {'x': mark_dynamic(torch.randn(2, 6, 8), [0, 1])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    flatten_op = ir_graph.select(name='mock_flatten_nl')[0]
+    x_in = ir_graph.inputs()[0]
+    n_id = x_in.dim_tracks[0].value_id
+    l_id = x_in.dim_tracks[1].value_id
+    assert flatten_op.output(0).dim_tracks[0].sym_expr == ('mul', f'#{n_id}', f'#{l_id}')
+    view = [n for n in ir_graph.nodes() if n.signature == 'torch.Tensor.view'][0]
+    assert str(view.anno) == '(a 6^) b -> a ?^ b'
+    assert view.algorithm('dim').satisfy(idx=0, dim=0, num=2)
+
+    class HalveDoubleMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return mock_halve_double(x)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            HalveDoubleMod(),
+            {'x': mark_dynamic(torch.randn(6, 4), [0, 1])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    x_in = ir_graph.inputs()[0]
+    out = ir_graph.outputs()[0]
+    assert out.dim_tracks[0].sym_expr == ('floordiv', f'#{x_in.dim_tracks[0].value_id}', 2)
+    assert out.dim_tracks[1].sym_expr == ('mul', f'#{x_in.dim_tracks[1].value_id}', 2)
+
+
+@replace_all_device_with('cpu')
+def test_register_op_shape_fn():
+    from nnscaler import mark_dynamic
+
+    class DownsampleMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, v: torch.Tensor):
+            y = mock_downsample(x, stride=2)
+            z, n = mock_half_with_len(x)
+            sq = mock_half_square(v)
+            return y, z, torch.zeros(n), sq
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(
+            DownsampleMod(),
+            {'x': mark_dynamic(torch.randn(2, 8, 4), [1]), 'v': mark_dynamic(torch.randn(6), [0])},
+            attr_savedir=tempdir,
+            constant_folding=True,
+        )
+    x_in, v_in = ir_graph.inputs()
+    s_id = x_in.dim_tracks[1].value_id
+    v_id = v_in.dim_tracks[0].value_id
+    y, z, zeros_n, sq = ir_graph.outputs()
+    assert [dt.is_constant for dt in y.dim_tracks] == [True, False, True]
+    assert y.dim_tracks[1].sym_expr == ('add', ('floordiv', ('add', f'#{s_id}', -1), 2), 1)
+    assert z.dim_tracks[1].sym_expr == ('floordiv', f'#{s_id}', 2)
+    # Scalar output `n` keeps its dynamic track & sym_expr (not constant-folded)
+    assert not zeros_n.dim_tracks[0].is_constant
+    assert zeros_n.dim_tracks[0].sym_expr == ('floordiv', f'#{s_id}', 2)
+    # Reused SymDim shares the same ValueTrack across dims
+    assert sq.dim_tracks[0].value_id == sq.dim_tracks[1].value_id
+    assert sq.dim_tracks[0].sym_expr == ('floordiv', f'#{v_id}', 2)
+
+    # Static inputs stay constant with sym_expr=None
+    with tempfile.TemporaryDirectory() as tempdir:
+        static_graph = convert_model(
+            DownsampleMod(),
+            {'x': torch.randn(2, 8, 4), 'v': torch.randn(6)},
+            attr_savedir=tempdir,
+            constant_folding=True,
+        )
+    for out in static_graph.outputs():
+        assert all(dt.is_constant and dt.sym_expr is None for dt in out.dim_tracks)
+
+    # Mismatched shape_fn result raises ValueError
+    class BadMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return mock_bad_shape_fn(x)
+
+    with tempfile.TemporaryDirectory() as tempdir, pytest.raises(ValueError, match='does not match traced value'):
+        convert_model(BadMod(), {'x': torch.randn(2, 4)}, attr_savedir=tempdir, constant_folding=False)
+
+
+@replace_all_device_with('cpu')
+def test_register_op_constant_anno_on_dynamic_dim_warns():
+    from nnscaler import mark_dynamic
+    from nnscaler.graph.parser.value_tracker import _logger as value_tracker_logger
+    from ...utils import catch_log
+
+    class FixedDimMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            return mock_fixed_first_dim(x)
+
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(value_tracker_logger) as log_stream:
+        convert_model(
+            FixedDimMod(),
+            {'x': mark_dynamic(torch.randn(4, 8), [0])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    assert 'is dynamic, but annotated with constant 4' in log_stream.getvalue()
 
 def test_emit_context():
     from nnscaler.graph.parser.register import EmitContext, accepts_emit_context

@@ -16,6 +16,7 @@ from nnscaler.ir.cten import IRObject, IRCell, IRTensor, IR, ValueTrack
 from nnscaler.graph.parser.frame import Frame
 from nnscaler.graph.parser.value_tracker import ValueTracker
 from nnscaler.graph.parser.mapping import SignFx2Op
+from nnscaler.graph.parser.register import CustomizedOps, apply_shape_fn
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.function import any_ir_object_satisfy
@@ -418,6 +419,9 @@ class FxModuleParser:
                 # TODO: add support when needed
                 assert not IR.contains_object(ir_node.output(i), lambda x: not isinstance(x, IRTensor) and x.is_value_missing()), \
                     f'Output {i} of node {node} contains missing value: {ir_node.output(i)}'
+
+        if isinstance(ir_node, IRDimops) and ir_node.signature in CustomizedOps.kOpShapeFn:
+            apply_shape_fn(CustomizedOps.kOpShapeFn[ir_node.signature], ir_node)
 
         # per-op value tracking via its annotation
         # TODO:
