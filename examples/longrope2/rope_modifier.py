@@ -15,7 +15,12 @@ def get_longrope_inv_freq(position_ids, base, head_dim, original_max_position_em
     inv_freq = 1.0 / (ext_factors * base**inv_freq_shape)
     return inv_freq
 
-register_op("b^ l^ -> ?")(get_longrope_inv_freq)
+register_op(
+    "b^ l^ -> ?",
+    shape_fn=lambda position_ids, base, head_dim, original_max_position_embeddings, long_factor, short_factor: (
+        (head_dim + 1) // 2,
+    ),
+)(get_longrope_inv_freq)
 
 
 @torch.no_grad()
