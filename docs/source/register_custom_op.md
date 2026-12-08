@@ -161,6 +161,9 @@ This function has the following parameters:
     integer elements of dynamic `list`/`tuple`/`dict` `IRObject` kwargs) wrapped as `SymDim`s, and dynamic
     non-integer arguments (`bool`, `str`, `float`, `None`) wrapped in a guard that raises `TypeError` if branched on
     or converted (avoid identity checks like `is None` on dynamic arguments since Python cannot intercept `is`).
+    For dynamic container `IRObject`s, element values are tracked dynamically while the container structure itself
+    (`len(...)`, truthiness, dict keys) is assumed fixed as traced (as with `tensor.shape`); if a container's length
+    itself varies at runtime, return `None` for any output dimension that depends on it.
     Return a shape tuple for a single output, or a tuple of per-output specs for multiple outputs: use `None` for
     dims left to the annotation, and note that returning a plain `int` declares that dimension as constant.
     Default: `None`.

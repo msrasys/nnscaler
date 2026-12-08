@@ -142,13 +142,21 @@ class ValueTracker:
             vt.sym_expr = _remap(vt.sym_expr)
         return vt
 
-    def _is_provable_constant(self, vt: ValueTrack, _visiting: Optional[set[int]] = None) -> bool:
+    def _is_provable_constant(
+        self,
+        vt: ValueTrack,
+        _visiting: Optional[set[int]] = None,
+        _proved: Optional[set[int]] = None,
+    ) -> bool:
         """Whether `vt` is proved constant: either a root constant (`deps == []`)
         or derived exclusively from provable constants (excluding unresolved `deps is None` defaults).
         """
         if not vt.is_constant or vt.deps is None:
             return False
         if not vt.deps:
+            return True
+        proved = set() if _proved is None else _proved
+        if vt.value_id in proved:
             return True
         visiting = set() if _visiting is None else _visiting
         # detect cycles in the dependency graph to avoid infinite recursion
@@ -157,9 +165,12 @@ class ValueTracker:
             return False
         visiting.add(vt.value_id)
         try:
-            return all(self._is_provable_constant(self._vtm[d], visiting) for d in vt.deps)
+            res = all(self._is_provable_constant(self._vtm[d], visiting, proved) for d in vt.deps)
         finally:
             visiting.remove(vt.value_id)
+        if res:
+            proved.add(vt.value_id)
+        return res
 
     def _update_constness(self, obj: IRObject):
         # A value declared dynamic by a graph input always stays dynamic,
