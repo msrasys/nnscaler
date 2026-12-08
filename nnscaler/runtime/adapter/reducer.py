@@ -2,15 +2,18 @@
 #  Licensed under the MIT License.
 
 from typing import List, Dict, Tuple, Any, Callable, Optional, Set, Union, TYPE_CHECKING
-from functools import partial
+from contextlib import ExitStack
+from functools import partial, wraps
 from dataclasses import dataclass, replace
 import math
 import logging
 import weakref
+from threading import RLock
 import torch
 from torch.utils.hooks import RemovableHandle
 
 from nnscaler.runtime.device import DeviceGroup
+from nnscaler.runtime.stream import parameter_uses_module_stream, parameter_gradient_stream
 from nnscaler.runtime.utils import split_array_min_max, set_fparam_meta, get_grad_dtype, set_grad_dtype
 from nnscaler.profiler.timer import CudaTimer
 from nnscaler.flags import RuntimeFlag
@@ -22,6 +25,14 @@ if TYPE_CHECKING:
 
 
 _logger = logging.getLogger(__name__)
+
+
+def _serialize_bucket_submission(method):
+    @wraps(method)
+    def locked(bucket, *args, **kwargs):
+        with bucket._gradient_submission_lock:
+            return method(bucket, *args, **kwargs)
+    return locked
 
 
 _REDUCER_BUCKET_REFS: Dict[
@@ -390,7 +401,12 @@ class Bucket:
         # directly into this bucket. AccumulateGrad still runs when that
         # function returns None; it consumes this marker and performs the
         # normal reducer completion lifecycle exactly once.
-        self._manual_grad_pending: Set[torch.nn.Parameter] = set()
+        # False while slices are being written, True after mark_grad_ready.
+        self._manual_grad_pending: Dict[torch.nn.Parameter, bool] = {}
+        self._gradient_submission_lock = RLock()
+        self._gradient_submission_closed = False
+        self._gradient_write_streams = {}
+        self._gradient_base_stream = None
         self._hooks: List[Tuple[Any, RemovableHandle]] = []
 
         self._async: bool = async_op
@@ -563,14 +579,26 @@ class Bucket:
         This should only be called once during the construction of bucket.
         """
 
+        if self._params and self._params[0].device.type == 'cuda':
+            self._gradient_base_stream = torch.cuda.current_stream(self._params[0].device)
+
         @torch.no_grad()
         def post_grad_hook(param: torch.nn.Parameter, *unused): # pragma: no cover
             # stream = DeviceGroup().get_stream('reducer')
             self._validate_async_contribution(param)
             ofst = self._pofset[param]
             rank = torch.distributed.get_rank()
-            manually_accumulated = param in self._manual_grad_pending
-            self._manual_grad_pending.discard(param)
+            manually_accumulated = self._manual_grad_pending.get(param)
+            if manually_accumulated is False:
+                raise RuntimeError(
+                    "Reducer received an incomplete manual gradient. Call "
+                    "mark_reducer_grad_ready(param) after writing the last slice."
+                )
+            if manually_accumulated:
+                del self._manual_grad_pending[param]
+                # Returning None for a manually accumulated parameter gives
+                # autograd no gradient tensor on which to infer a stream wait.
+                self._wait_gradient_writes(param)
             # TODO: need to handle sparse gradients in torch.nn.Embedding
             if param.grad is None:
                 if not manually_accumulated:
@@ -602,7 +630,8 @@ class Bucket:
                 self._contiguous_grads[ofst:ofst+z3_info.numel()]\
                     .add_(output[0:z3_info.end-z3_info.start])
             else:
-                self._contiguous_grads[ofst:ofst+param.numel()].add_(param.grad.data.view(-1))
+                self._add_gradient(param, self._contiguous_grads[ofst:ofst+param.numel()],
+                                   param.grad.data.view(-1))
 
             param.grad = None
 
@@ -618,6 +647,10 @@ class Bucket:
             if self._async:
                 self._mark_async_param_ready(param)
 
+        def submit_gradient(param, *unused):
+            with self._gradient_submission_lock:
+                post_grad_hook(param)
+
         for param in self._params:
             # same trick with FSDP and Megatron
             # reference: https://github.com/pytorch/pytorch/blob/v1.13.1/torch/distributed/fsdp/fully_sharded_data_parallel.py#L3177-L3188
@@ -629,17 +662,52 @@ class Bucket:
                 param_tmp = param.expand_as(param)
                 param.data = old_param_data
             else:
-                param_tmp = param.expand_as(param)
+                with parameter_gradient_stream(param):
+                    param_tmp = param.expand_as(param)
 
             # gets its AccumulateGrad object
             grad_acc = param_tmp.grad_fn.next_functions[0][0]
-            hook = grad_acc.register_hook(partial(post_grad_hook, param))
+            hook = grad_acc.register_hook(partial(submit_gradient, param))
             # grad_acc must keep, otherwise the hook won't take effect
             self._hooks.append((grad_acc, hook))
 
         torch.cuda.empty_cache()
 
+    def _wait_gradient_writes(self, param):
+        previous = getattr(self, '_gradient_write_streams', {}).get(param)
+        if previous is not None and param.device.type == 'cuda':
+            current = torch.cuda.current_stream(param.device)
+            if current != previous:
+                current.wait_stream(previous)
+
+    def _close_gradient_submission(self):
+        if self._manual_grad_pending:
+            raise RuntimeError('Cannot synchronize incomplete manual gradients; finish local backward first.')
+        if self._gradient_submission_closed:
+            raise RuntimeError('Gradient submission is closed; zero gradients before starting another step.')
+        self._gradient_submission_closed = True
+        streams = set(getattr(self, '_gradient_write_streams', {}).values())
+        if streams:
+            if self._gradient_base_stream is not None:
+                streams.add(self._gradient_base_stream)
+            current = torch.cuda.current_stream(self._contiguous_grads.device)
+            for stream in streams:
+                if current != stream:
+                    current.wait_stream(stream)
+
+    def _add_gradient(self, param, destination, gradient):
+        if param.device.type != 'cuda' or not parameter_uses_module_stream(param):
+            destination.add_(gradient)
+            return
+        # Manual slice accumulation bypasses AccumulateGrad's serialization.
+        # Order writes to the same parameter, while unrelated parameter slices
+        # in a shared bucket remain free to execute concurrently.
+        self._wait_gradient_writes(param)
+        destination.add_(gradient)
+        self._gradient_write_streams[param] = torch.cuda.current_stream(param.device)
+
     @torch.no_grad()
+    @_serialize_bucket_submission
     def accumulate_grad(
         self,
         param: torch.nn.Parameter,
@@ -671,9 +739,10 @@ class Bucket:
         # Manual gradients reach the buffer before AccumulateGrad. Check each
         # slice without consuming a contribution; the hook commits it once.
         self._validate_async_contribution(param)
+        self._manual_grad_pending[param] = False
         ofst = self._pofset[param]
         if not self._z3:
-            self._contiguous_grads[ofst + offset:ofst + end].add_(grad)
+            self._add_gradient(param, self._contiguous_grads[ofst + offset:ofst + end], grad)
             return
 
         # ZeRO-3 normally reduce-scatters a complete ``param.grad`` in the
@@ -702,12 +771,15 @@ class Bucket:
             ].add_(grad_slice)
 
     @torch.no_grad()
+    @_serialize_bucket_submission
     def mark_grad_ready(self, param: torch.nn.Parameter):
         """Defer manual-gradient completion to the parameter's AccumulateGrad hook."""
         if param not in self._pofset:
             raise ValueError("Parameter is not owned by this reducer bucket.")
-        self._manual_grad_pending.add(param)
+        self._validate_async_contribution(param)
+        self._manual_grad_pending[param] = True
 
+    @_serialize_bucket_submission
     def sync_grads(self):
         """
         Wait until allreduce finished (async), or perform allreduce (sync).
@@ -758,6 +830,7 @@ class Bucket:
         self._apply_post_hooks()
 
     def _sync_contiguous_grads(self):
+        self._close_gradient_submission()
         CudaTimer().start('comm', predefined=True)
         # apply pre-hooks
         self._apply_pre_hooks()
@@ -776,10 +849,12 @@ class Bucket:
         CudaTimer().stop('comm', predefined=True)
 
     def _validate_async_contribution(self, param: torch.nn.Parameter):
+        # No local writer may change a buffer after its reduction snapshot.
         if not self._async:
+            if self._gradient_submission_closed:
+                raise RuntimeError('Gradient submission is closed; zero gradients before starting another step.')
             return
-        # Even a skipped reducer hook may not overwrite an in-flight buffer.
-        if self._async_handle is not None:
+        if self._gradient_submission_closed or self._async_handle is not None:
             raise RuntimeError(
                 "Detected more async reducer gradient contributions than expected: "
                 "the bucket reduction is already in flight."
@@ -808,6 +883,7 @@ class Bucket:
     def _launch_async_reduce(self):
         if self._async_handle is not None:
             raise RuntimeError("Async reducer tried to launch gradient synchronization more than once.")
+        self._close_gradient_submission()
         # apply pre hooks
         self._apply_pre_hooks()
         # communication
@@ -907,12 +983,15 @@ class Bucket:
         """Clear all post hooks."""
         self._post_hooks = []
 
+    @_serialize_bucket_submission
     def reset(self):
         """Reset status."""
+        self._gradient_submission_closed = False
         self._async_param_cnt = 0
         self._async_handle = None
         self._async_seen_param_cnt = {p: 0 for p in self._params}
         self._manual_grad_pending.clear()
+        self._gradient_write_streams.clear()
 
     def sleep(self):
         """
@@ -937,6 +1016,7 @@ class Bucket:
         # https://github.com/pytorch/pytorch/blob/38a492d40d7ebb2856cb120df337c6cdac244528/torch/csrc/autograd/variable.cpp#L473
         # To make the resuming process safe, re-register them here.
         self._hooks = []
+        self._gradient_write_streams = {}
         for param in self._params:
             _register_reducer_bucket(param, self)
         self.register_hooks()
@@ -977,6 +1057,10 @@ class Bucket:
         state.pop(fields._pre_hooks, None)
         state.pop(fields._post_hooks, None)
         state.pop(fields._manual_grad_pending, None)
+        state.pop(fields._gradient_submission_lock, None)
+        state.pop(fields._gradient_submission_closed, None)
+        state.pop(fields._gradient_write_streams, None)
+        state.pop(fields._gradient_base_stream, None)
 
         # remove reducer reference
         state.pop(fields._reducer, None)
@@ -991,7 +1075,11 @@ class Bucket:
         bucket = object.__new__(cls)
         bucket.__dict__.update(state)
         bucket._reducer = reducer
-        bucket._manual_grad_pending = set()
+        bucket._manual_grad_pending = {}
+        bucket._gradient_submission_lock = RLock()
+        bucket._gradient_submission_closed = False
+        bucket._gradient_write_streams = {}
+        bucket._gradient_base_stream = None
         set_fparam_meta(bucket._param_for_optimizer, bucket._flatten_param_info)
 
         for param in bucket._params:
@@ -1512,7 +1600,9 @@ class Reducer:
 
     def sync_grads(self):
         """
-        synchronize gradients using allreduce (non-zero) or reduce-scatter (zero)
+        Synchronize after all local backward contributions have been submitted.
+        Each bucket closes submissions under the same lock used by its writers;
+        late gradients are rejected until zero_grad starts the next step.
         """
         if RuntimeFlag.skip_reducer: return
         for bucket in self._buckets:
@@ -1600,13 +1690,16 @@ class Reducer:
         This needs to be called at the beginning of every training iteration.
         """
         if RuntimeFlag.skip_zero_grad: return
-        torch.cuda.synchronize()
-        self._contiguous_grads.zero_()
-        for bucket in self._buckets:
-            bucket.reset()
-            bucket._param_for_optimizer.grad = None
-        for param in self.params:
-            param.grad = None
+        with ExitStack() as locks:
+            for bucket in self._buckets:
+                locks.enter_context(bucket._gradient_submission_lock)
+            torch.cuda.synchronize()
+            self._contiguous_grads.zero_()
+            for bucket in self._buckets:
+                bucket.reset()
+                bucket._param_for_optimizer.grad = None
+            for param in self.params:
+                param.grad = None
 
     def parameters_for_optimizer(self) -> List[torch.nn.Parameter]:
         """

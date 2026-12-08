@@ -10,10 +10,20 @@ import pytest
 import torch
 import nnscaler
 
+from nnscaler.flags import RuntimeFlag
 from nnscaler.runtime.module import ParallelModule
 from nnscaler.parallel import OptimizerExtraState, _OPTIMIZER_NON_PARALLEL_NAMES_KEY
 from tests.parallel_module.test_checkpoint_name_adapter import _ParallelModuleStub
 from tests.parallel_module.common import assert_equal
+
+
+@pytest.fixture(autouse=True)
+def optimizer_runtime_flags():
+    previous = RuntimeFlag.skip_reducer, RuntimeFlag.skip_zero_grad
+    try:
+        yield
+    finally:
+        RuntimeFlag.skip_reducer, RuntimeFlag.skip_zero_grad = previous
 
 
 def _modules(reordered):
@@ -104,6 +114,26 @@ def test_wrapped_optimizer_restore_accepts_old_metadata_and_preserves_inputs(mon
     nnscaler.load_sharded_state_dict(new, state, new_optimizer, optimizer_state, device='cpu')
     assert_equal(optimizer_state, before)
     assert_equal(new_optimizer.state_dict()['state'], old_optimizer.state_dict()['state'])
+
+
+def test_sharded_restore_with_retired_backward_limit(monkeypatch):
+    _rank_zero(monkeypatch)
+    old, new = _modules(False)
+    src, dst = _optimizer(old, True), _optimizer(new, True)
+    for i, param in enumerate(old.parameters(), 1):
+        param.grad = torch.full_like(param, float(i))
+    src.step()
+    model_state, optim_state = old.state_dict(), src.state_dict()
+    for key, value in model_state.items():
+        if key.endswith(ParallelModule.EXTRA_STATE_KEY):
+            value['compute_config']['max_pending_backward_tasks'] = 1
+    for config in optim_state[ParallelModule.EXTRA_STATE_KEY]['parallel_module_configs'].values():
+        config['max_pending_backward_tasks'] = 1
+
+    nnscaler.load_sharded_state_dict(new, model_state, dst, optim_state, device='cpu')
+    for original, restored in zip(old.parameters(), new.parameters()):
+        torch.testing.assert_close(restored, original, rtol=0, atol=0)
+    assert_equal(dst.state_dict()['state'], src.state_dict()['state'])
 
 
 @pytest.mark.parametrize('module_reordered', [False, True])
