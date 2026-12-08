@@ -38,6 +38,50 @@ def package(tmp_path, config, legacy=False):
     return folder
 
 
+def test_match_reuses_pickled_config_from_before_module_streams(tmp_path, monkeypatch):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config, legacy=True)
+    legacy = replace(config)
+    for field in ('module_streams', 'multi_stream_ops'):
+        object.__delattr__(legacy, field)
+    torch.save(legacy, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    monkeypatch.setenv('NNSCALER_MODULE_STREAMS', '[{"module": "other"}]')
+    _, reusable = _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+    assert reusable
+
+
+def test_retired_stream_package_follows_match_and_regenerate_policies(tmp_path, caplog):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config)
+    retired = dict(asdict(config), module_streams=[dict(module='shared', stream='expert',
+                   launch_after='dispatch', overlap_backward=True, _codegen_version=41)])
+    torch.save(retired, folder / ParallelModule.COMPUTE_CONFIG_FILE)
+    source = folder / parallel._GENCODE_FILE_TEMPLATE.format(0)
+    with pytest.raises(RuntimeError, match='regenerate the canonical package'):
+        _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+    assert source.exists() and "stream='default'" in caplog.text
+    _, reusable = _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MOO)
+    assert not reusable and not source.exists()
+
+
+@pytest.mark.parametrize('limit', [0, 1])
+def test_reuse_of_packages_with_retired_backward_limit(tmp_path, limit):
+    config = ComputeConfig(1, 1)
+    folder = package(tmp_path, config)
+    config_file = folder / ParallelModule.COMPUTE_CONFIG_FILE
+    torch.save(dict(asdict(config), max_pending_backward_tasks=limit), config_file)
+    if limit:
+        with pytest.raises(ValueError, match='Regenerate the package'):
+            ComputeConfig.safe_load_from_file(config_file, return_none_on_error=False)
+        with pytest.raises(RuntimeError, match='regenerate the canonical package'):
+            _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH)
+        assert (folder / 'gencode0.py').exists()
+        assert _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MOO) == (folder, False)
+        assert not (folder / 'gencode0.py').exists()
+    else:
+        assert _prepare_and_check_reusable(tmp_path, Model, config, 'test', ReuseType.MATCH) == (folder, True)
+
+
 @pytest.mark.parametrize('legacy', [False, True])
 def test_reuse_reports_staged_file_mismatch(tmp_path, legacy):
     config = ComputeConfig(1, 2)
@@ -165,3 +209,25 @@ def test_graph_reuse_preserves_trace_for_relocated_vision_checkpoint(tmp_path):
         tmp_path, Model, current, 'test', ReuseType.GRAPH) == (folder, False)
     assert graph_file.read_bytes() == b'saved trace'
     assert not (folder / 'gencode0.py').exists()
+
+
+def test_saved_tail_manifest_detects_added_extension_and_changed_abi(monkeypatch, tmp_path):
+    from nnscaler.runtime import checkpoint_tail
+    from nnscaler.runtime.stream_manifest import BackendRequirements, verify_backend_file
+
+    key = ('backend.producer', 'backend.consumer')
+    manifest = BackendRequirements({}, {})
+    assert manifest.checkpoint_tail(key) is None
+    path = tmp_path / 'gencode0.py'
+    path.write_text(manifest.header() + '\n')
+    verify_backend_file(path)
+    monkeypatch.setitem(checkpoint_tail._tails, key, (0, lambda *args: False, 2))
+    with pytest.raises(ValueError, match='checkpoint tail'):
+        verify_backend_file(path)
+    manifest = BackendRequirements({}, checkpoint_tail.registered_checkpoint_tails())
+    assert manifest.checkpoint_tail(key) == 0
+    path.write_text(manifest.header() + '\n')
+    verify_backend_file(path)
+    monkeypatch.setitem(checkpoint_tail._tails, key, (0, lambda *args: False, 3))
+    with pytest.raises(ValueError, match='checkpoint tail'):
+        verify_backend_file(path)
