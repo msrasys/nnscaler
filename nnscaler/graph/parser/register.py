@@ -203,11 +203,15 @@ class SymDim:
 
 
 class _ShapeTensorProxy:
-    """Lightweight tensor proxy exposing `.shape` / `.size()` / `.ndim` / `.dtype` of `SymDim`s to `shape_fn`."""
+    """Lightweight tensor proxy exposing `.shape` / `.size()` / `.ndim` / `.dtype` to `shape_fn`.
+
+    Static dimensions are exposed as plain `int`s (so `shape_fn` can branch on them safely),
+    while dynamic dimensions are exposed as `SymDim`s.
+    """
 
     def __init__(self, tensor: IRTensor):
-        self.shape: Tuple[SymDim, ...] = tuple(
-            SymDim(
+        self.shape: Tuple[Union[int, SymDim], ...] = tuple(
+            tensor.shape[d] if tensor.dim_tracks[d].is_constant else SymDim(
                 tensor.shape[d],
                 SymExpr.dim(tensor, d),
                 [tensor.dim_tracks[d]],
@@ -218,7 +222,7 @@ class _ShapeTensorProxy:
         self.ndim: int = len(tensor.shape)
         self.dtype = tensor.dtype
 
-    def size(self, dim: Optional[int] = None) -> Union[Tuple[SymDim, ...], SymDim]:
+    def size(self, dim: Optional[int] = None) -> Union[Tuple[Union[int, SymDim], ...], int, SymDim]:
         return self.shape if dim is None else self.shape[dim]
 
 
@@ -247,11 +251,13 @@ class _DynamicArgProxy:
 
 def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -> Any:
     """Wrap an operator input/kwarg for `shape_fn`:
-    - `IRTensor` -> `_ShapeTensorProxy` (exposing `.shape` / `.size()` of `SymDim`s);
-    - integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`;
+    - `IRTensor` -> `_ShapeTensorProxy` (static dims as `int`, dynamic dims as `SymDim`);
+    - dynamic integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`;
+    - constant integer `IRObject` -> plain `int` (matching `constant_folding=True` behavior);
     - whole-container `IRObject` holding a `tuple`/`list` -> recursively wrapped element-wise,
       with integer elements of a dynamic container wrapped as `SymDim`s depending on the container's track;
-    - other dynamic `IRObject` (e.g. `bool`, `str`, `float`) -> `_DynamicArgProxy` (raises if branched on);
+    - other dynamic `IRObject` (e.g. `bool`, `str`, `float`, `None`) -> `_DynamicArgProxy` (raises if branched on;
+      note that identity checks like `is None` cannot be intercepted in Python);
     - other constant `IRObject` -> its unwrapped concrete `.value`;
     - plain `tuple` / `list` -> recursively wrapped element-wise;
     - other plain values (e.g. `int`, `bool`, `str`, `dict`, `None`) -> passed through unchanged.
@@ -260,6 +266,8 @@ def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -
         return _ShapeTensorProxy(arg)
     if IR.is_object(arg):
         if isinstance(arg.value, int) and not isinstance(arg.value, bool):
+            if arg.is_constant:
+                return arg.value
             return SymDim(arg.value, SymExpr.value(arg), [arg.value_track], track=arg.value_track)
         if isinstance(arg.value, (tuple, list)):
             ct = None if arg.is_constant else arg.value_track
@@ -316,7 +324,8 @@ def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
             if spec.value != actual_val:
                 raise ValueError(
                     f'shape_fn for {ir_node.signature} returned {spec.value} for {desc}, '
-                    f'which does not match traced value {actual_val}'
+                    f'which does not match traced value {actual_val} '
+                    f'(check for branching on dynamic arguments such as `is None`)'
                 )
             key = id(spec)
             if key not in sym_to_track:
@@ -326,7 +335,8 @@ def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
             if spec != actual_val:
                 raise ValueError(
                     f'shape_fn for {ir_node.signature} returned {spec} for {desc}, '
-                    f'which does not match traced value {actual_val}'
+                    f'which does not match traced value {actual_val} '
+                    f'(check for branching on dynamic arguments such as `is None`)'
                 )
             return ValueTrack.new([])
         raise TypeError(f'shape_fn for {ir_node.signature} returned unsupported spec {spec!r} for {desc}')
@@ -537,10 +547,12 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             Default: False.
         shape_fn (Callable | None): optional callback to specify symbolic output shapes / scalar relationships
             that cannot be expressed in the annotation (e.g. `(x.shape[1] - 1) // stride + 1` for a `'?'` dim).
-            Receives lightweight tensor proxies (whose `.shape` / `.size()` yield `SymDim`s supporting
-            `+`, `-`, `*`, `//`) and `SymDim`s for integer `IRObject` kwargs (and integer elements of dynamic
-            `list`/`tuple` `IRObject` kwargs). Dynamic non-integer arguments (e.g. `bool`, `str`, `float`)
-            cannot be branched on in `shape_fn` (using them raises `TypeError`).
+            Receives lightweight tensor proxies (static dims as `int`, dynamic dims as `SymDim`s supporting
+            `+`, `-`, `*`, `//`) and `SymDim`s for dynamic integer `IRObject` kwargs (and integer elements of
+            dynamic `list`/`tuple` `IRObject` kwargs); constant integer kwargs are passed as plain `int`s.
+            Dynamic non-integer arguments (e.g. `bool`, `str`, `float`, `None`) cannot be branched on in `shape_fn`
+            (using them raises `TypeError`; avoid identity checks like `is None` on dynamic arguments as Python
+            cannot intercept `is`).
             Return a shape tuple (with `None` for dims left to the annotation, and plain `int` declaring a
             constant dim) for a single output, or a tuple of per-output specs for multiple outputs. Default: None.
 

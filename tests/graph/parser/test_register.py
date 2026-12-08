@@ -58,7 +58,11 @@ def mock_halve_double(x: torch.Tensor):
 
 @nnscaler.register_op(
     'b s h -> b ? h',
-    shape_fn=lambda x, stride=2: (None, (x.shape[1] - 1) // stride + 1, None),
+    shape_fn=lambda x, stride=2: (
+        None,
+        x.shape[1] if stride == 1 else (x.shape[1] - 1) // stride + 1,
+        1 if x.shape[2] == 1 else None,
+    ),
 )
 def mock_downsample(x: torch.Tensor, stride: int = 2):
     return x[:, ::stride, :]
@@ -423,6 +427,23 @@ def test_register_op_shape_fn():
     # Reused SymDim shares the same ValueTrack across dims
     assert sq.dim_tracks[0].value_id == sq.dim_tracks[1].value_id
     assert sq.dim_tracks[0].sym_expr == ('floordiv', f'#{v_id}', 2)
+
+    # Static dims and constant kwargs behave consistently under constant_folding=True and False
+    class ConstStrideMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, ref: torch.Tensor):
+            return mock_downsample(x, stride=ref.size(0))
+
+    for cf in (True, False):
+        with tempfile.TemporaryDirectory() as tempdir:
+            g = convert_model(
+                ConstStrideMod(),
+                {'x': mark_dynamic(torch.randn(2, 8, 1), [1]), 'ref': torch.randn(1)},
+                attr_savedir=tempdir,
+                constant_folding=cf,
+            )
+        out = g.outputs()[0]
+        assert out.dim_tracks[1].value_id == g.inputs()[0].dim_tracks[1].value_id
+        assert out.dim_tracks[2].is_constant
 
     # Static inputs stay constant with sym_expr=None
     with tempfile.TemporaryDirectory() as tempdir:
