@@ -228,7 +228,21 @@ class _DpScaleUnitAllGather(torch.autograd.Function):
         return torch.cat([x] * group_size, dim=dim)
 
 
-@nnscaler.register_op('? -> ?', fake_fn=_DpScaleUnitChunk.fake_forward)
+def _scale_dim_shape(x, dim: int, factor: int, divide: bool):
+    target = int(dim) % x.ndim
+    return tuple(
+        (s // factor if divide else s * factor) if i == target else s
+        for i, s in enumerate(x.shape)
+    )
+
+
+@nnscaler.register_op(
+    '? -> ?',
+    fake_fn=_DpScaleUnitChunk.fake_forward,
+    shape_fn=lambda x, plan_ngpus, num_scale_units, dim: _scale_dim_shape(
+        x, dim, plan_ngpus * num_scale_units, divide=True
+    ),
+)
 def dp_scale_unit_chunk(x: torch.Tensor, plan_ngpus: int, num_scale_units: int, dim: int) -> torch.Tensor:
     """Split ``x`` across a contiguous scale-unit DP group.
 
@@ -248,7 +262,13 @@ def dp_scale_unit_chunk(x: torch.Tensor, plan_ngpus: int, num_scale_units: int, 
     return _DpScaleUnitChunk.apply(x, plan_ngpus, num_scale_units, dim)
 
 
-@nnscaler.register_op('? -> ?', fake_fn=_DpScaleUnitAllGather.fake_forward)
+@nnscaler.register_op(
+    '? -> ?',
+    fake_fn=_DpScaleUnitAllGather.fake_forward,
+    shape_fn=lambda x, plan_ngpus, num_scale_units, dim: _scale_dim_shape(
+        x, dim, plan_ngpus * num_scale_units, divide=False
+    ),
+)
 def dp_scale_unit_all_gather(x: torch.Tensor, plan_ngpus: int, num_scale_units: int, dim: int) -> torch.Tensor:
     """Gather equal chunks from a contiguous scale-unit DP group.
 
@@ -342,6 +362,9 @@ class _EpScaleUnitAllGather(torch.autograd.Function):
 @nnscaler.register_op(
     '? -> ?',
     fake_fn=_EpScaleUnitChunk.fake_forward,
+    shape_fn=lambda x, plan_ngpus, num_scale_units, dim: _scale_dim_shape(
+        x, dim, num_scale_units, divide=True
+    ),
 )
 def ep_scale_unit_chunk(
     x: torch.Tensor,
@@ -372,6 +395,9 @@ def ep_scale_unit_chunk(
 @nnscaler.register_op(
     '? -> ?',
     fake_fn=_EpScaleUnitAllGather.fake_forward,
+    shape_fn=lambda x, plan_ngpus, num_scale_units, dim: _scale_dim_shape(
+        x, dim, num_scale_units, divide=False
+    ),
 )
 def ep_scale_unit_all_gather(
     x: torch.Tensor,
