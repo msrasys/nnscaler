@@ -169,6 +169,16 @@ class SymDim:
                 deps.append(dt)
         return cls(SymExpr.OPS[op](lv, rv), SymExpr.op(op, le, re), deps, track=None)
 
+    def _unsupported(self, *args: Any) -> Any:
+        raise TypeError(
+            f'{self!r} is a symbolic dimension and only supports arithmetic (+, -, *, //). '
+            f'It cannot be compared or converted (e.g. ==, <, bool(), int()) in shape_fn.'
+        )
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _unsupported
+    __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
+    __hash__ = object.__hash__
+
     def __pos__(self) -> 'SymDim': return self
     def __neg__(self) -> 'SymDim': return self._bin('sub', 0, self)
     def __add__(self, other: Any) -> 'SymDim': return self._bin('add', self, other)
@@ -212,11 +222,37 @@ class _ShapeTensorProxy:
         return self.shape if dim is None else self.shape[dim]
 
 
-def _wrap_shape_fn_arg(arg: Any) -> Any:
+class _DynamicArgProxy:
+    """Placeholder for a dynamic non-integer `IRObject` (e.g. `bool`, `str`, `float`) passed to `shape_fn`.
+
+    Passing it through unused is allowed, while branching on or converting it raises `TypeError`
+    instead of silently baking its traced value.
+    """
+
+    def __init__(self, obj: IRObject):
+        self._obj = obj
+
+    def _unsupported(self, *args: Any) -> Any:
+        raise TypeError(
+            f'Dynamic non-integer argument {self._obj!r} cannot be branched on or converted in shape_fn; '
+            f'return None for dimensions affected by it so the annotation tracks them conservatively.'
+        )
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _unsupported
+    __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _unsupported
+    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _unsupported
+    __hash__ = object.__hash__
+
+
+def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -> Any:
     """Wrap an operator input/kwarg for `shape_fn`:
     - `IRTensor` -> `_ShapeTensorProxy` (exposing `.shape` / `.size()` of `SymDim`s);
     - integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`;
-    - other `IRObject` -> its unwrapped concrete `.value`;
+    - whole-container `IRObject` holding a `tuple`/`list` -> recursively wrapped element-wise,
+      with integer elements of a dynamic container wrapped as `SymDim`s depending on the container's track;
+    - other dynamic `IRObject` (e.g. `bool`, `str`, `float`) -> `_DynamicArgProxy` (raises if branched on);
+    - other constant `IRObject` -> its unwrapped concrete `.value`;
     - plain `tuple` / `list` -> recursively wrapped element-wise;
     - other plain values (e.g. `int`, `bool`, `str`, `dict`, `None`) -> passed through unchanged.
     """
@@ -225,9 +261,16 @@ def _wrap_shape_fn_arg(arg: Any) -> Any:
     if IR.is_object(arg):
         if isinstance(arg.value, int) and not isinstance(arg.value, bool):
             return SymDim(arg.value, SymExpr.value(arg), [arg.value_track], track=arg.value_track)
+        if isinstance(arg.value, (tuple, list)):
+            ct = None if arg.is_constant else arg.value_track
+            return type(arg.value)(_wrap_shape_fn_arg(x, ct) for x in arg.value)
+        if not arg.is_constant:
+            return _DynamicArgProxy(arg)
         return arg.value
     if isinstance(arg, (tuple, list)):
-        return type(arg)(_wrap_shape_fn_arg(x) for x in arg)
+        return type(arg)(_wrap_shape_fn_arg(x, container_track) for x in arg)
+    if container_track is not None and isinstance(arg, int) and not isinstance(arg, bool):
+        return SymDim(arg, None, [container_track], track=None)
     return arg
 
 
@@ -495,9 +538,11 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
         shape_fn (Callable | None): optional callback to specify symbolic output shapes / scalar relationships
             that cannot be expressed in the annotation (e.g. `(x.shape[1] - 1) // stride + 1` for a `'?'` dim).
             Receives lightweight tensor proxies (whose `.shape` / `.size()` yield `SymDim`s supporting
-            `+`, `-`, `*`, `//`) and `SymDim`s for integer `IRObject` kwargs.
-            Return a shape tuple (with `None` for dims left to the annotation) for a single output,
-            or a tuple of per-output specs for multiple outputs. Default: None.
+            `+`, `-`, `*`, `//`) and `SymDim`s for integer `IRObject` kwargs (and integer elements of dynamic
+            `list`/`tuple` `IRObject` kwargs). Dynamic non-integer arguments (e.g. `bool`, `str`, `float`)
+            cannot be branched on in `shape_fn` (using them raises `TypeError`).
+            Return a shape tuple (with `None` for dims left to the annotation, and plain `int` declaring a
+            constant dim) for a single output, or a tuple of per-output specs for multiple outputs. Default: None.
 
     Returns:
         fn (Callable): the runtime function

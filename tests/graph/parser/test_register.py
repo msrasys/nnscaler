@@ -95,6 +95,22 @@ def mock_fixed_first_dim(x: torch.Tensor):
     return x * 2
 
 
+@nnscaler.register_op(
+    'b -> ?',
+    shape_fn=lambda x, size: (size[0] * size[1],),
+)
+def mock_from_size_list(x: torch.Tensor, size: list):
+    return x.new_zeros((size[0] * size[1],))
+
+
+@nnscaler.register_op(
+    'b -> ?',
+    shape_fn=lambda x, flag: (x.shape[0] if flag else x.shape[0] * 2,),
+)
+def mock_branch_on_flag(x: torch.Tensor, flag: bool):
+    return x if flag else torch.cat([x, x], dim=0)
+
+
 class MockAGF(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, y: torch.Tensor):
@@ -427,6 +443,34 @@ def test_register_op_shape_fn():
     with tempfile.TemporaryDirectory() as tempdir, pytest.raises(ValueError, match='does not match traced value'):
         convert_model(BadMod(), {'x': torch.randn(2, 4)}, attr_savedir=tempdir, constant_folding=False)
 
+    # SymDim rejects comparisons and conversions so `if x.shape[1] == 8:` cannot silently evaluate to False.
+    from nnscaler.graph.parser.register import SymDim
+    sd = SymDim(8, '#1', [])
+    for use in (lambda d: d == 8, lambda d: d > 1, lambda d: bool(d), lambda d: int(d)):
+        with pytest.raises(TypeError, match='only supports arithmetic'):
+            use(sd)
+
+    # Dynamic whole-container list argument preserves dynamic tracking through shape_fn.
+    class SizeListMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, size: list):
+            return mock_from_size_list(x, size)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        ir_graph = convert_model(SizeListMod(), {'x': torch.randn(4), 'size': [2, 3]},
+                                 attr_savedir=tempdir, constant_folding=False)
+    out = ir_graph.outputs()[0]
+    assert not out.dim_tracks[0].is_constant
+    assert ir_graph.inputs()[1].value_track.value_id in out.dim_tracks[0].deps
+
+    # Branching on a dynamic non-int argument in shape_fn raises TypeError instead of baking traced value.
+    class FlagBranchMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, flag: bool):
+            return mock_branch_on_flag(x, flag)
+
+    with tempfile.TemporaryDirectory() as tempdir, pytest.raises(TypeError, match='cannot be branched on'):
+        convert_model(FlagBranchMod(), {'x': torch.randn(4), 'flag': True},
+                      attr_savedir=tempdir, constant_folding=False)
+
 
 @replace_all_device_with('cpu')
 def test_register_op_constant_anno_on_dynamic_dim_warns():
@@ -446,6 +490,20 @@ def test_register_op_constant_anno_on_dynamic_dim_warns():
             constant_folding=False,
         )
     assert 'is dynamic, but annotated with constant 4' in log_stream.getvalue()
+
+    # Built-in ops (e.g. torch.diag) handle dynamic dims explicitly and should not trigger this warning.
+    class DiagMod(torch.nn.Module):
+        def forward(self, v: torch.Tensor):
+            return torch.diag(v)
+
+    with tempfile.TemporaryDirectory() as tempdir, catch_log(value_tracker_logger) as log_stream:
+        convert_model(
+            DiagMod(),
+            {'v': mark_dynamic(torch.randn(3), [0])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    assert 'is dynamic, but annotated with constant' not in log_stream.getvalue()
 
 def test_emit_context():
     from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
