@@ -502,16 +502,20 @@ def test_register_op_shape_fn():
         convert_model(BadMod(), {'x': torch.randn(2, 4)}, attr_savedir=tempdir, constant_folding=False)
 
     # Dynamic SymDim rejects comparisons/conversions, while constant SymDim allows them.
-    from nnscaler.graph.parser.register import SymDim
-    from nnscaler.ir.cten import ValueTrack
+    from nnscaler.graph.parser.register import SymDim, _DynamicArgProxy
+    from nnscaler.ir.cten import IRObject, ValueTrack
     dyn_vt = ValueTrack(is_constant=False)
     const_vt = ValueTrack.new([])
     sd_dyn = SymDim(8, f'#{dyn_vt.value_id}', [dyn_vt])
     sd_const = SymDim(8, 8, [const_vt])
     assert sd_const == 8 and sd_const > 1 and bool(sd_const) and int(sd_const) == 8
-    for use in (lambda d: d == 8, lambda d: d > 1, lambda d: bool(d), lambda d: int(d)):
+    assert sd_const in {8, 16} and {8: 'ok'}[sd_const] == 'ok'
+    for use in (lambda d: d == 8, lambda d: d > 1, lambda d: bool(d), lambda d: int(d), lambda d: d in {8, 16}):
         with pytest.raises(TypeError, match='only supports arithmetic'):
             use(sd_dyn)
+    dyn_proxy = _DynamicArgProxy(IRObject('mode', value='same', is_constant=False))
+    with pytest.raises(TypeError, match='Dynamic non-integer argument'):
+        _ = dyn_proxy in {'valid', 'same'}
 
     # 1. Stale input tracks are refreshed before shape_fn and _track_dims
     class StaleAliasMod(torch.nn.Module):
@@ -527,9 +531,11 @@ def test_register_op_shape_fn():
     with tempfile.TemporaryDirectory() as tempdir:
         g = convert_model(StaleAliasMod(), {'dyn': mark_dynamic(torch.randn(8), [0])},
                           attr_savedir=tempdir, constant_folding=False)
+    dyn_id = g.inputs()[0].dim_tracks[0].value_id
     assert not g.outputs()[1].dim_tracks[0].is_constant
+    assert g.outputs()[1].dim_tracks[0].sym_expr == ('floordiv', f'#{dyn_id}', 2)
 
-    # 2. iden_sym respects dynamic-input precedence regardless of input order
+    # 2. iden_sym respects dynamic-input precedence regardless of input order (even when other dims are static)
     class OrderMergeMod(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -539,11 +545,10 @@ def test_register_op_shape_fn():
             return mock_merge_ab(self.w, x)
 
     with tempfile.TemporaryDirectory() as tempdir:
-        g = convert_model(OrderMergeMod(), {'x': mark_dynamic(torch.randn(4, 8), [0, 1])},
+        g = convert_model(OrderMergeMod(), {'x': mark_dynamic(torch.randn(4, 8), [0])},
                           attr_savedir=tempdir, constant_folding=False)
-    x_in = g.inputs()[0]
-    a_id, b_id = x_in.dim_tracks[0].value_id, x_in.dim_tracks[1].value_id
-    assert g.outputs()[0].dim_tracks[0].sym_expr == ('mul', f'#{a_id}', f'#{b_id}')
+    a_id = g.inputs()[0].dim_tracks[0].value_id
+    assert g.outputs()[0].dim_tracks[0].sym_expr == ('mul', f'#{a_id}', 8)
 
     # 3. Output dim from static SymDim keeps dep on input track if input later becomes dynamic
     class LateDynamicMod(torch.nn.Module):

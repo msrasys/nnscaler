@@ -201,8 +201,8 @@ class SymDim:
     def __int__(self) -> int: return self._convert(int)
     def __float__(self) -> float: return self._convert(float)
     def __index__(self) -> int: return self._convert(int)
+    def __hash__(self) -> int: return self._convert(hash)
     __iter__ = _unsupported
-    __hash__ = object.__hash__
 
     def __pos__(self) -> 'SymDim': return self
     def __neg__(self) -> 'SymDim': return self._bin('sub', 0, self)
@@ -272,7 +272,7 @@ class _DynamicArgProxy:
     __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
     __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _unsupported
     __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _unsupported
-    __hash__ = object.__hash__
+    __hash__ = _unsupported
 
 
 def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -> Any:
@@ -395,6 +395,11 @@ def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
             vt = _resolve_track(spec, out_obj.value, f'output {out_idx}')
             if vt is not None:
                 out_obj.value_track = vt
+        else:
+            raise TypeError(
+                f'shape_fn for {ir_node.signature} output {out_idx}: '
+                f'cannot apply non-None spec {spec!r} to non-tensor/non-IRObject output {out_obj!r}'
+            )
 
 
 class CustomizedOps:
@@ -579,9 +584,10 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             Default: False.
         shape_fn (Callable | None): optional callback to specify symbolic output shapes / scalar relationships
             that cannot be expressed in the annotation (e.g. `(x.shape[1] - 1) // stride + 1` for a `'?'` dim).
-            Receives lightweight tensor proxies (static dims as `int`, dynamic dims as `SymDim`s supporting
-            `+`, `-`, `*`, `//`) and `SymDim`s for dynamic integer `IRObject` kwargs (and integer elements of
-            dynamic `list`/`tuple` `IRObject` kwargs); constant integer kwargs are passed as plain `int`s.
+            Receives lightweight tensor proxies whose `.shape` / `.size()` dims are `SymDim`s supporting
+            `+`, `-`, `*`, `//`, and `SymDim`s for integer `IRObject` kwargs (and integer elements of
+            dynamic `list`/`tuple`/`dict` `IRObject` kwargs). Constant `SymDim`s also allow comparisons,
+            `bool()`, `int()`, `float()`, `hash()`, while dynamic `SymDim`s raise `TypeError`.
             Dynamic non-integer arguments (e.g. `bool`, `str`, `float`, `None`) cannot be branched on in `shape_fn`
             (using them raises `TypeError`; avoid identity checks like `is None` on dynamic arguments as Python
             cannot intercept `is`).
