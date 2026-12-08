@@ -139,6 +139,12 @@ def accepts_emit_context(emit_fn: Callable) -> bool:
 class SymDim:
     """Symbolic integer dimension passed to `register_op(..., shape_fn=...)`.
 
+    It is a handle of a length in a `shape_fn`, which only exists while `shape_fn` runs:
+    its traced value, its `SymExpr` expression, and the tracks it depends on,
+    which become the track of an output dim (see `to_track`).
+    It is neither a `SymExpr` itself (which has no traced value or dependencies),
+    nor an `IRExpr` (which is computed at runtime by the generated code).
+
     Supports `+`, `-`, `*`, `//` with other `SymDim`s or plain `int`s, recording both
     the traced integer value and the `ValueTrack` dependencies / `SymExpr` formula.
 
@@ -202,6 +208,8 @@ class SymDim:
     def __float__(self) -> float: return self._convert(float)
     def __index__(self) -> int: return self._convert(int)
     def __hash__(self) -> int: return self._convert(hash)
+    def __str__(self) -> str: return self._convert(str)
+    def __format__(self, spec: str) -> str: return self._convert(lambda v: format(v, spec))
     __iter__ = _unsupported
 
     def __pos__(self) -> 'SymDim': return self
@@ -236,16 +244,19 @@ class _ShapeTensorProxy:
     """
 
     def __init__(self, tensor: IRTensor):
-        self.shape: Tuple[SymDim, ...] = tuple(
-            SymDim(
-                tensor.shape[d],
-                SymExpr.dim(tensor, d),
-                [tensor.dim_tracks[d]],
-                track=tensor.dim_tracks[d],
+        if tensor.is_scalar_tensor():
+            self.shape: Tuple[SymDim, ...] = ()
+        else:
+            self.shape = tuple(
+                SymDim(
+                    tensor.shape[d],
+                    SymExpr.dim(tensor, d),
+                    [tensor.dim_tracks[d]],
+                    track=tensor.dim_tracks[d],
+                )
+                for d in range(len(tensor.shape))
             )
-            for d in range(len(tensor.shape))
-        )
-        self.ndim: int = len(tensor.shape)
+        self.ndim: int = len(self.shape)
         self.dtype = tensor.dtype
 
     def size(self, dim: Optional[int] = None) -> Union[Tuple[SymDim, ...], SymDim]:
@@ -272,7 +283,7 @@ class _DynamicArgProxy:
     __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
     __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _unsupported
     __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _unsupported
-    __hash__ = _unsupported
+    __hash__ = __str__ = __format__ = _unsupported
 
 
 def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -> Any:
@@ -377,6 +388,14 @@ def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
         if spec is None:
             continue
         if isinstance(out_obj, IRTensor):
+            if out_obj.is_scalar_tensor():
+                if not isinstance(spec, (tuple, list)) or len(spec) != 0:
+                    raise ValueError(
+                        f'shape_fn for {ir_node.signature} output {out_idx}: '
+                        f'expected 0 dim specs for scalar tensor, got {spec!r}'
+                    )
+                out_obj.dim_tracks = [ValueTrack.new([])]
+                continue
             if not isinstance(spec, (tuple, list)) or len(spec) != len(out_obj.shape):
                 raise ValueError(
                     f'shape_fn for {ir_node.signature} output {out_idx}: '

@@ -142,6 +142,25 @@ class ValueTracker:
             vt.sym_expr = _remap(vt.sym_expr)
         return vt
 
+    def _is_provable_constant(self, vt: ValueTrack, _visiting: Optional[set[int]] = None) -> bool:
+        """Whether `vt` is proved constant: either a root constant (`deps == []`)
+        or derived exclusively from provable constants (excluding unresolved `deps is None` defaults).
+        """
+        if not vt.is_constant or vt.deps is None:
+            return False
+        if not vt.deps:
+            return True
+        visiting = set() if _visiting is None else _visiting
+        # detect cycles in the dependency graph to avoid infinite recursion
+        # If we encounter a cycle, we cannot prove it constant, so return False immediately.
+        if vt.value_id in visiting:
+            return False
+        visiting.add(vt.value_id)
+        try:
+            return all(self._is_provable_constant(self._vtm[d], visiting) for d in vt.deps)
+        finally:
+            visiting.remove(vt.value_id)
+
     def _update_constness(self, obj: IRObject):
         # A value declared dynamic by a graph input always stays dynamic,
         # even if some code path has set it constant.
@@ -173,8 +192,10 @@ class ValueTracker:
             self._update_track_value(obj)
         if isinstance(node, IRDimops) and node.signature in CustomizedOps.kOpShapeFn:
             apply_shape_fn(CustomizedOps.kOpShapeFn[node.signature], node)
+        out_value_ids = set()
         for obj in node.oobjs():
-            node_value_ids.update(self._track_value(obj))
+            out_value_ids.update(self._track_value(obj))
+        node_value_ids.update(out_value_ids)
 
         # Collect extra value tracks from dimops,
         # and conservatively mark outputs of unregistered ops as dynamic when any input carries a dynamic track.
@@ -228,8 +249,9 @@ class ValueTracker:
             #    so the whole class is dynamic.
             # 2. Otherwise, equivalent values are equal at runtime,
             #    so a value equal to a provable constant is constant as well.
-            #    A provable constant has no dependencies:
-            #    a static graph input dim, a parameter / buffer dim, or a number in an annotation.
+            #    A provable constant is either a root constant (`deps == []`:
+            #    a static graph input dim, a parameter / buffer dim, or a number in an annotation)
+            #    or derived exclusively from provable constants.
             #    A constant with unknown dependencies (`deps is None`) is only a default and does not count.
             #    Without this, one unregistered op (whose outputs are conservatively dynamic)
             #    turns e.g. the hidden dim of the whole residual stream and the weights dynamic,
@@ -242,15 +264,17 @@ class ValueTracker:
             # both dims share one identifier, and the `x` dim is made constant by rule 2,
             # as it must equal the `table` dim unless it broadcasts as 1.
             # (A dim marked by `mark_dynamic` stays dynamic by rule 1.)
+            had_const = any(vid not in out_value_ids and self._vtm[vid].is_constant for vid in equiv_ids)
             has_dynamic_input = any(self._vtm[vid].is_dynamic_input for vid in equiv_ids)
-            has_provable_constant = any(self._vtm[vid].is_provable_constant for vid in equiv_ids)
+            has_provable_constant = any(self._is_provable_constant(self._vtm[vid]) for vid in equiv_ids)
             for vid in equiv_ids:
                 if vid == min_value_id or self._vtm[vid] is rep_one:
                     continue
                 # TODO: how we merge dependencies?
                 # current we take union (Union may be too strict)
                 if rep_one.deps is None:
-                    rep_one.deps = self._vtm[vid].deps
+                    if self._vtm[vid].deps is not None:
+                        rep_one.deps = [d for d in self._vtm[vid].deps if d not in equiv_ids]
                 elif self._vtm[vid].deps is not None:
                     # deps can still have duplicates here
                     # because merging of the rest value tracks haven't been done yet
@@ -263,6 +287,7 @@ class ValueTracker:
                         set(rep_one.deps)
                         .union(self._vtm[vid].deps)
                         .difference(self._removed_value_ids)
+                        .difference(equiv_ids)
                     )
                 rep_one.is_constant = rep_one.is_constant and self._vtm[vid].is_constant
                 if rep_one.sym_expr is None and not SymExpr.refers_to(self._vtm[vid].sym_expr, equiv_ids):
@@ -276,12 +301,25 @@ class ValueTracker:
                 if has_provable_constant and min_value_id not in self._warned_value_ids:
                     self._warned_value_ids.add(min_value_id)
                     self._warn_dynamic_input_equals_constant([node])
-            elif has_provable_constant:
+            elif has_provable_constant and not rep_one.is_constant:
                 # The dependencies of the dynamic members are dropped,
                 # otherwise `_update_constness` would make it dynamic again.
+                # when rep_one.is_constant is already True,
+                # we assume `deps` are correct, so we don't clear them here.
+                # but when rep_one.is_constant is False,
+                # but we find it is provably constant,
+                # we assume `deps` are incorrect, so we clear them here.
                 rep_one.is_constant = True
                 rep_one.deps = []
                 rep_one.sym_expr = None
+            if had_const and not rep_one.is_constant and min_value_id not in self._warned_value_ids:
+                self._warned_value_ids.add(min_value_id)
+                _logger.warning(
+                    f'A previously constant dimension/value became dynamic at:\n'
+                    f'  {node.signature}: {node.comment or "<unknown location>"}\n'
+                    'Earlier derived tracks or symbolic expressions may be stale. '
+                    'Check whether an upstream input or custom op is missing `mark_dynamic` or `data_dependent_shape=True`.'
+                )
             for vid in equiv_ids:
                 if vid != min_value_id and vid in self._objs_by_vid:
                     objs = self._objs_by_vid.pop(vid)
@@ -546,7 +584,7 @@ class ValueTracker:
                     iden = identifiers[0]
                     non_hidden_ivt[iden].append(dim_track)
                     if (expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
-                        prio = (not dim_track.is_dynamic_input, not dim_track.is_provable_constant, isinstance(expr, int))
+                        prio = (not dim_track.is_dynamic_input, not self._is_provable_constant(dim_track), isinstance(expr, int))
                         if iden not in iden_sym or prio < iden_prio[iden]:
                             iden_sym[iden] = expr
                             iden_prio[iden] = prio
