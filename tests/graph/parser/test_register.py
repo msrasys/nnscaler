@@ -115,6 +115,43 @@ def mock_branch_on_flag(x: torch.Tensor, flag: bool):
     return x if flag else torch.cat([x, x], dim=0)
 
 
+@nnscaler.register_op(
+    's -> ?',
+    shape_fn=lambda x: (x.shape[0] // 2,),
+)
+def mock_half_1d(x: torch.Tensor):
+    return x[:x.shape[0] // 2]
+
+
+@nnscaler.register_op('a, a b -> (a b)')
+def mock_merge_ab(w: torch.Tensor, x: torch.Tensor):
+    return x.reshape(-1)
+
+
+@nnscaler.register_op(
+    'b s -> b ?',
+    shape_fn=lambda x: (x.shape[0], x.shape[1] * 2),
+)
+def mock_doubler(x: torch.Tensor):
+    return torch.cat([x, x], dim=1)
+
+
+@nnscaler.register_op(
+    'b -> ?',
+    shape_fn=lambda x, cfg: (cfg['ref'].shape[0] // cfg['stride'],),
+)
+def mock_from_dict_cfg(x: torch.Tensor, cfg: dict):
+    return x.new_zeros((cfg['ref'].shape[0] // cfg['stride'],))
+
+
+@nnscaler.register_op(
+    'b -> ?',
+    shape_fn=lambda x, cfg: (x.shape[0] if cfg[0] else x.shape[0] * 2,),
+)
+def mock_branch_on_list_flag(x: torch.Tensor, cfg: list):
+    return x if cfg[0] else torch.cat([x, x], dim=0)
+
+
 class MockAGF(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, y: torch.Tensor):
@@ -464,12 +501,87 @@ def test_register_op_shape_fn():
     with tempfile.TemporaryDirectory() as tempdir, pytest.raises(ValueError, match='does not match traced value'):
         convert_model(BadMod(), {'x': torch.randn(2, 4)}, attr_savedir=tempdir, constant_folding=False)
 
-    # SymDim rejects comparisons and conversions so `if x.shape[1] == 8:` cannot silently evaluate to False.
+    # Dynamic SymDim rejects comparisons/conversions, while constant SymDim allows them.
     from nnscaler.graph.parser.register import SymDim
-    sd = SymDim(8, '#1', [])
+    from nnscaler.ir.cten import ValueTrack
+    dyn_vt = ValueTrack(is_constant=False)
+    const_vt = ValueTrack.new([])
+    sd_dyn = SymDim(8, f'#{dyn_vt.value_id}', [dyn_vt])
+    sd_const = SymDim(8, 8, [const_vt])
+    assert sd_const == 8 and sd_const > 1 and bool(sd_const) and int(sd_const) == 8
     for use in (lambda d: d == 8, lambda d: d > 1, lambda d: bool(d), lambda d: int(d)):
         with pytest.raises(TypeError, match='only supports arithmetic'):
-            use(sd)
+            use(sd_dyn)
+
+    # 1. Stale input tracks are refreshed before shape_fn and _track_dims
+    class StaleAliasMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(8))
+
+        def forward(self, dyn: torch.Tensor):
+            a = F.relu(self.w)
+            z = a + dyn
+            return z, mock_half_1d(self.w)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        g = convert_model(StaleAliasMod(), {'dyn': mark_dynamic(torch.randn(8), [0])},
+                          attr_savedir=tempdir, constant_folding=False)
+    assert not g.outputs()[1].dim_tracks[0].is_constant
+
+    # 2. iden_sym respects dynamic-input precedence regardless of input order
+    class OrderMergeMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(4))
+
+        def forward(self, x: torch.Tensor):
+            return mock_merge_ab(self.w, x)
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        g = convert_model(OrderMergeMod(), {'x': mark_dynamic(torch.randn(4, 8), [0, 1])},
+                          attr_savedir=tempdir, constant_folding=False)
+    x_in = g.inputs()[0]
+    a_id, b_id = x_in.dim_tracks[0].value_id, x_in.dim_tracks[1].value_id
+    assert g.outputs()[0].dim_tracks[0].sym_expr == ('mul', f'#{a_id}', f'#{b_id}')
+
+    # 3. Output dim from static SymDim keeps dep on input track if input later becomes dynamic
+    class LateDynamicMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, y: torch.Tensor):
+            d = mock_doubler(x)
+            z = x + y
+            return d, z
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        g = convert_model(
+            LateDynamicMod(),
+            {'x': torch.randn(2, 4), 'y': mark_dynamic(torch.randn(2, 4), [1])},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    assert not g.outputs()[0].dim_tracks[1].is_constant
+
+    # 4. Dict kwargs and non-int elements inside dynamic containers
+    class DictCfgMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, ref: torch.Tensor, stride: int):
+            return mock_from_dict_cfg(x, {'ref': ref, 'stride': stride})
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        g = convert_model(
+            DictCfgMod(),
+            {'x': torch.randn(4), 'ref': mark_dynamic(torch.randn(8), [0]), 'stride': 2},
+            attr_savedir=tempdir,
+            constant_folding=False,
+        )
+    assert not g.outputs()[0].dim_tracks[0].is_constant
+
+    class ListFlagMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, cfg: list):
+            return mock_branch_on_list_flag(x, cfg)
+
+    with tempfile.TemporaryDirectory() as tempdir, pytest.raises(TypeError, match='cannot be branched on'):
+        convert_model(ListFlagMod(), {'x': torch.randn(4), 'cfg': [True, 2]},
+                      attr_savedir=tempdir, constant_folding=False)
 
     # Dynamic whole-container list argument preserves dynamic tracking through shape_fn.
     class SizeListMod(torch.nn.Module):

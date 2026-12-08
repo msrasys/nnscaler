@@ -6,7 +6,7 @@ import logging
 from typing import Any, Optional
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
-from nnscaler.graph.parser.register import CustomizedOps
+from nnscaler.graph.parser.register import CustomizedOps, apply_shape_fn
 from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack, SymExpr
 from nnscaler.ir.operator import IRFwOperation
 
@@ -73,6 +73,9 @@ class ValueTracker:
         # representative value ids of equivalence classes already warned
         # for a dynamic input being equal to a constant
         self._warned_value_ids: set[int] = set()
+        # value_id -> tracked IRObjects currently referencing it,
+        # so equivalence merges update all existing objects across the graph immediately.
+        self._objs_by_vid: dict[int, set[IRObject]] = defaultdict(set)
         # tid of an iterator from `builtins.iter` -> the items not taken by `builtins.next` yet
         self._iter_items: dict[int, list[Any]] = {}
 
@@ -105,10 +108,12 @@ class ValueTracker:
             if isinstance(obj, IRTensor):
                 for dt in obj.dim_tracks:
                     self._add_track_value(dt)
+                    self._objs_by_vid[dt.value_id].add(obj)
                     yield dt.value_id
             else:
                 assert isinstance(obj, IRObject)
                 self._add_track_value(obj.value_track)
+                self._objs_by_vid[obj.value_track.value_id].add(obj)
                 yield obj.value_track.value_id
 
     def _update_track_value(self, obj: IRObject):
@@ -166,6 +171,8 @@ class ValueTracker:
         for node in nodes:
             for obj in node.iobjs():
                 node_value_ids.update(self._track_value(obj))
+            if isinstance(node, IRDimops) and node.signature in CustomizedOps.kOpShapeFn:
+                apply_shape_fn(CustomizedOps.kOpShapeFn[node.signature], node)
             for obj in node.oobjs():
                 node_value_ids.update(self._track_value(obj))
 
@@ -206,6 +213,7 @@ class ValueTracker:
 
         # merge equivalent value tracks together
         done_value_ids = set()
+        merged_objs: set[IRObject] = set()
         for value_id in node_value_ids:
             equiv_ids = self._equiv_value_ids[value_id]
 
@@ -275,6 +283,14 @@ class ValueTracker:
                 rep_one.is_constant = True
                 rep_one.deps = []
                 rep_one.sym_expr = None
+            for vid in equiv_ids:
+                if vid != min_value_id and vid in self._objs_by_vid:
+                    objs = self._objs_by_vid.pop(vid)
+                    self._objs_by_vid[min_value_id].update(objs)
+                    merged_objs.update(objs)
+
+        for obj in merged_objs:
+            self._update_track_value(obj)
 
         self._propagate_tracks(nodes)
 
@@ -514,8 +530,11 @@ class ValueTracker:
         non_hidden_ivt: dict[str, list[ValueTrack]] = defaultdict(list)
         # identifier -> symbolic length expression (int, '#vid', or SymExpr tuple)
         iden_sym: dict[str, Any] = {}
-        # (input_tensor, dim_idx, dim_anno, dim_track, identifiers) of each hidden input dim
-        hidden_dims: list[tuple[IRTensor, int, Any, ValueTrack, list[str]]] = []
+        # Priority key for `iden_sym` matching equivalence-class merging
+        # (is_dynamic_input > is_provable_constant > dynamic expr > other).
+        iden_prio: dict[str, tuple[bool, bool, bool]] = {}
+        # (input_tensor, dim_idx, dim_anno, identifiers) of each hidden input dim
+        hidden_dims: list[tuple[IRTensor, int, Any, list[str]]] = []
 
         for i, input_tensor in enumerate(node.inputs()):
             if not isinstance(input_tensor, IRTensor) or node.ianno(i).ignore:
@@ -525,9 +544,13 @@ class ValueTracker:
             for dim_idx, (dim, dim_track) in enumerate(zip(ianno.dims, input_tensor.dim_tracks)):
                 identifiers = [x for x in dim.identifiers if not str.isdecimal(x) and x != '?']
                 if len(identifiers) == 1 and len(dim.identifiers) == 1:
-                    # not hidden dimension
-                    non_hidden_ivt[identifiers[0]].append(dim_track)
-                    iden_sym.setdefault(identifiers[0], SymExpr.dim(input_tensor, dim_idx))
+                    iden = identifiers[0]
+                    non_hidden_ivt[iden].append(dim_track)
+                    if (expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
+                        prio = (not dim_track.is_dynamic_input, not dim_track.is_provable_constant, isinstance(expr, int))
+                        if iden not in iden_sym or prio < iden_prio[iden]:
+                            iden_sym[iden] = expr
+                            iden_prio[iden] = prio
                 elif not identifiers and len(dim.identifiers) == 1 and dim.identifiers[0] != '?':
                     # Only warn for user-registered custom ops: built-in ops (e.g. `Diag` or broadcast ops
                     # annotating a dynamic dim traced as 1 with `'1'`) deliberately place traced numbers on
@@ -540,7 +563,7 @@ class ValueTracker:
                 else:
                     for iden in identifiers:
                         hidden_ivt[iden].add(dim_track.value_id)
-                    hidden_dims.append((input_tensor, dim_idx, dim, dim_track, identifiers))
+                    hidden_dims.append((input_tensor, dim_idx, dim, identifiers))
 
         # Identifiers whose lengths are given by int arguments (see `IRDimops.align`),
         # e.g. n in `a -> a n` or h in `(h a) b -> h (a b)` with the argument `h`.
@@ -557,16 +580,20 @@ class ValueTracker:
         for vt in kwarg_ivt.values():
             self._add_track_value(vt)
         for name, v in node.kwargs.items():
-            if name not in non_hidden_ivt and name not in iden_sym:
-                sym = SymExpr.value(v)
-                if sym is not None:
-                    iden_sym[name] = sym
+            if name not in non_hidden_ivt and name not in iden_sym and (sym := SymExpr.value(v)) is not None:
+                iden_sym[name] = sym
+
+        def _sym_prod(parts) -> Any:
+            prod: Any = 1
+            for part in parts:
+                prod = SymExpr.op('mul', prod, int(part) if str.isdecimal(part) else iden_sym.get(part))
+            return prod
 
         # A hidden identifier is the input dim divided by the other identifiers of that dim,
         # e.g. a in `(h a)` is `(h * a) // h`,
         # so it also depends on them, e.g. on a dynamic argument h.
         # Otherwise `(h a) b -> h (a b)` with a static input dim takes `(a b)` as constant.
-        for input_tensor, dim_idx, dim, _, identifiers in hidden_dims:
+        for input_tensor, dim_idx, dim, identifiers in hidden_dims:
             for iden in identifiers:
                 for sibling in identifiers:
                     if sibling == iden:
@@ -580,15 +607,9 @@ class ValueTracker:
             unknowns = [x for x in identifiers if x not in iden_sym]
             if len(unknowns) == 1 and '?' not in dim.identifiers \
                 and (in_expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
-                known_prod: Any = 1
-                for part in dim.identifiers:
-                    if part == unknowns[0]:
-                        continue
-                    factor = int(part) if str.isdecimal(part) else iden_sym[part]
-                    known_prod = SymExpr.op('mul', known_prod, factor)
+                known_prod = _sym_prod(p for p in dim.identifiers if p != unknowns[0])
                 if known_prod is not None and (not isinstance(known_prod, int) or known_prod > 0):
-                    sym = SymExpr.op('floordiv', in_expr, known_prod)
-                    if sym is not None:
+                    if (sym := SymExpr.op('floordiv', in_expr, known_prod)) is not None:
                         iden_sym[unknowns[0]] = sym
 
         for iden, iden_infos in non_hidden_ivt.items():
@@ -648,10 +669,9 @@ class ValueTracker:
                             # this identifier is used together with other identifiers in the inputs,
                             # so it is just a dependency.
                             dim_track.deps = list(set(dim_track.deps or []).union(hidden_ivt[ident]))
-                            if dim_track.sym_expr is None and ident in iden_sym \
-                                    and isinstance(iden_sym[ident], (str, tuple)) \
+                            if dim_track.sym_expr is None and isinstance(expr := iden_sym.get(ident), (str, tuple)) \
                                     and any(not self._vtm[d].is_constant for d in dim_track.deps):
-                                dim_track.sym_expr = iden_sym[ident]
+                                dim_track.sym_expr = expr
                     elif dim_track.value_id not in in_ids:
                         # If `dim_track.value_id in in_ids`, the op reuses an input track for this output dim
                         # (e.g. eye(n) reuses n's track, view(2, b, 4) reuses b's track),
@@ -666,14 +686,9 @@ class ValueTracker:
                                 dim_track.deps.append(kwarg_ivt[ident].value_id)
                         dim_track.deps = list(set(dim_track.deps))
                         if dim_track.sym_expr is None and len(dim.identifiers) > 1 \
-                                and any(not self._vtm[d].is_constant for d in dim_track.deps):
-                            # Derive product sym_expr for compound output dims (e.g. `(n l)`, `(4 C)`).
-                            prod_expr: Any = 1
-                            for part in dim.identifiers:
-                                factor = int(part) if str.isdecimal(part) else iden_sym.get(part)
-                                prod_expr = SymExpr.op('mul', prod_expr, factor)
-                            if isinstance(prod_expr, (str, tuple)):
-                                dim_track.sym_expr = prod_expr
+                                and any(not self._vtm[d].is_constant for d in dim_track.deps) \
+                                and isinstance(prod_expr := _sym_prod(dim.identifiers), (str, tuple)):
+                            dim_track.sym_expr = prod_expr
 
     def _add_equiv_value(self, value_id, other_value_id):
         self._equiv_value_ids[value_id].update(self._equiv_value_ids[other_value_id])

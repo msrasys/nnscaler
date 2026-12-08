@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from functools import partial
 import inspect
 import logging
+import operator
 
 import torch
 from torch import ScriptFunction
@@ -169,14 +170,38 @@ class SymDim:
                 deps.append(dt)
         return cls(SymExpr.OPS[op](lv, rv), SymExpr.op(op, le, re), deps, track=None)
 
+    @property
+    def is_constant(self) -> bool:
+        return all(dt.is_constant for dt in self.deps)
+
     def _unsupported(self, *args: Any) -> Any:
         raise TypeError(
-            f'{self!r} is a symbolic dimension and only supports arithmetic (+, -, *, //). '
+            f'{self!r} is a dynamic symbolic dimension and only supports arithmetic (+, -, *, //). '
             f'It cannot be compared or converted (e.g. ==, <, bool(), int()) in shape_fn.'
         )
 
-    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _unsupported
-    __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
+    def _cmp(self, op_fn: Callable, other: Any) -> bool:
+        if not self.is_constant or (isinstance(other, SymDim) and not other.is_constant):
+            self._unsupported(other)
+        other_val = other.value if isinstance(other, SymDim) else other
+        return op_fn(self.value, other_val)
+
+    def _convert(self, conv: Callable) -> Any:
+        if not self.is_constant:
+            self._unsupported()
+        return conv(self.value)
+
+    def __eq__(self, other: Any) -> bool: return self._cmp(operator.eq, other)
+    def __ne__(self, other: Any) -> bool: return self._cmp(operator.ne, other)
+    def __lt__(self, other: Any) -> bool: return self._cmp(operator.lt, other)
+    def __le__(self, other: Any) -> bool: return self._cmp(operator.le, other)
+    def __gt__(self, other: Any) -> bool: return self._cmp(operator.gt, other)
+    def __ge__(self, other: Any) -> bool: return self._cmp(operator.ge, other)
+    def __bool__(self) -> bool: return self._convert(bool)
+    def __int__(self) -> int: return self._convert(int)
+    def __float__(self) -> float: return self._convert(float)
+    def __index__(self) -> int: return self._convert(int)
+    __iter__ = _unsupported
     __hash__ = object.__hash__
 
     def __pos__(self) -> 'SymDim': return self
@@ -203,15 +228,16 @@ class SymDim:
 
 
 class _ShapeTensorProxy:
-    """Lightweight tensor proxy exposing `.shape` / `.size()` / `.ndim` / `.dtype` to `shape_fn`.
+    """Lightweight tensor proxy exposing `.shape` / `.size()` / `.ndim` / `.dtype` of `SymDim`s to `shape_fn`.
 
-    Static dimensions are exposed as plain `int`s (so `shape_fn` can branch on them safely),
-    while dynamic dimensions are exposed as `SymDim`s.
+    All dimensions (both static and dynamic) are wrapped as `SymDim`s so downstream output tracks
+    retain their dependency on input tracks even if an input dim later becomes dynamic through
+    equivalence-class merging. Static `SymDim`s allow comparisons and conversions by value.
     """
 
     def __init__(self, tensor: IRTensor):
-        self.shape: Tuple[Union[int, SymDim], ...] = tuple(
-            tensor.shape[d] if tensor.dim_tracks[d].is_constant else SymDim(
+        self.shape: Tuple[SymDim, ...] = tuple(
+            SymDim(
                 tensor.shape[d],
                 SymExpr.dim(tensor, d),
                 [tensor.dim_tracks[d]],
@@ -222,7 +248,7 @@ class _ShapeTensorProxy:
         self.ndim: int = len(tensor.shape)
         self.dtype = tensor.dtype
 
-    def size(self, dim: Optional[int] = None) -> Union[Tuple[Union[int, SymDim], ...], int, SymDim]:
+    def size(self, dim: Optional[int] = None) -> Union[Tuple[SymDim, ...], SymDim]:
         return self.shape if dim is None else self.shape[dim]
 
 
@@ -251,34 +277,40 @@ class _DynamicArgProxy:
 
 def _wrap_shape_fn_arg(arg: Any, container_track: Optional[ValueTrack] = None) -> Any:
     """Wrap an operator input/kwarg for `shape_fn`:
-    - `IRTensor` -> `_ShapeTensorProxy` (static dims as `int`, dynamic dims as `SymDim`);
-    - dynamic integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`;
-    - constant integer `IRObject` -> plain `int` (matching `constant_folding=True` behavior);
-    - whole-container `IRObject` holding a `tuple`/`list` -> recursively wrapped element-wise,
-      with integer elements of a dynamic container wrapped as `SymDim`s depending on the container's track;
+    - `IRTensor` -> `_ShapeTensorProxy` (all dims wrapped as `SymDim`s; static ones allow comparisons);
+    - integer `IRObject` (excluding `bool`) -> `SymDim` preserving its `value_track`
+      (constant ones allow comparisons, matching `constant_folding=True` while preserving deps);
+    - whole-container `IRObject` holding a `tuple`/`list`/`dict` -> recursively wrapped element-wise,
+      with elements of a dynamic container wrapped as `SymDim` (for ints) or `_DynamicArgProxy` (for non-ints);
     - other dynamic `IRObject` (e.g. `bool`, `str`, `float`, `None`) -> `_DynamicArgProxy` (raises if branched on;
       note that identity checks like `is None` cannot be intercepted in Python);
     - other constant `IRObject` -> its unwrapped concrete `.value`;
-    - plain `tuple` / `list` -> recursively wrapped element-wise;
-    - other plain values (e.g. `int`, `bool`, `str`, `dict`, `None`) -> passed through unchanged.
+    - plain `tuple` / `list` / `dict` -> recursively wrapped element-wise;
+    - other plain values (e.g. `int`, `bool`, `str`, `None`) -> passed through unchanged (or wrapped when inside
+      a dynamic container).
     """
     if isinstance(arg, IRTensor):
         return _ShapeTensorProxy(arg)
     if IR.is_object(arg):
         if isinstance(arg.value, int) and not isinstance(arg.value, bool):
-            if arg.is_constant:
-                return arg.value
             return SymDim(arg.value, SymExpr.value(arg), [arg.value_track], track=arg.value_track)
         if isinstance(arg.value, (tuple, list)):
             ct = None if arg.is_constant else arg.value_track
             return type(arg.value)(_wrap_shape_fn_arg(x, ct) for x in arg.value)
+        if isinstance(arg.value, dict):
+            ct = None if arg.is_constant else arg.value_track
+            return {k: _wrap_shape_fn_arg(v, ct) for k, v in arg.value.items()}
         if not arg.is_constant:
             return _DynamicArgProxy(arg)
         return arg.value
     if isinstance(arg, (tuple, list)):
         return type(arg)(_wrap_shape_fn_arg(x, container_track) for x in arg)
-    if container_track is not None and isinstance(arg, int) and not isinstance(arg, bool):
-        return SymDim(arg, None, [container_track], track=None)
+    if isinstance(arg, dict):
+        return {k: _wrap_shape_fn_arg(v, container_track) for k, v in arg.items()}
+    if container_track is not None:
+        if isinstance(arg, int) and not isinstance(arg, bool):
+            return SymDim(arg, None, [container_track], track=None)
+        return _DynamicArgProxy(arg)
     return arg
 
 
@@ -350,9 +382,9 @@ def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
                     f'shape_fn for {ir_node.signature} output {out_idx}: '
                     f'expected {len(out_obj.shape)} dim specs, got {spec!r}'
                 )
-            # `apply_shape_fn` runs before `ValueTracker.track_nodes` on fresh frame tensors
-            # whose default `dim_tracks` have no deps/equivalences yet, so replace directly
-            # instead of merging to preserve reused input tracks and shared `SymDim` tracks.
+            # `apply_shape_fn` runs inside `ValueTracker.track_nodes` before output tracking
+            # on fresh frame tensors whose default `dim_tracks` have no deps/equivalences yet,
+            # so replace directly instead of merging to preserve reused input tracks and shared `SymDim` tracks.
             new_tracks = list(out_obj.dim_tracks)
             for dim, dim_spec in enumerate(spec):
                 vt = _resolve_track(dim_spec, out_obj.shape[dim], f'output {out_idx} dim {dim}')
