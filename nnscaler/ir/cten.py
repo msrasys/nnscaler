@@ -771,7 +771,24 @@ class SymExpr:
     and `SymDim` (in `nnscaler.graph.parser.register`), which is a handle of a length in a `shape_fn`.
     """
 
-    OPS ={'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+    OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+    PY_OPS = {'add': '+', 'sub': '-', 'mul': '*', 'floordiv': '//'}
+
+    @classmethod
+    def to_py_expr(cls, expr: Any, known_vids: Dict[int, str]) -> Optional[str]:
+        """Compile a `SymExpr` into a runtime Python expression using `known_vids` (`value_id -> expr`)."""
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return repr(expr)
+        if isinstance(expr, str) and expr.startswith('#'):
+            return known_vids.get(int(expr[1:]))
+        if isinstance(expr, tuple) and len(expr) == 3:
+            py_op = cls.PY_OPS.get(expr[0])
+            if py_op is None:
+                return None
+            l_code = cls.to_py_expr(expr[1], known_vids)
+            r_code = cls.to_py_expr(expr[2], known_vids)
+            return None if (l_code is None or r_code is None) else f'({l_code} {py_op} {r_code})'
+        return None
 
     @classmethod
     def track(cls, track: ValueTrack, value: int) -> Any:
@@ -1709,6 +1726,7 @@ class IRTensor(IRObject):
             is_grad=None,
             requires_grad=None,
             persistent=None,
+            dim_tracks=None,
     ):
         """
         Set tensor metadata
@@ -1719,6 +1737,13 @@ class IRTensor(IRObject):
             self._shape: Tuple[int, ...] = (1,) if not shape else tuple(shape)
             # reset dim tracks
             self._dim_tracks = tuple(ValueTrack() for _ in self._shape)
+        if dim_tracks is not None:
+            if not isinstance(dim_tracks, (list, tuple)):
+                raise ValueError("dim_tracks must be a list or tuple")
+            if len(dim_tracks) != len(self._shape):
+                raise ValueError("dim_tracks length must be equal to shape length")
+            # None means starting a new dim track
+            self._dim_tracks = tuple(v if v is not None else ValueTrack() for v in dim_tracks)
         if name is not None or self.name is None:
             self.name = name
         if dtype is not None:
@@ -1833,12 +1858,7 @@ class IRTensor(IRObject):
         """
         Set the unique id of each dimension
         """
-        if not isinstance(val, (list, tuple)):
-            raise ValueError("dim_tracks must be a list or tuple")
-        if len(val) != len(self._shape):
-            raise ValueError("dim_tracks length must be equal to shape length")
-        # None means starting a new dim track
-        self._dim_tracks = tuple(v if v is not None else ValueTrack() for v in val)
+        self._update(dim_tracks=val)
 
     def set_dim_track(self, dim: int, track: ValueTrack):
         """
@@ -1848,7 +1868,7 @@ class IRTensor(IRObject):
             raise IndexError("dim out of range")
         dim_tracks = list(self._dim_tracks)
         dim_tracks[dim] = track
-        self._dim_tracks = tuple(dim_tracks)
+        self.dim_tracks = tuple(dim_tracks)
 
     def dim_constant(self, dim: int) -> bool:
         """

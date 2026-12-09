@@ -7,11 +7,11 @@ import logging
 
 import torch
 
-from nnscaler.ir.cten import IRCell, IRTensor, IRObject, IRExpr
+from nnscaler.ir.cten import IR, IRCell, IRTensor, IRObject, IRExpr, SymExpr
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
-from nnscaler.ir.adapter.prim import CommPrim
+from nnscaler.ir.adapter.prim import CommPrim, ShapeCommPrim, dynamic_shape_template
 
 from nnscaler.graph.segment import IRSegment
 
@@ -19,8 +19,68 @@ from nnscaler.codegen.frontend_mapping import Sign2EmitRule
 from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
 
 from nnscaler.flags import CompileFlag
+from nnscaler.utils import first_or
 
 _logger = logging.getLogger(__name__)
+
+
+def collect_known_vids(var_name: str, obj: Any, known_vids: Dict[int, str]) -> None:
+    """Populate `known_vids[value_id] -> runtime Python expression` from a live object."""
+    if isinstance(obj, IRTensor):
+        if obj.is_scalar_tensor():
+            return
+        for d, dt in enumerate(obj.dim_tracks):
+            if dt.is_constant or dt.value_id in known_vids:
+                continue
+            if isinstance(obj, IRSubTensor):
+                if obj.shape[d] <= 0 or obj.parent.shape[d] % obj.shape[d] != 0:
+                    # Skip this dimension if the shape is not positive or not divisible by the parent shape
+                    # which means we will need a runtime shape sync.
+                    continue
+                scale = obj.parent.shape[d] // obj.shape[d]
+            else:
+                scale = 1
+            known_vids[dt.value_id] = f'{var_name}.shape[{d}]' if scale == 1 else f'({var_name}.shape[{d}] * {scale})'
+        return
+    if IR.is_object(obj):
+        if isinstance(obj.value, int) and not isinstance(obj.value, bool):
+            if not obj.value_track.is_constant:
+                known_vids.setdefault(obj.value_track.value_id, var_name)
+            return
+        obj = obj.value
+
+    if isinstance(obj, (tuple, list)):
+        for i, elem in enumerate(obj):
+            collect_known_vids(f'{var_name}[{i}]', elem, known_vids)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, (str, int, float)):
+                collect_known_vids(f'{var_name}[{k!r}]', v, known_vids)
+
+
+def resolve_prim_shape_expr(prim: ShapeCommPrim, known_vids: Dict[int, str]) -> Optional[str]:
+    """Resolve the runtime `shape` expression for a dynamic `SHAPE_COMM_PRIMS` from `known_vids`."""
+    ref_t = first_or(prim.inputs() + prim.outputs(), lambda t: isinstance(t, IRSubTensor))
+    if ref_t is None:
+        return None
+    if ref_t.is_scalar_tensor():
+        return '()'
+    dim_exprs: List[str] = []
+    for d, prim_len in enumerate(prim.kwargs['shape']):
+        dt = ref_t.dim_tracks[d]
+        if dt.is_constant:
+            dim_exprs.append(repr(prim_len))
+            continue
+        full_expr = known_vids.get(dt.value_id)
+        if full_expr is None and dt.sym_expr is not None:
+            full_expr = SymExpr.to_py_expr(dt.sym_expr, known_vids)
+        # Fall back to runtime shape sync if the dim cannot be expressed, was traced as 0
+        # (e.g. empty tensor where shard ratio `0 / 0` is indeterminate), or has a non-integer ratio.
+        if full_expr is None or prim_len <= 0 or ref_t.parent.shape[d] % prim_len != 0:
+            return None
+        ratio = ref_t.parent.shape[d] // prim_len
+        dim_exprs.append(full_expr if ratio == 1 else f'({full_expr} // {ratio})')
+    return f'({dim_exprs[0]},)' if len(dim_exprs) == 1 else f'({", ".join(dim_exprs)})'
 
 
 class IRValue:
@@ -354,8 +414,13 @@ class FuncEmission(CodeEmission):
 
         return codes
 
+    @staticmethod
+    def shape_arg_name(prim_idx: int) -> str:
+        return f'_shape_{prim_idx}'
+
     def emit_adapter(self, node: IRAdapter, prefix_attr: Optional[str] = None,
-                     async_op: bool = False, autograd_extra_args: Optional[List[str]] = None) -> List[str]:
+                     async_op: bool = False, autograd_extra_args: Optional[List[str]] = None,
+                     use_shape_args: bool = False) -> List[str]:
         """
         Emit the statment of the adapter call
 
@@ -369,6 +434,8 @@ class FuncEmission(CodeEmission):
             async_op (bool): whether to enable async communication
             autograd_extra_args (List[str] | None): extra leading arguments of the `.apply(...)` call
                 of an autograd adapter (see `AutogradAdapterCodeGen.gen`).
+            use_shape_args (bool): if True, reference `_shape_0`, `_shape_1`, ... parameters for dynamic
+                shape-requiring CommPrims; otherwise emit the `(None | int, ...)` template directly.
         """
         codes = []
         assert len(node.device) == 1, f"Expected adapter to be dispatched:\n{node.extra_repr()}"
@@ -384,7 +451,7 @@ class FuncEmission(CodeEmission):
         # buffer before the data arrives and return a new tensor that no longer
         # maps to the registered handle, so later waits would be silent no-ops.
         pending = set()
-        for prim in prims:
+        for prim_idx, prim in enumerate(prims):
             if async_op:
                 for inp in prim.inputs():
                     if inp.tid not in pending:
@@ -399,6 +466,11 @@ class FuncEmission(CodeEmission):
             if is_autograd_adapter and autograd_extra_args:
                 itensors = ', '.join(autograd_extra_args + [itensors])
             prim_kwargs = dict(prim.kwargs)
+            if not is_autograd_adapter and (tmpl := dynamic_shape_template(prim)) is not None:
+                # `tmpl is not None` means that the shape of this prim is dynamic.
+                # Use `tmpl` (runtime shape sync) when `use_shape_args` is False.
+                # `is_autograd_adapter` handles dynamic shapes in `AutogradAdapterCodeGen.emit_prim`.
+                prim_kwargs['shape'] = self.shape_arg_name(prim_idx) if use_shape_args else tmpl
             if async_op and isinstance(prim, CommPrim):
                 prim_kwargs['async_op'] = True
                 pending.update(out.tid for out in prim.outputs() if isinstance(out, IRTensor))

@@ -327,6 +327,7 @@ class IRFullTensor(IRTensor):
             requires_grad=None,
             persistent=None,
             is_loss=None,
+            dim_tracks=None,
     ):
         super()._update(
             shape=shape,
@@ -336,6 +337,7 @@ class IRFullTensor(IRTensor):
             is_grad=is_grad,
             requires_grad=requires_grad,
             persistent=persistent,
+            dim_tracks=dim_tracks,
         )
 
         # reset grad
@@ -354,6 +356,7 @@ class IRFullTensor(IRTensor):
                 is_attr=self._is_attr,
                 dtype=self._dtype,
                 is_loss=self._is_loss,
+                dim_tracks=self._dim_tracks,
             )
         return self
 
