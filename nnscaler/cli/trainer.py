@@ -11,6 +11,7 @@ import copy
 import warnings
 import shutil
 import logging
+import re
 import time
 
 import torch
@@ -151,6 +152,27 @@ def check_param_init(model: torch.nn.Module, *, npb_only: bool = False) -> None:
 
     if mismatches:
         raise RuntimeError("Parameter initialization differs across ranks: " + "; ".join(mismatches))
+
+
+def _checkpoint_model_identity(config):
+    """Compare VL wrapper settings across ranks with separate local staging directories."""
+    model_type = config.get('type') if isinstance(config, dict) else None
+    vl_wrappers = ('VLWrapperModel', 'VLPipelineWrapperModel')
+    if not isinstance(model_type, str) or model_type.rsplit('.', 1)[-1] not in vl_wrappers:
+        return config
+
+    args = config.get('args')
+    model_args = args.get('model_args') if isinstance(args, dict) else None
+    path = model_args.get('vision_encoder_path') if isinstance(model_args, dict) else None
+    if not isinstance(path, str) or not path.startswith('/') or '..' in path.split('/'):
+        return config
+    # VL jobs copy the same named checkpoint into a mktemp -d tmp.XXXXXX
+    # directory per node. Preserve the mount root and complete artifact path.
+    normalized = re.sub(r'/tmp\.[A-Za-z0-9]{6}/vision-checkpoints/(?=[^/])',
+                        '/tmp.XXXXXX/vision-checkpoints/', path, count=1)
+    if normalized == path:
+        return config
+    return {**config, 'args': {**args, 'model_args': {**model_args, 'vision_encoder_path': normalized}}}
 
 
 @dataclass
@@ -419,7 +441,10 @@ class Trainer:
             # NOTE: train_args can be different in different ranks
             # for example, profiling related args can be different,
             # so we don't want to enforce them to be the same across ranks.
-            if state_dicts[i]['train_args']['model'] != state_dicts[0]['train_args']['model']:
+            model_config = state_dicts[i]['train_args']['model']
+            reference_config = state_dicts[0]['train_args']['model']
+            if (model_config != reference_config
+                    and _checkpoint_model_identity(model_config) != _checkpoint_model_identity(reference_config)):
                 raise ValueError(f"model config in {checkpoint_files[i]} is different from {checkpoint_files[0]}")
             if state_dicts[i].get('lr_scheduler', None) != state_dicts[0].get('lr_scheduler', None):
                 raise ValueError(f"lr_scheduler state in {checkpoint_files[i]} is different from {checkpoint_files[0]}")
