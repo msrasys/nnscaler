@@ -281,15 +281,21 @@ class ConcreteTracer(TracerBase):
             target_to_run = method_execution_target if method_execution_target is not None else target
             kind_to_run = 'call_function' if method_execution_target is not None else kind
 
+            def run_target():
+                leaf = self.autowrap_leaf_function.get(node_target)
+                if leaf is None and kind == 'call_method' and args_unwrapped and isinstance(target, str):
+                    leaf = self.autowrap_leaf_function.get(wrap_utils.unwrap(getattr(type(args_unwrapped[0]), target, None)))
+                if (fake_result is EmptyResult and leaf is not None and leaf.fake_fn_on_cpu
+                        and self.strategy.main_device == 'cpu' and target_to_run is leaf.replacement):
+                    return self.strategy.run_cpu_fake(target_to_run, args_unwrapped, kwargs_unwrapped,
+                                                      cacheable=leaf.fake_fn_cacheable)
+                return self.strategy.run_target(kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result)
+
             if self.need_revert(target_to_run) or wrap_utils.is_autograd_apply(target_to_run):
                 with self.patcher.revert():
-                    value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                        kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                    )
+                    value_unwrapped, args_run, kwargs_run = run_target()
             else:
-                value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                    kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                )
+                value_unwrapped, args_run, kwargs_run = run_target()
 
             # because setitem is an inplace operation and will not return the obj, so here is a workaound to record node result
             node_result = args_run[0] if kind == "call_function" and target == orig_func.setitem else value_unwrapped
@@ -811,6 +817,7 @@ class ConcreteTracer(TracerBase):
                     self.create_node('output', 'output', (self.create_arg(results),),
                                      {}, type_expr=fn.__annotations__.get('return', None), node_result=node_result)
         finally:
+            self.strategy.clear_fake_cache()
             _retain_weight_consistency(self.root)
             # clean up caches
             for func in self.cached_function:

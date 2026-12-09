@@ -144,6 +144,9 @@ class CustomizedOps:
     # signature -> fake runtime function
     # TODO: autograd function cannot have fake runtime function now
     kOpFakeRuntime: Dict[str, Optional[Callable]] = {}
+    # CPU-safe shape/metadata fakes and the subset whose outputs can be reused.
+    kOpFakeRuntimeCPU: Dict[str, bool] = {}
+    kOpFakeRuntimeCacheable: Dict[str, bool] = {}
     # signature -> runtime function implementation code
     kOpCodeDef: Dict[str, str] = {}
     # signature -> special emit function, will not store if emit_fn is None
@@ -179,7 +182,9 @@ class CustomizedOps:
         *,
         emit_fn: Optional[EmitFn] = None,
         input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = None,
-        fake_fn: Optional[Callable] = None
+        fake_fn: Optional[Callable] = None,
+        fake_fn_on_cpu: bool = False,
+        fake_fn_cacheable: bool = False,
     ) -> None:
         """Register an operator
 
@@ -209,14 +214,26 @@ class CustomizedOps:
         assert signature not in CustomizedOps.kOpMap, f"function {signature} is already registered"
         if emit_fn is not None:
             accepts_emit_context(emit_fn)  # validate the signature before touching the registries
+        _validate_fake_options(fake_fn, fake_fn_on_cpu, fake_fn_cacheable)
         CustomizedOps.kOpMap[signature] = op_create_fn
         CustomizedOps.kOpRuntime[signature] = runtime_fn
         CustomizedOps.kOpFakeRuntime[signature] = fake_fn
+        CustomizedOps.kOpFakeRuntimeCPU[signature] = fake_fn_on_cpu
+        CustomizedOps.kOpFakeRuntimeCacheable[signature] = fake_fn_cacheable
         CustomizedOps.kOpCodeDef[signature] = code
         if emit_fn is not None:
             CustomizedOps.kOpEmit[signature] = emit_fn
         if input_gen_fn is not None:
             CustomizedOps.kOpInputGen[signature] = input_gen_fn
+
+
+def _validate_fake_options(fake_fn, on_cpu, cacheable):
+    if type(on_cpu) is not bool or type(cacheable) is not bool:
+        raise TypeError('fake_fn_on_cpu and fake_fn_cacheable must be bool')
+    if on_cpu and fake_fn is None:
+        raise ValueError('fake_fn_on_cpu requires fake_fn')
+    if cacheable and not on_cpu:
+        raise ValueError('fake_fn_cacheable requires fake_fn_on_cpu')
 
 
 def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
@@ -226,6 +243,8 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
                 transform_rules: Tuple[TransformRule] = None,
                 input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = None,
                 fake_fn: Optional[Callable] = None,
+                fake_fn_on_cpu: bool = False,
+                fake_fn_cacheable: bool = False,
     ) -> Callable:
     """
     Register a function with IRDimops annotations.
@@ -302,6 +321,11 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             which may cause errors if runtime_fn contains operations
             that cannot run during tracing (e.g., distributed communication ops).
             Default: None.
+
+        fake_fn_on_cpu: Execute the fake using CPU inputs for CPU/offload tracing. The runtime operator
+            is unchanged. The fake must support CPU inputs and reproduce runtime output metadata.
+        fake_fn_cacheable: In reuse_cache tracing the CPU fake may reuse outputs for the same input
+            metadata. Opt in only for pure metadata-only fakes with fresh, immutable tensor outputs.
 
     Returns:
         fn (Callable): the runtime function
@@ -423,7 +447,9 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             fsig, udfop, code, fn,
             emit_fn=emit_fn,
             input_gen_fn=input_gen_fn,
-            fake_fn=fake_fn
+            fake_fn=fake_fn,
+            fake_fn_on_cpu=fake_fn_on_cpu,
+            fake_fn_cacheable=fake_fn_cacheable,
         )
         return fn
 
@@ -510,6 +536,8 @@ def update_op(
     emit_fn: Optional[EmitFn] = no_change,
     input_gen_fn: Callable[[IRFwOperation], List[torch.Tensor]] = no_change,
     fake_fn: Optional[Callable] = no_change,
+    fake_fn_on_cpu: bool = no_change,
+    fake_fn_cacheable: bool = no_change,
 ) -> Callable:
     """Update metadata for an operator already recognized by tracing or parsing.
 
@@ -605,6 +633,20 @@ def update_op(
             "A custom operator's op_create_fn cannot be deleted."
         )
 
+    # Validate all aliases before modifying any registry. Replacing a fake
+    # requires a fresh declaration of placement/purity for the new callable.
+    fake_options = {}
+    for alias in signatures:
+        old = CustomizedOps.kOpFakeRuntime.get(alias)
+        active = old if fake_fn is no_change else fake_fn
+        unchanged = active is old
+        on_cpu = ((unchanged and CustomizedOps.kOpFakeRuntimeCPU.get(alias, False))
+                  if fake_fn_on_cpu is no_change else fake_fn_on_cpu)
+        cacheable = ((unchanged and on_cpu and CustomizedOps.kOpFakeRuntimeCacheable.get(alias, False))
+                     if fake_fn_cacheable is no_change else fake_fn_cacheable)
+        _validate_fake_options(active, on_cpu, cacheable)
+        fake_options[alias] = on_cpu, cacheable
+
     for alias in signatures:
         try:
             CustomizedOps.kOpRuntime[alias] = load_type(alias)
@@ -623,6 +665,7 @@ def update_op(
             else:
                 CustomizedOps.kOpCodeDef[alias] = code
 
+        CustomizedOps.kOpFakeRuntimeCPU[alias], CustomizedOps.kOpFakeRuntimeCacheable[alias] = fake_options[alias]
         if fake_fn is not no_change:
             if fake_fn is None:
                 CustomizedOps.kOpFakeRuntime.pop(alias, None)

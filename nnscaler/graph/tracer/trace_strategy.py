@@ -2,14 +2,18 @@
 #  Licensed under the MIT License.
 
 import builtins
+import struct
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Tuple, Dict, Callable, Type
 
 import torch
 from torch.fx.node import Target
 from torch.overrides import TorchFunctionMode, is_tensor_method_or_property
 
-from . import pytree_utils, metadata, wrap_utils
+from nnscaler.flags import CompileFlag
+from nnscaler.utils import get_dynamic
+from . import pytree_utils, metadata, wrap_utils, orig_func
 from .metadata import EmptyResult
 from .operator_patcher import OperatorPatcherContext
 
@@ -216,6 +220,11 @@ class BaseTraceStrategy:
 
     @classmethod
     def _redirect_devices(cls, device: str) -> '_DeviceRedirect':
+        # On the runtime device, run the real callable as-is. Even a mode that
+        # does not change shapes is visible to Dynamo inside registered ops.
+        # CPU/meta traces still substitute their execution device for CUDA.
+        if device == 'cuda':
+            return nullcontext()
         return _DeviceRedirect(device, cls._is_mapped_device, cls._DEVICE_METHODS)
 
     def run_placeholder(self, target: Target, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
@@ -249,6 +258,13 @@ class BaseTraceStrategy:
         args, kwargs = self._place_tensors_to(args, kwargs, device=device)
         with self._redirect_devices(device):
             return self.tracer.fetch_attr(target)(*args, **kwargs), args, kwargs
+
+    def clear_fake_cache(self):
+        """Drop any reusable fake outputs when this trace finishes."""
+
+    def run_cpu_fake(self, target, args, kwargs, *, cacheable=False):
+        """Use a declared CPU fake without transferring the inputs to CUDA."""
+        return self._run_call_function_on(target, args, kwargs, device='cpu')
 
     def run_call_function(self, target: Target, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
         return self._run_call_function_on(target, args, kwargs, device=self.main_device)
@@ -435,6 +451,35 @@ class CudaRunCpuOffloadStrategy(BaseTraceStrategy):
             return self._run_call_module_on(target, args, kwargs, device='cpu')
 
 
+def _fake_input_key(value):
+    """Cache only metadata and scalar/container types with an unambiguous key."""
+    if isinstance(value, torch.Tensor):
+        if value.layout != torch.strided or value.is_quantized:
+            raise TypeError
+        return (orig_func.type(value), value.device, value.dtype, orig_func.tuple(value.shape), orig_func.tuple(value.stride()),
+                value.storage_offset(), value.requires_grad, value.is_conj(), value.is_neg(),
+                frozenset(get_dynamic(value)))
+    if orig_func.type(value) in (orig_func.tuple, orig_func.list, torch.Size):
+        return orig_func.type(value), orig_func.tuple(_fake_input_key(v) for v in value)
+    if orig_func.type(value) is orig_func.dict:
+        return orig_func.dict, orig_func.tuple((_fake_input_key(k), _fake_input_key(v)) for k, v in value.items())
+    if orig_func.type(value) is orig_func.float:
+        return orig_func.float, struct.pack('!d', value)
+    if value is None or orig_func.type(value) in (orig_func.bool, orig_func.int, str, torch.dtype, torch.device):
+        return orig_func.type(value), value
+    raise TypeError
+
+
+def _fake_output_state(result):
+    if orig_func.type(result) is orig_func.tuple:
+        children = orig_func.tuple(_fake_output_state(child) for child in result)
+        return children if all(child is not None for child in children) else None
+    if (not isinstance(result, torch.Tensor) or result.layout != torch.strided or result.is_quantized
+            or result.device.type != 'cpu' or result.grad_fn is not None or torch.is_inference(result)):
+        return None
+    return result._version, _fake_input_key(result)
+
+
 class ReuseCacheStrategy(CudaRunCpuOffloadStrategy):
     """
     In this strategy, the result of a node will be cached, and next time the same op with same input
@@ -454,10 +499,44 @@ class ReuseCacheStrategy(CudaRunCpuOffloadStrategy):
         super().__init__(tracer)
         self.cache: Dict[str, Any] = {}
         self.cache_size = 0
+        self._cpu_fake_cache = {}
 
         # some ops don't use gpu, so directly run them on cpu and don't cache them
         # TODO: add functions to optimize the cache memory cost.
         self.force_cpu_ops = []
+
+    def clear_fake_cache(self):
+        self._cpu_fake_cache.clear()
+
+    def run_cpu_fake(self, target, args, kwargs, *, cacheable=False):
+        if not (cacheable and CompileFlag.cache_cpu_fake_outputs) or torch.is_inference_mode_enabled():
+            return super().run_cpu_fake(target, args, kwargs)
+        args, kwargs = self._place_tensors_to(args, kwargs, device='cpu')
+        try:
+            if torch.__version__ >= (2, 4, 0):
+                autocast = torch.is_autocast_enabled('cpu'), torch.get_autocast_dtype('cpu')
+            else:
+                autocast = torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
+            key = (target, _fake_input_key(args), _fake_input_key(kwargs), torch.is_grad_enabled(),
+                   torch.get_default_dtype(), autocast)
+        except TypeError:
+            # Arbitrary Python objects and tensor layouts may carry extra state.
+            return super().run_cpu_fake(target, args, kwargs)
+        entry = self._cpu_fake_cache.get(key)
+        if entry is not None:
+            output, state = entry
+            if _fake_output_state(output) == state:
+                # Update the proxies using this call's arguments, never the older inputs.
+                return output, args, kwargs
+            del self._cpu_fake_cache[key]
+        output, args, kwargs = super().run_cpu_fake(target, args, kwargs)
+        state = _fake_output_state(output)
+        if state is not None:
+            inputs = {v.untyped_storage().data_ptr() for v in pytree_utils.tree_flatten((args, kwargs))[0]
+                      if isinstance(v, torch.Tensor)}
+            if all(v.untyped_storage().data_ptr() not in inputs for v in pytree_utils.tree_flatten(output)[0]):
+                self._cpu_fake_cache[key] = output, state
+        return output, args, kwargs
 
     def force_cpu_run(self, kind, target):
         if kind == 'call_function':
