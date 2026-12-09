@@ -14,7 +14,9 @@ from nnscaler import (
     deduped_state_dict,
     load_from_rank_state_dicts,
     load_merged_state_dict,
+    load_sharded_state_dict,
     merge_state_dicts,
+    trimmed_broadcast_merged_state_dict,
     parallelize,
 )
 from nnscaler.flags import RuntimeFlag
@@ -160,6 +162,19 @@ def test_non_parallel_optimizer_order_in_rank_checkpoints(tmp_path, monkeypatch)
         assert_equal(source_opt.state[source.right], target_opt.state[target.right])
         target_opt.state.clear()
         load_from_rank_state_dicts(target, [model_state], target_opt, [old], device='cpu')
+        assert_equal(source_opt.state[source.left], target_opt.state[target.left])
+        assert_equal(source_opt.state[source.right], target_opt.state[target.right])
+
+        # Trimmed merged files also pass through the checked sharded loader.
+        full_model, full_opt = merge_state_dicts([model_state], [old])
+        def gather_one(value, dest, **kwargs):
+            dest[0] = value
+
+        target_opt.state.clear()
+        with patch('torch.distributed.gather_object', side_effect=gather_one):
+            local_model, local_opt = trimmed_broadcast_merged_state_dict(
+                target, full_model, target_opt, full_opt, device='cpu')
+        load_sharded_state_dict(target, local_model, target_opt, local_opt, device='cpu')
         assert_equal(source_opt.state[source.left], target_opt.state[target.left])
         assert_equal(source_opt.state[source.right], target_opt.state[target.right])
 

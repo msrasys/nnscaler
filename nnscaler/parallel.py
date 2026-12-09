@@ -4158,6 +4158,10 @@ def trimmed_broadcast_merged_state_dict(
         prefix = module_path + '.' if module_path else ''
         if isinstance(m, ParallelModule):
             m._add_extra_state(ret[0], prefix)
+    if ret[1] is not None and optimizer._non_parallel_param_names:
+        # The trusted merged-to-sharded conversion produced destination slots.
+        # Ordinary rank-file readers still validate the identity saved by the source.
+        ret[1][_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
     return ret
 
 
