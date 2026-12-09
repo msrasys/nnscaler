@@ -27,6 +27,19 @@ def store(device='cpu', **kwargs):
         dict(max_cpu_bytes=64*1024**2, min_tensor_bytes=0, host_reserve_bytes=0), **kwargs)), device=device)
 
 
+@pytest.mark.parametrize(('limit', 'expected'), [(127, 'above_maximum_storage_size'), (128, None), (0, None)])
+def test_upper_limit_charges_backing_storage_for_small_views(limit, expected):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    device = torch.device('cuda:0')
+    storage_view = torch.empty(128, device='meta', dtype=torch.uint8)[:8]
+    view = FakeTensor(FakeTensorMode(), storage_view, device)
+    classifier = SimpleNamespace(device=device,
+                                 config=CPUOffloadConfig(min_tensor_bytes=1, max_storage_to_tensor_ratio=0,
+                                                         max_offload_storage_bytes=limit),
+                                 pool=SimpleNamespace(allocation_charge=lambda n: n))
+    assert ActivationStore.residency_reason(classifier, view) == expected
+
+
 @pytest.mark.parametrize('view_fn', [torch.conj, torch._neg_view])
 def test_excluded_weight_view_preserves_backward_value(view_fn):
     weight = torch.tensor([1 + 2j, 3 + 4j])

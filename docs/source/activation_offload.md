@@ -24,6 +24,8 @@ Apply the module selector before partitioning. It accepts classes, unique short 
 
 Pipeline prefetch uses the rank's actual forward and backward schedule. `pipeline_prefetch_steps` sets the lookahead in local computation actions. `max_prefetch_bytes` limits speculative restores. Backward loads a value on demand if it was not prefetched. `copy_chunk_bytes` limits the size of each DMA submission. The optional `dma_native` backend batches submissions in a CUDA C++ extension and requires a CUDA build toolchain. Both directions use PyTorch DMA by default.
 
+Set `max_offload_storage_bytes` to admit only backing storages at or below a byte limit. The default of zero allows any size. A small view into a large allocation is charged at the size of the whole storage. `min_tensor_bytes` applies to the logical tensor.
+
 The pool counters distinguish H2D submission from device readiness. `schedule_prefetch_bytes` counts bytes actually restored by a scope prefetch request. Its subset `schedule_lookahead_bytes` counts submissions for which the pipeline cursor had at least one local compute action of lead. `demand_load_bytes` counts H2D issued directly by unpack. Other prefetches, including refills during the current backward, also contribute to `h2d_bytes`. These byte counts exclude GPU-resident reuse. Use CUDA events on the consumer stream to measure how long it waits for completion.
 
 D2H throttling checks the outstanding queue at the start of each commit batch, before submitting its ready groups. A single batch can take outstanding work above `max_inflight_bytes`. `peak_queued_d2h_bytes` records the resulting high-water mark, and `commit_batch_bytes` can subdivide large forward submissions.

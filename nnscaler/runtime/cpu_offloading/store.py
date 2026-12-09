@@ -525,6 +525,8 @@ class ActivationStore:
             return 'unsupported_view_or_version'
         if not size or tensor_size < self.config.min_tensor_bytes:
             return 'below_minimum_size'
+        if self.config.max_offload_storage_bytes and size > self.config.max_offload_storage_bytes:
+            return 'above_maximum_storage_size'
         if self.config.max_storage_to_tensor_ratio and size > self.config.max_storage_to_tensor_ratio * tensor_size:
             return 'disproportionate_storage'
         # A storage that can never fit need not enter dedup/version-tracker
