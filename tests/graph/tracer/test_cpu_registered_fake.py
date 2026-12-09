@@ -90,3 +90,27 @@ def test_mutated_fake_outputs_are_not_served_again(mutation):
     assert first[0] is not second[0]
     assert second[0].shape == x.shape and not second[0].requires_grad
     assert second[0].count_nonzero() == 0
+
+
+def test_updating_registered_fake_requires_explicit_purity_for_replacement(monkeypatch):
+    from nnscaler import update_op
+    from nnscaler.graph.parser.converter import _customized_leaf_functions
+    from nnscaler.graph.parser.register import CustomizedOps
+
+    signature = f'{__name__}._runtime_multiply'
+    for mapping in (CustomizedOps.kOpFakeRuntime, CustomizedOps.kOpFakeRuntimeCPU,
+                    CustomizedOps.kOpFakeRuntimeCacheable):
+        monkeypatch.setitem(mapping, signature, mapping[signature])
+    with pytest.raises(ValueError, match='requires fake_fn_on_cpu'):
+        update_op(_runtime_multiply, fake_fn_on_cpu=False, fake_fn_cacheable=True)
+    assert _customized_leaf_functions()[_runtime_multiply].fake_fn_cacheable
+
+    update_op(_runtime_multiply, fake_fn=lambda x, weight: x)
+    leaf = _customized_leaf_functions()[_runtime_multiply]
+    assert not leaf.fake_fn_on_cpu and not leaf.fake_fn_cacheable
+    update_op(_runtime_multiply, fake_fn_on_cpu=True)
+    leaf = _customized_leaf_functions()[_runtime_multiply]
+    assert leaf.fake_fn_on_cpu and not leaf.fake_fn_cacheable
+    update_op(_runtime_multiply, fake_fn=None)
+    with pytest.raises(ValueError, match='requires fake_fn'):
+        update_op(_runtime_multiply, fake_fn_on_cpu=True)

@@ -579,7 +579,7 @@ class ModuleRecomputeResult:
 
 def apply_module_recompute(
     graph: IRGraph,
-    module_types: type[torch.nn.Module] | Iterable[type[torch.nn.Module]],
+    module_types: Union[type[torch.nn.Module], Iterable[type[torch.nn.Module]]],
     *,
     op_plans: Optional[Iterable[OpPlan]] = None,
 ) -> ModuleRecomputeResult:

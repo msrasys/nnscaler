@@ -383,6 +383,9 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
             args = inspect.signature(fn)
             arg_names = list(args.parameters.keys())
 
+        arg_defaults = {name: parameter.default for name, parameter in args.parameters.items()
+                        if parameter.default is not inspect.Parameter.empty}
+
         # step 2. get customized op code
         def get_source_code(fn: Callable) -> str:
             if is_autograd_apply(fn):
@@ -424,6 +427,8 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
                 for idx in range(len(args), ninputs):
                     if arg_names[idx] in kwargs:
                         args.append(kwargs.pop(arg_names[idx]))
+                    elif arg_names[idx] in arg_defaults:
+                        args.append(arg_defaults[arg_names[idx]])
                     else:
                         raise ValueError(f"calling function {signature} should include at least {ninputs} *args")
             tensors = args[:ninputs]
@@ -581,6 +586,9 @@ def update_op(
         emit_fn: Optional code emission override.
         input_gen_fn: Optional profiler input generator override.
         fake_fn: Optional tracing-only runtime replacement.
+        fake_fn_on_cpu: Permit the replacement to execute on CPU inputs during CPU/offload tracing.
+        fake_fn_cacheable: Permit trace-local reuse of immutable, metadata-only CPU fake outputs.
+            Replacing or removing a fake clears its previous placement/cache options unless redeclared.
 
     Returns:
         The callable originally passed as ``runtime_fn``.
