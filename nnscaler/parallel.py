@@ -266,8 +266,9 @@ class ComputeConfig:
 
     # Parameter initialization settings
     param_init_strategy: str = ParamInitStrategy.FILE
-    # the seed used for parameter initialization
-    param_init_seed: int = 1234
+    # FILE constructs the model once using the caller's RNG. FULL and SHARD
+    # replay initialization on multiple ranks and default to a shared seed.
+    param_init_seed: Optional[int] = None
 
     def __post_init__(self):
         strategies = (ParamInitStrategy.FILE, ParamInitStrategy.FULL, ParamInitStrategy.SHARD)
@@ -279,7 +280,10 @@ class ComputeConfig:
                 "trace_strategy='meta' requires param_init_strategy='shard': the model is not materialized "
                 "at compile time, so there are no weights to save for 'file' or 'full'."
             )
-        if type(self.param_init_seed) is not int or not 0 <= self.param_init_seed < 2 ** 32:
+        if self.param_init_seed is None:
+            if self.param_init_strategy != ParamInitStrategy.FILE:
+                super().__setattr__('param_init_seed', 1234)
+        elif type(self.param_init_seed) is not int or not 0 <= self.param_init_seed < 2 ** 32:
             raise ValueError("param_init_seed must be an integer in [0, 2**32).")
         if self.plan_ngpus <= 0:
             raise ValueError(f"plan_ngpus {self.plan_ngpus} must be > 0")
