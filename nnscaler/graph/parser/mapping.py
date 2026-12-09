@@ -265,6 +265,7 @@ class SignFx2Op:
         __rtemplate('multiref'): function.MultiRef,
         __rtemplate('accum'): function.Accum,
         __rtemplate('setitem'): function.SetItem,
+        __rtemplate('dict_update'): function.DictUpdate,
 
         # #einops
         # __einopsize('apply_for_scriptable_torch'): function.ScriptEinOps,

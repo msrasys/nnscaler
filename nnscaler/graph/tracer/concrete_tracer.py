@@ -283,8 +283,13 @@ class ConcreteTracer(TracerBase):
 
             def run_target():
                 leaf = self.autowrap_leaf_function.get(node_target)
-                if leaf is None and kind == 'call_method' and args_unwrapped and isinstance(target, str):
-                    leaf = self.autowrap_leaf_function.get(wrap_utils.unwrap(getattr(type(args_unwrapped[0]), target, None)))
+                if leaf is None and kind == 'call_method' and args_unwrapped:
+                    # A wrapped unbound descriptor supplies its method name as node_target
+                    # while the replacement callable is the execution target.
+                    method_name = target if isinstance(target, str) else node_target
+                    if isinstance(method_name, str):
+                        descriptor = getattr(type(args_unwrapped[0]), method_name, None)
+                        leaf = self.autowrap_leaf_function.get(wrap_utils.unwrap(descriptor))
                 if (fake_result is EmptyResult and leaf is not None and leaf.fake_fn_on_cpu
                         and self.strategy.main_device == 'cpu' and target_to_run is leaf.replacement):
                     return self.strategy.run_cpu_fake(target_to_run, args_unwrapped, kwargs_unwrapped,
@@ -1036,6 +1041,8 @@ def concrete_trace(root : Union[torch.nn.Module, Callable[..., Any]],
     Returns:
         fx.GraphModule: a Module created from the recorded operations from ``root``.
     """
+    from nnscaler.runtime.function import dict_update
+
     dce_ignored_function = dce_ignored_function if isinstance(dce_ignored_function, set) else set()
     assert all(callable(ignore_func) for ignore_func in dce_ignored_function)
 
@@ -1083,7 +1090,8 @@ def concrete_trace(root : Union[torch.nn.Module, Callable[..., Any]],
             # there may be more than listed here
             default_extra_side_effectful_functions = {
                 builtins.next,
-                *side_effectful_inplace_ops
+                *side_effectful_inplace_ops,
+                dict_update
             }
             extra_side_effectful_functions = default_extra_side_effectful_functions | dce_ignored_function
             with ExtraSEFPatcher(extra_side_effectful_functions):

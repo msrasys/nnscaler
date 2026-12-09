@@ -3518,6 +3518,21 @@ def Item(input, signature = None):
     )
 
 
+def DictUpdate(mapping, items, signature=None):
+    # The parser needs the example's structure, including any tensor-valued entries.
+    # At runtime dict.update consumes all actual keys/items in a single operation.
+    result = dict(mapping.value if isinstance(mapping, IRObject) else mapping)
+    entries = items.value if isinstance(items, IRObject) else items
+    if hasattr(entries, 'keys'):
+        result.update(entries)
+    else:
+        for pair in entries:
+            key, value = pair.value if isinstance(pair, IRObject) else pair
+            result[_unwrap_value(key)] = value
+    out = IRObject(value=result, is_constant=not ir_object_contains_dynamic((mapping, items)))
+    return IRPyFunc('nnscaler.runtime.function.dict_update', [mapping, items], [out])
+
+
 def DictKeys(o: Union[Dict, IRObject], signature=None):
     signature = 'nnscaler.runtime.function.dict_keys'
 

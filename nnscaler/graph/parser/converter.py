@@ -90,7 +90,7 @@ def _rewrite_inplace_ops(traced_model: torch.fx.GraphModule):
         if (
             (n.op == "call_method" and n.target.endswith("_") and not n.target.endswith("__"))
             and n.args[0].meta.get('type', None) == torch.Tensor
-        ) or (n.op == "call_function" and n.target in side_effectful_inplace_ops):
+        ) or (n.op == "call_function" and (n.target in side_effectful_inplace_ops or n.target is cube_rt_function.dict_update)):
             # setitem is a special inplace operator that returns None instead of the first modified argument,
             # to make it align with SSA format, we use cube runtime function to return the first argument
             if n.op == "call_function" and n.target == operator.setitem:

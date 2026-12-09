@@ -365,6 +365,12 @@ def setitem(__a, *__bc):
     return __a
 
 
+def dict_update(mapping, items):
+    """Return the mutated mapping so subsequent uses observe this write in the graph."""
+    mapping.update(items)
+    return mapping
+
+
 def dict_keys(d: dict):
     return tuple(d.keys())
 

@@ -80,3 +80,21 @@ def test_nested_container_and_key_both_remain_dynamic(tmp_path):
                           device='cpu', init_params=True)
     values = dict(x=torch.ones(2, 4), options={'scales': {'a': 7., 'b': 11.}}, key='b')
     torch.testing.assert_close(generated(**values), model(**values))
+
+
+class PositionalUpdate(torch.nn.Module):
+    def forward(self, x, source, key):
+        table = dict(a=x)
+        table.update(source)
+        return x * table[key]
+
+
+@replace_all_device_with('cpu', force=True)
+def test_positional_update_reads_all_runtime_keys(tmp_path):
+    model = PositionalUpdate()
+    parallelize(model, dict(x=torch.ones(2, 4), source={'a': 3.}, key='a'), 'dp',
+                ComputeConfig(1, 1, constant_folding=True), gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(PositionalUpdate, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    inputs = dict(x=torch.ones(2, 4), source={'a': 7., 'b': 11.}, key='b')
+    torch.testing.assert_close(generated(**inputs), model(**inputs))

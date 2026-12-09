@@ -301,18 +301,13 @@ class ConcreteAttrProxy(ConcreteProxy):
 
     def __call__(self, *args, **kwargs):
         if self.attr == 'update' and orig_func.type(self.root.value) is orig_func.dict:
-            # dict.update returns None. Emit the writes individually so FX
-            # retains them and the converter rewrites later reads of this dict.
+            # Keep each write in FX/SSA while preserving the original None return.
+            # A positional mapping or iterable can have different runtime keys.
             if len(args) > 1:
                 raise TypeError(f'update expected at most 1 argument, got {len(args)}')
             if args:
-                source = args[0]
-                if hasattr(source, 'keys'):
-                    for key in source.keys():
-                        self.root[key] = source[key]
-                else:
-                    for key, value in source:
-                        self.root[key] = value
+                from nnscaler.runtime.function import dict_update
+                self.tracer.create_proxy('call_function', dict_update, (self.root, args[0]), {})
             for key, value in kwargs.items():
                 self.root[key] = value
             return None
