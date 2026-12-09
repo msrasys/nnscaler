@@ -481,6 +481,18 @@ class Executor:
         return outputs
 
     @staticmethod
+    def _requested_grads(requested_ids, saved_pairs, grads):
+        # A backward site can request a subset of the segment inputs or list
+        # them in a different order. Hooks and callbacks still see the full segment.
+        source_ids = (tid for tid, tensor in saved_pairs if torch.is_tensor(tensor) and tensor.requires_grad)
+        by_source = dict(zip(source_ids, grads))
+        ordered = tuple(by_source[tid] for tid in requested_ids if tid in by_source)
+        assert all(g is not None for g in ordered), "RuntimeError: got gradient None"
+        if len(ordered) == 1:
+            return ordered[0]
+        return ordered or None
+
+    @staticmethod
     def backward(name: str,
                  input_tensors: List[torch.Tensor],
                  output_tensors: List[torch.Tensor],
@@ -521,6 +533,7 @@ class Executor:
             Executor._run_input_grad_callbacks(saved_pairs, None)
             return None
 
+        requested_ids = [id(t) for t in input_tensors]
         retained_inputs = Executor._retained_inputs(input_tensors)
         input_tensors = []
         for t in dtensors:
@@ -547,16 +560,13 @@ class Executor:
             dedup_output_tensors,
             grad_tensors=dedup_output_tensor_grads,
         )
-        grads = tuple(t.grad for t in input_tensors)
-        assert all(grad is not None for grad in grads), "RuntimeError: got gradient None"
+        result = Executor._requested_grads(requested_ids, saved_pairs, (t.grad for t in input_tensors))
 
         grad_by_dtensor = {id(t): t.grad for t in input_tensors}
         Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor)
         Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor)
 
-        if    len(grads) == 0: return None
-        elif  len(grads) == 1: return grads[0]
-        else: return grads
+        return result
 
     @staticmethod
     def backward_input(
@@ -596,6 +606,7 @@ class Executor:
             Executor._run_input_grad_callbacks(saved_pairs, None)
             return None
 
+        requested_ids = [id(t) for t in input_tensors]
         retained_inputs = Executor._retained_inputs(input_tensors)
         input_tensors = [
             tensor for tensor in dtensors
@@ -637,14 +648,13 @@ class Executor:
             _WeightBackwardState(param_groups=param_groups)
         )
 
-        assert all(grad is not None for grad in unique_grads), "RuntimeError: got gradient None"
         grad_by_dtensor = dict(zip(map(id, unique_inputs), unique_grads))
-        grads = tuple(grad_by_dtensor[id(tensor)] for tensor in input_tensors)
+        result = Executor._requested_grads(
+            requested_ids, saved_pairs, (grad_by_dtensor[id(t)] for t in input_tensors)
+        )
         Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor)
         Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor)
-        if len(grads) == 0: return None
-        elif len(grads) == 1: return grads[0]
-        else: return grads
+        return result
 
     @staticmethod
     def backward_weight(
@@ -1023,7 +1033,8 @@ def _with_boundary_grads(input_fn):
             return result
         if result is None:
             raise RuntimeError('custom backward_input returned no gradient for a retained or callback input')
-        inputs = [t for _, t in saved_pairs if torch.is_tensor(t) and t.requires_grad]
+        detached_by_source = {tid: t for tid, t in saved_pairs if torch.is_tensor(t) and t.requires_grad}
+        inputs = [detached_by_source[id(t)] for t in input_tensors if id(t) in detached_by_source]
         grads = (result,) if torch.is_tensor(result) else result
         if len(inputs) != len(grads):
             raise RuntimeError('custom backward_input returned an unexpected number of input gradients')

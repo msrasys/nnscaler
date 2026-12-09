@@ -662,6 +662,24 @@ def _segment_backward(use_fbw, name, inputs, outputs, grads):
 
 
 @pytest.mark.parametrize('use_fbw', [False, True])
+@pytest.mark.parametrize('subset', [False, True])
+def test_backward_returns_grads_in_requested_order(use_fbw, subset):
+    a = torch.tensor(7., requires_grad=True)
+    b = torch.tensor(13., requires_grad=True)
+    output = Executor.fexecute('seg', lambda x, y: 2 * x + 5 * y, a, b)
+    received = []
+    Executor.register_input_grad_callback(a, received.append)
+    requested = [b] if subset else [b, a]
+    grads = _segment_backward(use_fbw, 'seg', requested, [output], [torch.ones_like(output)])
+    if subset:
+        assert grads.item() == 5
+    else:
+        assert tuple(g.item() for g in grads) == (5, 2)
+    assert [g.item() for g in received] == [2]
+    Executor.check_clear()
+
+
+@pytest.mark.parametrize('use_fbw', [False, True])
 @pytest.mark.parametrize('repeats', [1, 2, 3])
 def test_backward_retains_repeated_boundary_input_once(repeats, use_fbw):
     leaf = torch.randn(4, 3, dtype=torch.float64, requires_grad=True)
