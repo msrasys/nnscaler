@@ -4,7 +4,6 @@
 import builtins
 import struct
 import time
-from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Tuple, Dict, Callable, Type
 
 import torch
@@ -101,6 +100,11 @@ class _DeviceRedirect(TorchFunctionMode):
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = dict(kwargs) if kwargs else {}
+        if self.device == 'cuda' and getattr(func, '__self__', None) is torch.Tensor.shape:
+            # Dynamo can model the descriptor result as a Python list when it
+            # inlines a TorchFunctionMode, so a valid shape == (n,) check fails.
+            # Preserve the torch.Size type seen outside tracing as well as its dimensions.
+            return torch.Size(func(*args, **kwargs))
         if func in self.device_methods:
             # `x.cuda(device, non_blocking, memory_format)`: the device is the method itself
             kwargs = {key: value for key, value in kwargs.items() if key in ('non_blocking', 'memory_format')}
@@ -220,11 +224,6 @@ class BaseTraceStrategy:
 
     @classmethod
     def _redirect_devices(cls, device: str) -> '_DeviceRedirect':
-        # On the runtime device, run the real callable as-is. Even a mode that
-        # does not change shapes is visible to Dynamo inside registered ops.
-        # CPU/meta traces still substitute their execution device for CUDA.
-        if device == 'cuda':
-            return nullcontext()
         return _DeviceRedirect(device, cls._is_mapped_device, cls._DEVICE_METHODS)
 
     def run_placeholder(self, target: Target, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
