@@ -13,7 +13,7 @@ import gc
 import warnings
 from pathlib import Path
 from dataclasses import dataclass, asdict
-from collections import defaultdict
+from collections import Counter, defaultdict
 import math
 
 import torch
@@ -87,6 +87,61 @@ class AttrMeta:
             if sub != orig:
                 partitioned_dims.append(dim)
         return partitioned_dims
+
+
+def _load_compact_attr_maps(path: Path, world_size: int, plan_ngpus: int) -> list[dict[str, AttrMeta]]:
+    """Read version 1 metadata written by the per-runtime-rank VL code generator."""
+    with path.open('rb') as stream:
+        data = pickle.load(stream)
+    if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1:
+        raise ValueError(f'Unsupported compact attribute metadata version in {path}')
+    variants = data.get('unique_payloads')
+    indices = data.get('rank_to_variant')
+    # The v1 writer records world size through the length of rank_to_variant.
+    if (not isinstance(indices, list) or len(indices) != world_size
+            or ('world_size' in data and (type(data['world_size']) is not int or data['world_size'] != world_size))
+            or not 0 < plan_ngpus <= world_size or world_size % plan_ngpus):
+        raise ValueError(f'Compact attribute metadata in {path} does not match the {plan_ngpus}/{world_size} plan/runtime layout')
+    if not isinstance(variants, list) or not all(isinstance(payload, bytes) for payload in variants):
+        raise ValueError(f'Invalid compact attribute metadata payloads in {path}')
+    if any(type(idx) is not int or not 0 <= idx < len(variants) for idx in indices):
+        raise ValueError(f'Invalid rank-to-variant index in {path}')
+
+    maps = []
+    for variant, payload in enumerate(variants):
+        try:
+            entries = pickle.loads(payload)
+            if not isinstance(entries, dict):
+                raise TypeError('expected an attribute dictionary')
+            attr_map = {}
+            for name, entry in entries.items():
+                meta = entry if isinstance(entry, AttrMeta) else AttrMeta(**entry)
+                if (not isinstance(name, str) or not name or not isinstance(meta.orig_name, str)
+                        or not meta.orig_name or type(meta.tid) is not int or meta.tid < 0
+                        or type(meta.is_param) is not bool or not isinstance(meta.dtype, torch.dtype)
+                        or type(meta.val_chunks) is not int or meta.val_chunks < 1
+                        or not isinstance(meta.shape, tuple) or not isinstance(meta.sub_shape, tuple)
+                        or not isinstance(meta.slicers, tuple) or len(meta.shape) != len(meta.slicers)
+                        or any(type(size) is not int or size < 0 for size in (*meta.shape, *meta.sub_shape))
+                        or any(not isinstance(sl, slice) for sl in meta.slicers)):
+                    raise ValueError(f'invalid fields for {name!r}')
+                if tuple(len(range(*sl.indices(size))) for size, sl in zip(meta.shape, meta.slicers)) != meta.sub_shape:
+                    raise ValueError(f'inconsistent shard shape for {name!r}')
+                attr_map[name] = meta
+            maps.append(attr_map)
+        except (TypeError, KeyError, ValueError, AttributeError, EOFError, pickle.UnpicklingError) as exc:
+            raise ValueError(f'Invalid compact attribute metadata variant {variant} in {path}: {exc}') from exc
+
+    # Keep every rank's local names. Two variants can describe the same partition
+    # under different generated attribute names in distinct scale units.
+    def layout(idx):
+        return Counter((m.tid, m.orig_name, m.is_param, m.shape, m.dtype, m.val_chunks, m.sub_shape,
+                        tuple((s.start, s.stop, s.step) for s in m.slicers)) for m in maps[idx].values())
+
+    for replica, planned in set(zip(indices[plan_ngpus:], indices[:-plan_ngpus])):
+        if replica != planned and layout(replica) != layout(planned):
+            raise ValueError(f'Compact attribute metadata replicas disagree on the plan layout in {path}')
+    return [maps[idx] for idx in indices]
 
 
 # Per-rank ZeRO information consumed by the state dict merge helpers (the `zero_idx_maps`
@@ -1337,6 +1392,7 @@ class ParallelModule(CubeModule):
     EXTRA_STATE_KEY = 'CUBE_EXTRA_STATE'
     ATTR_META_FILE_PREFIX = 'attr_meta'
     ATTR_META_FILE_TEMPLATE = ATTR_META_FILE_PREFIX + '{}.pkl'  # 'attr_meta{}.pkl'
+    ATTR_META_COMPACT_FILE = ATTR_META_FILE_PREFIX + '.pkl'  # VL version 1, per-runtime-rank index
     ATTR_META_MERGED_FILE = ATTR_META_FILE_PREFIX + '.merged.pkl'  # 'attr_meta.merged.pkl'
 
     _PREFETCH_LEVEL_ENV_VAR = 'CPU_OFFLOADING_PREFETCH_LEVEL'
@@ -1428,6 +1484,9 @@ class ParallelModule(CubeModule):
         cls.origin_module_metadata = torch.load(cls.module_dir / cls.ORIGIN_MODULE_METADATA_FILE, weights_only=False)
 
         attr_merged_file = cls.module_dir / cls.ATTR_META_MERGED_FILE
+        compact_file = cls.module_dir / cls.ATTR_META_COMPACT_FILE
+        if attr_merged_file.is_file() and compact_file.is_file():
+            raise ValueError(f'Both merged and compact attribute metadata exist in {cls.module_dir}')
         if attr_merged_file.is_file():
             with open(attr_merged_file, 'rb') as f:
                 attr_merged_meta_map = pickle.load(f)
@@ -1438,6 +1497,12 @@ class ParallelModule(CubeModule):
                     f"Expected {cls.compute_config.plan_ngpus} attr_meta_maps, but got {len(cls.attr_meta_maps)}"
                 # this list multiplication is intended
                 cls.attr_meta_maps = cls.attr_meta_maps * cls.compute_config.num_scale_units
+        elif compact_file.is_file():
+            if cls.world_size != cls.compute_config.runtime_ngpus:
+                raise ValueError('Generated module world size does not match its saved ComputeConfig')
+            cls.attr_meta_maps = _load_compact_attr_maps(
+                compact_file, cls.world_size, cls.compute_config.plan_ngpus,
+            )
         else:
             # for backward compatibility, we will load the attr_meta from each rank's file
             for rank in range(cls.world_size):

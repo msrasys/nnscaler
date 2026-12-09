@@ -63,6 +63,7 @@ from nnscaler.runtime.initialization import (
 )
 from nnscaler.runtime.gnorm import calcuate_gnorm, clip_grads
 from nnscaler.runtime.module import (
+    _load_compact_attr_maps,
     AttrMeta,
     Zero3AttrMeta,
     CubeModule,
@@ -680,7 +681,7 @@ class BroadcastGenFilesStrategy(Enum):
        origin module metadata (origin_module_metadata.pt), init weights file(fullmodel.pt.*),
        non-persistent buffer file (npbuffer.pt),
        param name mapping (dist_param_map.pt)
-    3. code: generated code files (gencode*.py)
+    3. code: generated code files (gencode*.py) and their rank attribute maps (attr_meta*.pkl)
 
     Reused files will not be broadcasted with any of the following options.
     """
@@ -705,7 +706,7 @@ class BroadcastGenFilesStrategy(Enum):
     #    `broadcast_weights` will also broadcast non-persistent buffers and mark them as initialized.
     NO_WEIGHTS = 'no_weights'
 
-    # broadcast the new generated code (gencode*.py) and compute_config.pt only.
+    # broadcast the new generated code, its rank attribute maps, and compute_config.pt.
     # It's your responsibility to make sure other necessary files are available on all nodes.
     CODE = 'code'
 
@@ -796,6 +797,7 @@ def _prepare_and_check_reusable(
         trace_meta_files.append(outdir / FxModuleParser.NON_PERSISTENT_BUFFER_FILE)
 
     def _clean_old_attr_map_files() -> None:
+        (outdir / ParallelModule.ATTR_META_COMPACT_FILE).unlink(missing_ok=True)
         _clean_files(outdir, f'{ParallelModule.ATTR_META_FILE_PREFIX}[0-9]*.pkl')
 
     if reuse == ReuseType.MATCH or reuse == ReuseType.MOO:
@@ -827,6 +829,19 @@ def _prepare_and_check_reusable(
                 outdir / ParallelModule.ATTR_META_FILE_TEMPLATE.format(rank)
                 for rank in range(compute_config.runtime_ngpus)
             ]
+            compact = outdir / ParallelModule.ATTR_META_COMPACT_FILE
+            if existing_attr_map_files == {compact}:
+                # This old format bakes the runtime rank into every source file.
+                if len(existing_gencode_files) != compute_config.runtime_ngpus:
+                    return False
+                try:
+                    _load_compact_attr_maps(compact, compute_config.runtime_ngpus, compute_config.plan_ngpus)
+                except (ValueError, EOFError, pickle.UnpicklingError) as exc:
+                    if reuse == ReuseType.MATCH:
+                        raise
+                    logger.warning('Regenerating code with invalid compact attribute metadata: %s', exc)
+                    return False
+                return True
             new_attr_map_file = outdir / ParallelModule.ATTR_META_MERGED_FILE
             return (
                     len(existing_attr_map_files) == 1
@@ -3251,11 +3266,12 @@ def _broadcast_gen_files(
                     and file.name != FxModuleParser.NON_PERSISTENT_BUFFER_FILE
                 ) or
                 (
-                    # broadcast code files and compute config file
+                    # Code, attribute layout and compute config are regenerated together.
                     # please note the compute config file can be updated
                     # even when the graph is reused.
                     broadcast_strategy == BroadcastGenFilesStrategy.CODE
-                    and (file.suffix  == '.py' or file.name == ParallelModule.COMPUTE_CONFIG_FILE)
+                    and (file.suffix == '.py' or file.name == ParallelModule.COMPUTE_CONFIG_FILE
+                         or file.match(f'{ParallelModule.ATTR_META_FILE_PREFIX}*.pkl'))
                 )
             ):
                 files.append(file.name)
@@ -3274,6 +3290,11 @@ def _broadcast_gen_files(
         # cleans the directory, and `_load_parallel_module_class` would pick them up.
         if any(f.endswith('.py') for f in files):
             for stale in outdir.glob(f'{_GENCODE_FILE_PREFIX}[0-9]*.py'):
+                if stale.name not in files:
+                    stale.unlink(missing_ok=True)
+
+        if any(name.startswith(ParallelModule.ATTR_META_FILE_PREFIX) and name.endswith('.pkl') for name in files):
+            for stale in outdir.glob(f'{ParallelModule.ATTR_META_FILE_PREFIX}*.pkl'):
                 if stale.name not in files:
                     stale.unlink(missing_ok=True)
 
