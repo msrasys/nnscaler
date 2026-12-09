@@ -502,16 +502,15 @@ class ResumeOptions:
     # whether to merge the checkpoint files
     # Only used when `checkpoint` is a directory.
     # `True`: merge all rank files into a full state dict, then trim and broadcast it.
-    # `False` / `None`: each rank loads its own file. When that is impossible because the
-    #    world size changed or the file's parallel layout no longer matches the model, every
-    #    rank reads all rank files and assembles only its own shard
-    #    (`nnscaler.load_from_rank_state_dicts`), without merging or broadcasting;
-    #    `save_memory` and `slow_fs` do not apply then.
+    # Both False and None first try direct rank loading. If the world size or layout changed,
+    # False supplies source rank lists to hooks and assembles this rank's shard afterwards.
+    # None supplies merged trainer metadata and ordinary model and optimizer dictionaries:
+    # target-local shards when save_memory is True, or the full state when it is False.
     with_merged: Optional[bool] = None
     # If the memory is limited, we can save memory by only loading merged state dict in GPU 0 of each node
     # and broadcast trimmed state dict to other ranks in the same node
     # although this will be slower
-    # Only used when resuming from a merged checkpoint or `with_merged` is True
+    # Also controls what automatic layout migration supplies to load hooks.
     save_memory: bool = True
     # Whether the filesystem is slow (e.g. a remote/network filesystem).
     # When `True`, we reduce file reads: instead of letting the local rank 0 of every node

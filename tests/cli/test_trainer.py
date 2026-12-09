@@ -23,6 +23,13 @@ from ..launch_torchrun import launch_torchrun
 from .common import MixedModule, MixModuleMLP, MixModuleMLP3
 
 
+def check_automatic_migration_hook(trainer, state):
+    assert state['train_args']['checkpoint']['save_type'] == 'merged'
+    assert isinstance(state['model'], dict)
+    assert 'state' in state['optimizer'] and 'param_groups' in state['optimizer']
+    assert all(isinstance(index, int) for index in state['optimizer']['state'])
+
+
 def test_format_metrics_uses_current_epoch_steps():
     trainer = object.__new__(Trainer)
     assert trainer._format_metrics('Epoch 1', 3, {'loss': 1.0}, total_steps=12) == \
@@ -1323,6 +1330,7 @@ def trainer_resumable_dataloader(save_dir):
             # otherwise the already imported tp module would be reused in this process
             '--instance_name', 'row_tp',
             '--pas_policy', 'tests.cli.common.row_tp_policy',
+            '--hook.on_load_checkpoint', 'tests.cli.test_trainer.check_automatic_migration_hook',
             '--checkpoint.save_type', save_type,
             '--checkpoint.save_dir', str(ckpt8_savedir),
             '--checkpoint.resume_from.checkpoint', str(ckpt1_savedir / '0002-0035'),

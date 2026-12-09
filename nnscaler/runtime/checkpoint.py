@@ -464,6 +464,24 @@ def load_from_rank_state_dicts(
         strict: Require all target model parameters and persistent buffers. Source
             keys not needed by the target rank are ignored.
     """
+    states = _rank_state_dict_parts(module, module_state_dicts, optimizer, optimizer_state_dicts)
+    local_model = next(states)
+    module.to(device if device is not None else torch.cuda.current_device())
+    module.load_state_dict(local_model, strict=strict)
+    del local_model
+    local_optimizer = next(states)
+    if local_optimizer is not None:
+        optimizer.load_state_dict(local_optimizer)
+
+
+@torch.no_grad()
+def _rank_state_dict_parts(
+    module: torch.nn.Module,
+    module_state_dicts: List[Dict[str, Any]],
+    optimizer: Optional[Union[torch.optim.Optimizer, 'ParallelOptimizer']],
+    optimizer_state_dicts: Optional[List[Dict[str, Any]]],
+) -> Iterator[Optional[Dict[str, Any]]]:
+    """Yield the target-local model, then optimizer. Callers may release one before building the other."""
     # nnscaler.parallel imports this module, so its helpers are imported lazily here.
     # TODO: will move all checkpoint related functions from nnscaler.parallel to this module in the future.
     from nnscaler.parallel import (
@@ -543,8 +561,6 @@ def load_from_rank_state_dicts(
             if reader.has_optimizer(name):
                 optimizer_getters[prefix + name] = partial(reader.read_optimizer, name)
 
-    device = device if device is not None else torch.cuda.current_device()
-    module.to(device)
     model_reader = _LazyStateDict(model_getters)
     local_model_state = {}
     # a submodule registered under several names needs state under every prefix
@@ -564,10 +580,11 @@ def load_from_rank_state_dicts(
                         # load_state_dict still reports a shape mismatch with this target
                         value = value[tuple(slice(0, n) for n in value.shape)]
                     local_model_state[name] = value
-    module.load_state_dict(local_model_state, strict=strict)
+    yield local_model_state
     del local_model_state
 
     if optimizer_state_dicts is None:
+        yield None
         return
 
     local_optimizer_state = {}
@@ -610,7 +627,12 @@ def load_from_rank_state_dicts(
             }
     opt_metadata['state'] = local_optimizer_state
     opt_metadata['param_groups'][0]['params'] = list(range(total))
-    optimizer.load_state_dict(opt_metadata)
+    # Like a trimmed merged checkpoint, this is a shard in the destination
+    # layout. A pre-load hook may pass it to the standard sharded loader.
+    opt_metadata[ParallelModule.EXTRA_STATE_KEY] = asdict(target_opt_extra)
+    if optimizer._non_parallel_param_names:
+        opt_metadata[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
+    yield opt_metadata
 
 
 def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'module') -> Dict[str, str]:
