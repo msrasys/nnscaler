@@ -2607,12 +2607,17 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
     if isinstance(obj, IRObject):
         assert obj.value is not None
         unwrap_index = _unwrap_value(index)
-        if isinstance(obj.value[unwrap_index], IRTensor):
-            out = obj.value[unwrap_index]
+        val = obj.value[unwrap_index]
+        if isinstance(val, IRTensor):
+            out = val
         else:
-            val = obj.value[unwrap_index]
-            is_constant = not (isinstance(val, IRObject) and not val.is_constant)
-            out = IRObject(name='getitem', value=val, is_constant=is_constant)
+            # Even a plain value seen during tracing is dynamic when the
+            # container or index came from the caller. A nested IRObject
+            # already represents its contents; do not wrap it twice.
+            is_constant = (obj.is_constant and not ir_object_contains_dynamic(index)
+                           and not (isinstance(val, IRObject) and not val.is_constant))
+            out = IRObject(name='getitem', value=val.value if isinstance(val, IRObject) else val,
+                           is_constant=is_constant)
         return IRPyFunc(signature, [obj, index], [out])
     # obj is not a IRObject, index is a IRObject
     if any_ir_object_satisfy(index, lambda a: isinstance(a, IRObject)):
