@@ -16,7 +16,7 @@ import torch
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.profiler.timer import CudaTimer
 
-from nnscaler.runtime.executor import AsyncCommHandler
+from nnscaler.runtime.executor import AsyncCommHandler, _defer_release_after_send
 
 
 def _get_group_ranks(group):
@@ -53,7 +53,8 @@ def _exchanged_shape(tensor: torch.Tensor, idim: int, odim: int, nranks: int) ->
     return shape
 
 
-def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, src: int, dst: int, async_op=False):
+def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, src: int, dst: int,
+         async_op=False, release_after_send: Optional[torch.Tensor] = None):
     """
     Move a tensor from source device to destination device.
     """
@@ -65,13 +66,18 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
     if rank == src:
         tensor = tensor.contiguous() if not tensor.is_contiguous() else tensor
         assert torch.is_tensor(tensor)
+        # Some backends keep the TensorImpl in their Work even after wait().
+        # Give them an alias of the sent storage so that completion can release
+        # the boundary root when it has no other autograd or Python owners.
+        send_buffer = tensor.detach() if release_after_send is not None else tensor
         if async_op:
-            work = torch.distributed.isend(tensor, dst, group=group)
-            # NOTE: we need to hold the work to AsyncCommHandler,
-            # otherwise the tensor can be freed before the communication starts.
-            AsyncCommHandler().hold_send(tensor, work)
+            work = torch.distributed.isend(send_buffer, dst, group=group)
+            AsyncCommHandler().hold_send(send_buffer, work, _defer_release_after_send(release_after_send))
         else:
-            torch.distributed.send(tensor, dst, group=group)
+            torch.distributed.send(send_buffer, dst, group=group)
+            release = _defer_release_after_send(release_after_send)
+            if release is not None:
+                release()
     else:
         assert rank == dst
         tensor = torch.empty(shape, dtype=dtype,

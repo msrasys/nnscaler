@@ -9,6 +9,7 @@ import weakref
 from copy import copy
 import sys
 
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
@@ -79,11 +80,41 @@ def debug_id(tensors, msg: str, rank: int):
             print(f'[{torch.distributed.get_rank()}] {msg}: {[id(t) for t in tensors]}')
 
 
+class _SendRelease:
+    """Keep the boundary output alive until its last declared send finishes."""
+
+    def __init__(self, tensor: torch.Tensor):
+        self.tensor = tensor
+        self.remaining = 0
+
+    def __call__(self):
+        self.remaining -= 1
+        if self.remaining == 0 and self.tensor is not None:
+            # release_storage checks Python ownership. Drop our own reference
+            # before calling it, leaving the generated backward root as owner.
+            ref = weakref.ref(self.tensor)
+            del self.tensor._nnscaler_send_release
+            self.tensor = None
+            Executor.release_storage(ref())
+
+
+def _defer_release_after_send(tensor):
+    if tensor is None or tensor.grad_fn is None or tensor._base is not None or tensor.numel() <= 1:
+        return None
+    release = getattr(tensor, '_nnscaler_send_release', None)
+    if release is None:
+        release = tensor._nnscaler_send_release = _SendRelease(tensor)
+    release.remaining += 1
+    return release
+
+
 class _AsyncCommHandler:
     def __init__(self) -> None:
         self._works: Dict[torch.Tensor, List[Work]] = {}
         self._callbacks: Dict[torch.Tensor, Callable] = {}
-        self._send_holds: List[Tuple[torch.Tensor, Work]] = []
+        self._send_holds = deque()
+        self._send_bundles = {}
+        self._active_send_bundle = None
 
     def wait(self, tensor: torch.Tensor) -> torch.Tensor:
         """
@@ -119,29 +150,81 @@ class _AsyncCommHandler:
         self._works[tensor] = works
         self._callbacks[tensor] = callback
 
-    def hold_send(self, tensor: torch.Tensor, work: Work):
-        # Hold an alias instead of the tensor itself: `Executor.release_storage`
-        # may swap the sender's output to a placeholder right after the send is
-        # issued, and the alias keeps the real buffer alive until the work completes.
-        self._send_holds.append((tensor.detach(), work))
+    def hold_send(self, tensor: torch.Tensor, work: Work, callback: Optional[Callable] = None):
+        # Hold a storage alias even if generated code immediately releases the
+        # sender's original TensorImpl. The completion callback may release a
+        # different output, e.g. the source of a contiguous communication buffer.
+        holds = self._send_holds if self._active_send_bundle is None else self._active_send_bundle[1]
+        holds.append((tensor.detach() if callback is None else tensor, work, callback))
+
+    @staticmethod
+    def _finish_send_holds(holds, *, wait: bool = True):
+        for _ in range(len(holds)):
+            work, callback = holds[0][1:]
+            if wait or work.is_completed():
+                work.wait()
+                holds.popleft()
+                if callback is not None:
+                    callback()
+            else:
+                holds.rotate(-1)
+
+    def reserve_send_bundle(self, key, max_pending: int = 2):
+        """Retire the oldest send bundle before allocating the next boundary output."""
+        if max_pending < 1:
+            raise ValueError(f'max_pending must be positive, got {max_pending}')
+        queue = self._send_bundles.get(key)
+        while queue and len(queue) >= max_pending:
+            self._finish_send_holds(queue[0])
+            queue.popleft()
+        if not queue:
+            self._send_bundles.pop(key, None)
+
+    def begin_send_bundle(self, key):
+        if self._active_send_bundle is not None:
+            raise RuntimeError('A send bundle is already active')
+        self._active_send_bundle = (key, deque())
+
+    def end_send_bundle(self):
+        if self._active_send_bundle is None:
+            raise RuntimeError('No send bundle is active')
+        key, holds = self._active_send_bundle
+        self._active_send_bundle = None
+        if holds:
+            self._send_bundles.setdefault(key, deque()).append(holds)
 
     def drain_sends_completed(self):
-        running: list[tuple[torch.Tensor, Work]] = []
-        for tensor, work in self._send_holds:
-            if work.is_completed():
-                work.wait()
-            else:
-                running.append((tensor, work))
-        self._send_holds[:] = running
+        # The adapter's input waits also call this while constructing a bundle.
+        # The generated schedule owns its lifetime via reserve/end/drain.
+        if self._active_send_bundle is not None:
+            return
+        self._finish_send_holds(self._send_holds, wait=False)
 
-    def drain_sends(self):
-        for _, work in self._send_holds:
-            work.wait()
-        self._send_holds.clear()
+    def drain_sends(self, wait: bool = True):
+        if self._active_send_bundle is not None:
+            raise RuntimeError('Cannot drain sends while a send bundle is active')
+        if not wait:
+            self.drain_sends_completed()
+            return
+        self._finish_send_holds(self._send_holds)
+        for key in list(self._send_bundles):
+            self.reserve_send_bundle(key, max_pending=1)
+
+    def drain(self):
+        """Finish sends and unconsumed receives at the end of a generated step."""
+        self.drain_sends()
+        # Assembly callbacks belong to the consumer's wait. A plain receive
+        # that no later consumer reads can be retired here.
+        for tensor, callback in list(self._callbacks.items()):
+            if callback is None:
+                self.wait(tensor)
 
     def check_clear(self):
-        assert len(self._works) == 0 and len(self._callbacks) == 0 and len(self._send_holds) == 0, \
-            f"AsyncCommHandler not cleared: works={len(self._works)}, callbacks={len(self._callbacks)}, send_holds={len(self._send_holds)}"
+        assert not (self._works or self._callbacks or self._send_holds or self._send_bundles or self._active_send_bundle), (
+            f'AsyncCommHandler not cleared: works={len(self._works)}, callbacks={len(self._callbacks)}, '
+            f'send_holds={len(self._send_holds)}, send_bundles={len(self._send_bundles)}, '
+            f'active_send_bundle={self._active_send_bundle is not None}'
+        )
 
 
 _instance: Optional[_AsyncCommHandler] = None
@@ -435,10 +518,19 @@ class Executor:
                 tensor.grad = grad if tensor.grad is None else tensor.grad + grad
 
     @staticmethod
-    def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True):
+    def _unsupported_stream_tracking() -> None:
+        # Some deployed single-stream schedules explicitly disable executor-level
+        # tracking. Multi-stream schedules using this protocol also need lifetime
+        # tracking for opaque owners, callbacks and matching backward calls.
+        raise NotImplementedError('This generated schedule requires executor-level CUDA stream lifetime tracking')
+
+    @staticmethod
+    def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True, track_stream=False):
         """
         forward the sub-graph.
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         input_tensors = Executor.sync_tensors(input_tensors)
 
         if not requires_grad:
@@ -464,10 +556,12 @@ class Executor:
         return outputs
 
     @staticmethod
-    def aexecute(subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True):
+    def aexecute(subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True, track_stream=False):
         """
         execute adapter
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         input_tensors = Executor.sync_tensors(input_tensors)
         if not requires_grad:
             with torch.no_grad():
@@ -509,7 +603,7 @@ class Executor:
     def backward(name: str,
                  input_tensors: List[torch.Tensor],
                  output_tensors: List[torch.Tensor],
-                 output_tensor_grads: List[torch.Tensor]) -> Tuple[torch.Tensor]:
+                 output_tensor_grads: List[torch.Tensor], *, track_stream=False) -> Tuple[torch.Tensor]:
         """
         Backward Procedure.
 
@@ -527,6 +621,8 @@ class Executor:
         @return gradients List[torch.Tensor]:
             gradient tensors corresponding to input_tensors.
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         output_tensor_grads = Executor.sync_tensors(output_tensor_grads)
 
         saved_pairs = Executor._detach[name].pop(0)
@@ -781,6 +877,14 @@ class Executor:
         A pipeline-internal output is already sent, so changing it can only change
         the gradient flowing back; the hook should change `output_tensor_grads` instead.
         """
+        # A late send completion must not release an output already consumed by
+        # backward. The work still holds its own alias of the sent storage.
+        for t in output_tensors:
+            release = getattr(t, '_nnscaler_send_release', None)
+            if release is not None:
+                release.tensor = None
+                del t._nnscaler_send_release
+
         if Executor._backward_pre_hook is None:
             return input_tensors, output_tensors, output_tensor_grads
         counts_before = [len(input_tensors), len(output_tensors), len(output_tensor_grads)]

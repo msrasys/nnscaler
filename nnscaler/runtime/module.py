@@ -624,6 +624,9 @@ class CubeModule(torch.nn.Module):
     def init_groups(self, ranks: List[List[int]]):
         return DeviceGroup().get_groups(ranks)
 
+    def init_p2p_groups(self, pairs: List[Tuple[int, int]]) -> None:
+        DeviceGroup().init_p2p_groups(pairs)
+
     def get_checkpoint(self, optimizer: torch.optim.Optimizer = None):
         state_dict = super().state_dict()
         # backward compatibility

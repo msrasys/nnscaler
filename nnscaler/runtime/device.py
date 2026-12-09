@@ -4,7 +4,7 @@
 """
 Communication group settings among devices
 """
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Iterable, Sequence
 import numpy as np
 import torch
 import os
@@ -18,13 +18,12 @@ _logger = logging.getLogger(__name__)
 _LARGE_TIMEOUT = datetime.timedelta(seconds=21600)
 
 
-def _group_batches(groups: List[List[int]], world_size: int) -> List[List[List[int]]]:
-    """Deduplicate non-WORLD groups and pack them into deterministic disjoint batches."""
+def _group_batches(groups: Iterable[Sequence[int]], world_size: int, *, include_world: bool = False) -> List[List[List[int]]]:
+    """Deduplicate groups and pack them into deterministic disjoint batches."""
     batches = []
     memberships = []
     unique_groups = {
-        # dedup and ignore WORLD groups
-        tuple(sorted(ranks)) for ranks in groups if len(ranks) < world_size
+        tuple(sorted(ranks)) for ranks in groups if include_world or len(ranks) < world_size
     }
     # Order by size, then rank membership, so all singleton groups share a batch.
     for ranks in sorted(unique_groups, key=lambda ranks: (len(ranks), ranks)):
@@ -79,11 +78,19 @@ class _DeviceGroup:
 
         torch.cuda.set_device(self.local_rank)
         self.groups: Dict = { '1'*self.world_size: None }
+        self._p2p_groups: Dict[tuple[int, int], torch.distributed.ProcessGroup] = {}
         self.streams: Dict[str, torch.cuda.Stream] = {
             'default': torch.cuda.default_stream()}
         self.events: Dict[str, torch.cuda.Event] = {}
 
     def close(self):
+        if torch.distributed.is_initialized():
+            # Split subgroup names can differ on different ranks. Tear down
+            # the dedicated P2P communicators in reverse declaration order.
+            for group in reversed(self._p2p_groups.values()):
+                if group != torch.distributed.GroupMember.NON_GROUP_MEMBER:
+                    torch.distributed.destroy_process_group(group)
+        self._p2p_groups.clear()
         if self._is_pg_initer:
             torch.distributed.destroy_process_group()
             self._is_pg_initer = False
@@ -152,8 +159,35 @@ class _DeviceGroup:
                 for ranks, group in zip(pending, self._new_groups(pending)):
                     self.groups[self.bitmap(ranks)] = group
 
+    def init_p2p_groups(self, pairs: List[tuple[int, int]]) -> None:
+        """Collectively declare the dedicated communicators used by older generated schedules."""
+        if self.world_size == 1:
+            return
+        pending = set()
+        for src, dst in pairs:
+            if not (0 <= src < self.world_size and 0 <= dst < self.world_size):
+                raise ValueError(f'P2P pair ({src}, {dst}) is out of world size {self.world_size}')
+            pair = (min(src, dst), max(src, dst))
+            if src != dst and pair not in self._p2p_groups:
+                pending.add(pair)
+        # A two-rank job needs its own communicator even though both ranks
+        # are also members of WORLD. Other collectives stay on their groups.
+        for batch in _group_batches(pending, self.world_size, include_world=True):
+            if len(batch) == 1:
+                members = batch[0]
+                self._p2p_groups[tuple(members)] = torch.distributed.new_group(members, timeout=_LARGE_TIMEOUT)
+            else:
+                for members, group in zip(batch, self._new_groups(batch)):
+                    self._p2p_groups[tuple(members)] = group
+        # All ranks finish the declaration before starting the generated pipeline.
+        torch.distributed.barrier()
+
     def get_p2p_group(self, src: int, dst: int):
-        """Look up a shared group without creating one; unregistered pairs use WORLD."""
+        """Use a declared P2P communicator, otherwise the shared group or WORLD."""
+        if self._p2p_groups:
+            pair = (min(src, dst), max(src, dst))
+            if pair in self._p2p_groups:
+                return self._p2p_groups[pair]
         # Only the endpoints call this, whereas group creation requires all WORLD ranks.
         return self.groups.get(self.bitmap((src, dst)))
 

@@ -1077,3 +1077,19 @@ def test_backward_uses_requested_ids_after_pre_hook_reorders_inputs(split, repla
     finally:
         Executor.register_backward_pre_hook(None)
     Executor.check_clear()
+
+
+def test_deployed_executor_explicit_stream_tracking():
+    x = torch.tensor([3.0], requires_grad=True)
+    y = executor.fexecute('segment', torch.square, x, track_stream=False)
+    dx = executor.backward('segment', [x], [y], [torch.ones_like(y)], track_stream=False)
+    torch.testing.assert_close(dx, torch.tensor([6.0]))
+    result = executor.aexecute(torch.square, x, requires_grad=False, track_stream=False)
+    assert result.item() == 9.0 and not result.requires_grad
+
+    for fn, args in [(executor.fexecute, ('unused', torch.square, x)),
+                     (executor.aexecute, (torch.square, x)),
+                     (executor.backward, ('unused', [x], [y], [torch.ones_like(y)]))]:
+        with pytest.raises(NotImplementedError, match='stream lifetime tracking'):
+            fn(*args, track_stream=True)
+    assert 'unused' not in Executor._detach
