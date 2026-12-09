@@ -16,7 +16,10 @@ from dataclasses import dataclass, asdict, field, replace
 from contextlib import contextmanager
 import logging
 import copy
+import errno
 import os
+import shutil
+import tempfile
 from collections import OrderedDict, defaultdict
 import pickle
 
@@ -735,6 +738,7 @@ def _prepare_and_check_reusable(
         compute_config: ComputeConfig,
         instance_name: Optional[str] = None,
         reuse: ReuseType = ReuseType.MATCH,
+        export_rank_files: bool = False,
     ) -> Tuple[str, bool]:
     """
     Prepare the output directory for code generation, and also check if the existing code is reusable.
@@ -796,9 +800,13 @@ def _prepare_and_check_reusable(
         # The code is complete either as one file per runtime rank, or as one file per plan device
         # shared by all scale units (see `_gencode`).
         existing_gencode_files = set(outdir.glob(f'{_GENCODE_FILE_PREFIX}[0-9]*.py'))
-        is_gencode_complete = existing_gencode_files in (
-            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.runtime_ngpus)},
-            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.plan_ngpus)},
+        valid_counts = (compute_config.runtime_ngpus,) if export_rank_files else (
+            compute_config.plan_ngpus, compute_config.runtime_ngpus,
+        )
+        is_gencode_complete = any(
+            len(existing_gencode_files) == count
+            and all(outdir / _GENCODE_FILE_TEMPLATE.format(rank) in existing_gencode_files for rank in range(count))
+            for count in valid_counts
         )
         expected_output_files = list(trace_meta_files)
         expected_output_files.append(config_file)
@@ -1028,6 +1036,7 @@ def _gencode(
         module_fn: Optional[Callable[[], torch.nn.Module]] = None,
         autoset_requires_grad: bool = True,
         max_workers: int = 1,
+        export_rank_files: bool = False,
     ) -> RegenStatus:
     """
     Generate parallel module source code from a torch module, and save it to file.
@@ -1270,6 +1279,22 @@ def _gencode(
 
     attr_merged_meta_map.update(rank_results)
 
+    if export_rank_files and share_scale_unit_code:
+        # Deployment tools enumerate gencode<N>.py for every runtime rank.
+        # Link only files whose generated code resolves the rank at load time.
+        for rank in range(gen_ngpus, compute_config.runtime_ngpus):
+            source = outdir / _GENCODE_FILE_TEMPLATE.format(rank % gen_ngpus)
+            target = outdir / _GENCODE_FILE_TEMPLATE.format(rank)
+            try:
+                os.link(source, target)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK):
+                    raise
+                with tempfile.TemporaryDirectory(dir=outdir) as temporary:
+                    staged = Path(temporary) / target.name
+                    shutil.copyfile(source, staged)
+                    staged.replace(target)
+
     for rank in range(compute_config.plan_ngpus, gen_ngpus):
         assert attr_merged_meta_map[rank] == attr_merged_meta_map[rank % compute_config.plan_ngpus], \
             f"Rank {rank} and rank {rank % compute_config.plan_ngpus} " \
@@ -1385,6 +1410,7 @@ def parallelize(
     broadcast_strategy: Union[str, BroadcastGenFilesStrategy] = 'none',
     autoset_requires_grad: bool = True,
     max_workers: int = 1,
+    export_rank_files: bool = False,
 ) -> Union[None, ParallelModule, Type[ParallelModule]]:
     """
     Convert a torch.nn.Module object or class to ParallelModule object or class.
@@ -1476,6 +1502,8 @@ def parallelize(
             If true, we will automatically set requires_grad according to compute_config and tensor dtypes.
             Note set requires_grad to True for end2end module is not useful,
             and this argument is mainly for non-end2end module.
+        export_rank_files (bool): write a gencode<N>.py path for every runtime rank,
+            including when multiple scale units share the same source.
         max_workers (int): the maximum number of worker processes to use for code generation.
             When max_workers is 1, code generation will be done in the main process.
             When max_workers is greater than 1, the caller must use an import-safe entry
@@ -1544,7 +1572,9 @@ def parallelize(
         # generate code only in node0
         # if it is not in a torchrun environment, just generate.
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            outdir, reusable = _prepare_and_check_reusable(gen_savedir, module_class, compute_config, instance_name, reuse)
+            outdir, reusable = _prepare_and_check_reusable(
+                gen_savedir, module_class, compute_config, instance_name, reuse, export_rank_files,
+            )
             if not reusable:
                 config_file = outdir / ParallelModule.COMPUTE_CONFIG_FILE
                 ComputeConfig.safe_dump_to_file(compute_config, config_file)  # always refresh compute config
@@ -1560,7 +1590,7 @@ def parallelize(
                         module_dtype=module_dtype,
                         module_fn=module_fn,
                         autoset_requires_grad=autoset_requires_grad,
-                        max_workers=max_workers
+                        max_workers=max_workers, export_rank_files=export_rank_files,
                     )
             else:
                 regen_status = RegenStatus.NONE

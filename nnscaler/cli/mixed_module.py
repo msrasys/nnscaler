@@ -237,6 +237,7 @@ class ModuleParallelizeConfigAdapter(PrecisionMixin, PolicyMixin):
             load_module=load_module,
             autoset_requires_grad=self.autoset_requires_grad,
             max_workers=self.trainer_args.gen_max_workers,
+            export_rank_files=self.trainer_args.compile_mode,
         )
         if load_module:
             with torch.device('cuda'):
