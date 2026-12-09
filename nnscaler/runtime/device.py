@@ -109,6 +109,10 @@ class _DeviceGroup:
                 list(ranks), timeout=_LARGE_TIMEOUT)
         return self.groups[rank_bits]
 
+    def init_groups(self, groups: List[List[int]]) -> None:
+        """Collectively create the declared groups, discarding the local handles."""
+        self.get_groups(groups)
+
     def get_groups(self, ranks: List[List[int]]):
         """Create groups in disjoint batches and return them in input order.
 
