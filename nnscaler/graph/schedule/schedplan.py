@@ -66,6 +66,7 @@ from enum import Enum, IntEnum
 from nnscaler.ir.cten import IRCell
 from nnscaler.ir.adapter import IRAdapter
 from nnscaler.ir.adapter import IRWeightReducer
+from nnscaler.ir.adapter.prim import dynamic_shape_template, is_shape_prim_receiver
 from nnscaler.ir.operator import IRDataOperation
 
 from nnscaler.graph.graph import IRGraph
@@ -479,29 +480,39 @@ class PlanBase:
             dl_block = Block(dl, mid, 1, self._stream_config.dataloader)
             # print(f'inserting microbatch {mid} at step {step} before {segment.name}{segment.cid}')
             self._blocks.append(dl_block)
-            self._step_blocks[step+block.span-1].insert(0, dl_block)
-            self._block_start_step[dl_block] = step+block.span-1
+            self._step_blocks[step].insert(0, dl_block)
+            self._block_start_step[dl_block] = step
 
         # insert dataloaders to its devices before the first required segment
+        # (or before the first incoming dynamic-shape adapter on that device so
+        # the receiver can derive the comm buffer shape at compile time).
         for dl in self._dependency.dataloaders:
-            inserted_mids = set()
+            devid = dl.device[0]
+            first_step = {}
             for step in range(self.nsteps):
-                blocks = self.start_blocks(step)
-                for block in blocks:
+                for block in self.start_blocks(step):
                     segment, mid = block.content, block.mid
-                    if mid in inserted_mids: continue
-                    if dl.device[0] not in segment.device: continue
-                    if self.graph.depends(dl, segment):
-                        insert_block(dl, mid, step)
-                        inserted_mids.add(mid)
+                    if mid not in first_step and devid in segment.device and self.graph.depends(dl, segment):
+                        first_step[mid] = step
                         break
-            # we guarantee each dataloader is inserted into the schedule plan,
-            # in case that graph output requires the data from dataloader.
-            # Use reversed order because insert_block uses insert(0, ...),
-            # which reverses the insertion order, so this yields ascending mid order.
+                for ablock in self._step_adapters[step]:
+                    adapter, mid = ablock.content, ablock.mid
+                    if mid in first_step or devid not in adapter.device:
+                        continue
+                    if isinstance(adapter, IRAdapter) and not adapter.is_custom_autograd and any(
+                        dynamic_shape_template(p) is not None and is_shape_prim_receiver(p, devid)
+                        for p in adapter.prims
+                    ):
+                        first_step[mid] = step
+            # Ensure `next(dataloader)` calls stay in ascending microbatch order (`0, 1, ...`).
+            steps = [first_step.get(mid, self.nsteps - 1) for mid in range(self._num_microbatches)]
+            for mid in range(self._num_microbatches - 2, -1, -1):
+                # should never happen in a well-formed schedule plan
+                # but we enforce it to maintain ascending microbatch order
+                steps[mid] = min(steps[mid], steps[mid + 1])
+            # Insert in reverse microbatch order because `insert(0, ...)` reverses same-step insertions.
             for mid in reversed(range(self._num_microbatches)):
-                if mid not in inserted_mids:
-                    insert_block(dl, mid, self.nsteps - 1)
+                insert_block(dl, mid, steps[mid])
 
     def topo_sort(self):
         """
