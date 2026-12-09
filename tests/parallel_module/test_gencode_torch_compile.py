@@ -193,3 +193,49 @@ def test_codegen_compile_failed_g():
         )
         # parallelize will succeed.
         assert True
+
+
+class _CheckedRows(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, logits, labels):
+        # A graph break before the shape assertion occurs in fused losses that
+        # check the alignment of the labels before launching their CUDA kernel.
+        labels = labels.contiguous()
+        if labels.dtype == torch.long and labels.data_ptr() % 16 != 0:
+            labels = F.pad(labels, (0, 1))[:-1]
+        rows, cols = logits.shape
+        assert cols > 0 and labels.shape == (rows,)
+        with torch.cuda.device(logits.device.index):
+            return logits.sum(-1)
+
+    @staticmethod
+    def backward(ctx, grad):
+        raise AssertionError('The tracer must only evaluate the forward')
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_cuda_leaf_keeps_compiled_shape_comparisons_and_device_placement():
+    from nnscaler.graph.tracer.trace_strategy import CudaStrategy
+
+    @torch.compile
+    def checked_rows(logits, labels):
+        return _CheckedRows.apply(logits.float(), labels)
+
+    logits = torch.randn(32, 192, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.arange(32, device='cuda')
+    strategy = CudaStrategy(None)
+    result, _, _ = strategy.run_call_function(checked_rows, (logits, labels), {})
+    torch.testing.assert_close(result, logits.float().sum(-1))
+
+    # The same tracing policy must continue to relocate explicit CUDA indices,
+    # even inside compiled code, while preserving an explicit CPU allocation.
+    other = torch.cuda.current_device() + 1
+    @torch.compile(backend='eager')
+    def explicit_devices(x):
+        host = torch.ones(3, device='cpu')
+        return host, x.to(other) + host.cuda(other) + torch.ones(3, device=f'cuda:{other}')
+
+    x = torch.zeros(3, device='cuda')
+    (host, value), _, _ = strategy.run_call_function(explicit_devices, (x,), {})
+    assert host.device.type == 'cpu' and value.device == x.device
+    torch.testing.assert_close(value, torch.full_like(x, 2))
