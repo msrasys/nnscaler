@@ -481,12 +481,25 @@ class Executor:
         return outputs
 
     @staticmethod
-    def _requested_grads(requested_ids, saved_pairs, grads):
-        # A backward site can request a subset of the segment inputs or list
-        # them in a different order. Hooks and callbacks still see the full segment.
-        source_ids = (tid for tid, tensor in saved_pairs if torch.is_tensor(tensor) and tensor.requires_grad)
-        by_source = dict(zip(source_ids, grads))
-        ordered = tuple(by_source[tid] for tid in requested_ids if tid in by_source)
+    def _input_grad_map(saved_pairs, inputs, grads):
+        grad_by_dtensor = dict(zip(map(id, inputs), grads))
+        # A pre-hook can replace inputs as well as permute them. Existing
+        # tensors keep their identity; new tensors stand for the missing
+        # forward inputs in order, as with a positional replacement.
+        original_ids = dict.fromkeys(id(t) for _, t in saved_pairs if torch.is_tensor(t) and t.requires_grad)
+        if not original_ids.keys() <= grad_by_dtensor.keys():
+            replacements = [g for tid, g in grad_by_dtensor.items() if tid not in original_ids]
+            missing = (tid for tid in original_ids if tid not in grad_by_dtensor)
+            grad_by_dtensor.update(zip(missing, replacements))
+        return grad_by_dtensor
+
+    @staticmethod
+    def _requested_grads(requested_ids, saved_pairs, grad_by_dtensor):
+        # Hooks may reorder the detached inputs. Associate gradients by tensor
+        # identity before projecting them into the generated caller's order.
+        by_source = {tid: id(tensor) for tid, tensor in saved_pairs
+                     if torch.is_tensor(tensor) and tensor.requires_grad}
+        ordered = tuple(grad_by_dtensor.get(by_source[tid]) for tid in requested_ids if tid in by_source)
         assert all(g is not None for g in ordered), "RuntimeError: got gradient None"
         if len(ordered) == 1:
             return ordered[0]
@@ -560,9 +573,8 @@ class Executor:
             dedup_output_tensors,
             grad_tensors=dedup_output_tensor_grads,
         )
-        result = Executor._requested_grads(requested_ids, saved_pairs, (t.grad for t in input_tensors))
-
-        grad_by_dtensor = {id(t): t.grad for t in input_tensors}
+        grad_by_dtensor = Executor._input_grad_map(saved_pairs, input_tensors, (t.grad for t in input_tensors))
+        result = Executor._requested_grads(requested_ids, saved_pairs, grad_by_dtensor)
         Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor)
         Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor)
 
@@ -648,10 +660,8 @@ class Executor:
             _WeightBackwardState(param_groups=param_groups)
         )
 
-        grad_by_dtensor = dict(zip(map(id, unique_inputs), unique_grads))
-        result = Executor._requested_grads(
-            requested_ids, saved_pairs, (grad_by_dtensor[id(t)] for t in input_tensors)
-        )
+        grad_by_dtensor = Executor._input_grad_map(saved_pairs, unique_inputs, unique_grads)
+        result = Executor._requested_grads(requested_ids, saved_pairs, grad_by_dtensor)
         Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor)
         Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor)
         return result
@@ -1005,11 +1015,26 @@ def _with_boundary_grads(input_fn):
         # Save the boundary association before they pop the FIFO entry.
         queue = Executor._detach.get(name, ())
         saved_pairs = queue[0] if queue else ()
+        if not saved_pairs:
+            return input_fn(name, input_tensors, output_tensors, output_tensor_grads, weights)
+
+        requested_ids = [id(t) for t in input_tensors]
         retained_inputs = Executor._retained_inputs(input_tensors)
+        # A caller may omit a source whose gradient a callback still needs.
+        # Give the replacement the union in forward order. Thus a replacement
+        # returning gradients in the order received and a legacy replacement
+        # returning *all* forward-input gradients agree when their lengths match.
+        sources = {id(t): t for t in input_tensors}
+        for tid, _ in saved_pairs:
+            if tid not in sources and tid in Executor._input_grad_callbacks:
+                sources[tid] = Executor._input_grad_callbacks[tid].tensor
+        call_inputs = [sources[tid] for tid, _ in saved_pairs if tid in sources]
+        all_grad_pairs = [(tid, t) for tid, t in saved_pairs if torch.is_tensor(t) and t.requires_grad]
+        call_grad_pairs = [(tid, t) for tid, t in all_grad_pairs if tid in sources]
         outer_handled = Executor._handled_pairs_ids
         Executor._handled_pairs_ids = handled = set()
         try:
-            result = input_fn(name, input_tensors, output_tensors, output_tensor_grads, weights)
+            result = input_fn(name, call_inputs, output_tensors, output_tensor_grads, weights)
         finally:
             Executor._handled_pairs_ids = outer_handled
             if outer_handled is not None:
@@ -1018,33 +1043,33 @@ def _with_boundary_grads(input_fn):
         # Executor.backward_input for this segment has already handled it,
         # even if it ran further segments afterwards; doing it again would count twice.
         # ``saved_pairs`` stays alive here, so no other object can reuse its id.
-        if id(saved_pairs) in handled:
+        delegated = id(saved_pairs) in handled
+        if not output_tensors:
+            if not delegated:
+                Executor._run_input_grad_callbacks(saved_pairs, None)
             return result
         boundary_ids = {
             tid for tid, _ in saved_pairs
             if tid in retained_inputs or tid in Executor._input_grad_callbacks
         }
-        if not boundary_ids:
-            return result
-        # Like Executor.backward_input, a segment without output tensors has no
-        # gradient roots: retained grads stay as they are, and callbacks get no contribution.
-        if len(output_tensors) == 0:
-            Executor._run_input_grad_callbacks(saved_pairs, None)
-            return result
         if result is None:
-            raise RuntimeError('custom backward_input returned no gradient for a retained or callback input')
-        detached_by_source = {tid: t for tid, t in saved_pairs if torch.is_tensor(t) and t.requires_grad}
-        inputs = [detached_by_source[id(t)] for t in input_tensors if id(t) in detached_by_source]
+            if boundary_ids and not delegated:
+                raise RuntimeError('custom backward_input returned no gradient for a retained or callback input')
+            return None
         grads = (result,) if torch.is_tensor(result) else result
-        if len(inputs) != len(grads):
+        if len(grads) == len(call_grad_pairs):
+            pairs = call_grad_pairs
+        elif len(grads) == len(all_grad_pairs):
+            pairs = all_grad_pairs
+        else:
             raise RuntimeError('custom backward_input returned an unexpected number of input gradients')
-        grad_by_dtensor_id = {id(t): grad for t, grad in zip(inputs, grads) if grad is not None}
-        if any(id(dtensor) not in grad_by_dtensor_id for tid, dtensor in saved_pairs if tid in boundary_ids):
-            raise RuntimeError('custom backward_input returned no gradient for a retained or callback input')
-        # Same order as Executor.backward_input.
-        Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor_id)
-        Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor_id)
-        return result
+        grad_by_dtensor = {id(t): g for (_, t), g in zip(pairs, grads)}
+        if not delegated:
+            if any(grad_by_dtensor.get(id(t)) is None for tid, t in saved_pairs if tid in boundary_ids):
+                raise RuntimeError('custom backward_input returned no gradient for a retained or callback input')
+            Executor._restore_retained_grads(retained_inputs, saved_pairs, grad_by_dtensor)
+            Executor._run_input_grad_callbacks(saved_pairs, grad_by_dtensor)
+        return Executor._requested_grads(requested_ids, saved_pairs, grad_by_dtensor)
 
     return backward_input_with_boundary_grads
 
@@ -1061,6 +1086,11 @@ def custom_fbw(
     Schedule code resolves the module-level ``backward_input`` and
     ``backward_weight`` attributes at runtime. Replacements must keep the same
     call signatures as the corresponding :class:`Executor` methods.
+    For a segment recorded by :meth:`Executor.fexecute`, the replacement receives
+    the requested inputs and any extra callback inputs in forward order. It may
+    return gradients of those differentiable inputs, or all differentiable
+    forward inputs in forward order. The wrapper returns only the gradients
+    requested by the backward site, in that site's order.
     When the replacement calls neither :meth:`Executor.backward_input` nor :meth:`Executor.backward` for the segment,
     the input gradients it returns are written to retained grads
     and passed to input-gradient callbacks (see :meth:`Executor.register_input_grad_callback`),

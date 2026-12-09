@@ -984,3 +984,96 @@ def test_backward_pre_hook_must_keep_counts(dropped, inplace, use_fbw):
                 Executor.backward('stage', [x], [output], [torch.ones(4)])
     finally:
         Executor.clear()
+
+
+@pytest.mark.parametrize('implementation', ['provided', 'full', 'delegate'])
+def test_custom_fbw_projects_reordered_subset_and_delivers_extra_callback(implementation):
+    if implementation == 'delegate' and not _patch_torch.FBW_SUPPORTED:
+        pytest.skip('FBW is not supported by this torch version')
+    Executor.clear()
+    a, b, base, extra = [torch.tensor(1., requires_grad=True) for _ in range(4)]
+    c = 2 * base
+    c.retain_grad()
+    weight = torch.nn.Parameter(torch.tensor(1.))
+    callbacks = []
+    Executor.register_input_grad_callback(b, callbacks.append)
+    y = Executor.fexecute('seg', lambda a, b, c, extra: 2*a + 3*b + 5*c + 11*extra + 13*weight,
+                          a, b, c, extra)
+    calls = []
+
+    def custom_input(name, inputs, outputs, grads, weights):
+        calls.append('input')
+        assert [id(t) for t in inputs] == [id(a), id(b), id(c)]
+        if implementation == 'delegate':
+            return Executor.backward_input(name, inputs, outputs, grads, weights)
+        saved = Executor._detach[name].pop(0)
+        detached = dict(saved)
+        # Old plugins compute all inputs from their own forward state. New
+        # ones may compute only the inputs the wrapper passes to them.
+        targets = ([t for _, t in saved] if implementation == 'full'
+                   else [detached[id(t)] for t in inputs])
+        return torch.autograd.grad(outputs, targets, grads, retain_graph=True)
+
+    def custom_weight(name, weights):
+        calls.append('weight')
+        if implementation == 'delegate':
+            Executor.backward_weight(name, weights)
+        else:
+            torch.autograd.backward(y, inputs=weights)
+
+    with executor.custom_fbw(custom_input, custom_weight, check_grad_coverage=True):
+        gc, ga = executor.backward_input('seg', [c, a], [y], [torch.ones_like(y)], [weight])
+        assert (gc.item(), ga.item()) == (5, 2)
+        assert c.grad.item() == 5
+        assert [g.item() for g in callbacks] == [3]
+        assert weight.grad is None
+        executor.backward_weight('seg', [weight])
+    assert calls == ['input', 'weight'] and weight.grad.item() == 13
+    Executor.check_clear()
+
+
+def test_custom_fbw_delivers_callback_without_returning_unrequested_grad():
+    Executor.clear()
+    x = torch.tensor(1., requires_grad=True)
+    events = []
+    Executor.register_input_grad_callback(x, events.append)
+    y = Executor.fexecute('seg', lambda t: 7*t, x)
+
+    def input_fn(name, inputs, outputs, grads, weights):
+        assert len(inputs) == 1 and inputs[0] is x
+        saved = dict(Executor._detach[name].pop(0))
+        return torch.autograd.grad(outputs, saved[id(x)], grads)[0]
+
+    with executor.custom_fbw(input_fn, lambda n, w: None):
+        assert executor.backward_input('seg', [], [y], [torch.ones_like(y)], []) is None
+    assert [g.item() for g in events] == [7]
+    Executor.check_clear()
+
+
+@pytest.mark.parametrize('split', [False, True])
+@pytest.mark.parametrize('replace_input', [False, True])
+def test_backward_uses_requested_ids_after_pre_hook_reorders_inputs(split, replace_input):
+    if split and not _patch_torch.FBW_SUPPORTED:
+        pytest.skip('FBW is not supported by this torch version')
+    Executor.clear()
+    a, b = [torch.tensor(1., requires_grad=True) for _ in range(2)]
+    y = Executor.fexecute('seg', lambda x, y: 2*x + 7*y, a, b)
+    callbacks = []
+    Executor.register_input_grad_callback(a, callbacks.append)
+
+    def reorder(inputs, outputs, grads):
+        x, y = inputs
+        if replace_input:
+            x = x.detach().requires_grad_()
+            outputs = [11 * x + 7 * y]
+        return [y, x], outputs, grads
+
+    Executor.register_backward_pre_hook(reorder)
+    try:
+        gb, ga = _segment_backward(split, 'seg', [b, a], [y], [torch.ones_like(y)])
+        expected_a = 11 if replace_input else 2
+        assert (gb.item(), ga.item()) == (7., expected_a)
+        assert [grad.item() for grad in callbacks] == [expected_a]
+    finally:
+        Executor.register_backward_pre_hook(None)
+    Executor.check_clear()
