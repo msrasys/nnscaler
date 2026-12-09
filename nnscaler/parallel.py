@@ -54,7 +54,10 @@ from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamBucketConfig
 from nnscaler.runtime.device import DeviceGroup
-from nnscaler.runtime.checkpoint import align_state_dict_names, load_from_rank_state_dicts, slice_tensor  # re-exported by nnscaler, except slice_tensor
+from nnscaler.runtime.checkpoint import (
+    _OPTIMIZER_NON_PARALLEL_NAMES_KEY, _check_non_parallel_param_order,
+    align_state_dict_names, load_from_rank_state_dicts, slice_tensor,
+)
 from nnscaler.runtime.initialization import (
     create_init_module, create_shard_init_weights, DeferredInitialization,
 )
@@ -2166,6 +2169,7 @@ def build_optimizer(
         object.__setattr__(module, _SYNC_GRAD_REQUIRED_ATTR, False)
         module.register_forward_hook(_mark_sync_grad_required)
     optimizer._non_parallel_module_reducer = non_parallel_module_reducer
+    optimizer._non_parallel_param_names = [param_original_names[p] for p in non_parallel_parameters]
     optimizer._extra_state = OptimizerExtraState(
             rank=torch.distributed.get_rank(),
             name=type(optimizer).__name__,
@@ -2222,12 +2226,17 @@ def build_optimizer(
     def _patched_state_dict(self):
         state_dict = orig_state_dict()
         state_dict[ParallelModule.EXTRA_STATE_KEY] = asdict(optimizer._extra_state)
+        if self._non_parallel_param_names:
+            state_dict[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(self._non_parallel_param_names)
         return state_dict
     optimizer.state_dict = types.MethodType(_patched_state_dict, optimizer)
 
     orig_load_state_dict = optimizer.load_state_dict
     def _patched_load_state_dict(self, state_dict):
+        _check_non_parallel_param_order(self, state_dict)
+        state_dict = dict(state_dict)
         state_dict.pop(ParallelModule.EXTRA_STATE_KEY, None)
+        state_dict.pop(_OPTIMIZER_NON_PARALLEL_NAMES_KEY, None)
         orig_load_state_dict(state_dict)
     optimizer.load_state_dict = types.MethodType(_patched_load_state_dict, optimizer)
 
@@ -2499,7 +2508,7 @@ def _get_optimizer_state_dict_info(
                 opt_state_dicts[module_prefix][opt_extra_state.rank]['param_groups'] = copy.deepcopy(opt_state_dict['param_groups'])
 
         for k, v in opt_state_dict.items():
-            if k == ParallelModule.EXTRA_STATE_KEY or k == 'state':
+            if k in (ParallelModule.EXTRA_STATE_KEY, _OPTIMIZER_NON_PARALLEL_NAMES_KEY, 'state'):
                 continue
             # no further processing
             # here we assume values from all ranks are the same

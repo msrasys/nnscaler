@@ -107,6 +107,63 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
         assert not target_opt.state
 
 
+def test_non_parallel_optimizer_order_in_rank_checkpoints(tmp_path, monkeypatch):
+    for flag in ('skip_reducer', 'skip_zero_grad'):
+        monkeypatch.setattr(RuntimeFlag, flag, getattr(RuntimeFlag, flag))
+
+    def wrapper(child, names):
+        model = torch.nn.Module()
+        for name in names:
+            model.register_parameter(name, torch.nn.Parameter(torch.ones(2)))
+        model.register_buffer('offset', torch.zeros(2))
+        model.child = child
+        return model
+
+    with mock_reducer_env(0, 1), patch('torch.distributed.barrier'), \
+            patch('torch.distributed.broadcast_object_list'):
+        child = parallelize(CheckpointModel(), {'x': torch.ones(2, 4)}, 'tp',
+                            ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=tmp_path)
+        source = wrapper(child, ['left', 'right'])
+        source_opt = build_optimizer(source, torch.optim.Adam, lr=0.01)
+        source.left.grad = torch.ones_like(source.left)
+        source.right.grad = -torch.ones_like(source.right)
+        source_opt.step()
+        model_state, opt_state = source.state_dict(), source_opt.state_dict()
+
+        target = wrapper(type(child)(), ['right', 'left'])
+        target_opt = build_optimizer(target, torch.optim.Adam, lr=0.02)
+        with pytest.raises(ValueError, match='non-parallel parameter order changed'):
+            target_opt.load_state_dict(opt_state)
+        with pytest.raises(ValueError, match='non-parallel parameter order changed'):
+            checkpoint.align_state_dict_names(target, model_state, target_opt, opt_state)
+
+        # The all-rank loader has source names, so it can safely attach the
+        # two different Adam slots even if the model dictionary is reordered.
+        shuffled = dict(reversed(model_state.items()))
+        load_from_rank_state_dicts(target, [shuffled], target_opt, [opt_state], device='cpu')
+        assert_equal(source_opt.state[source.left], target_opt.state[target.left])
+        assert_equal(source_opt.state[source.right], target_opt.state[target.right])
+        assert not torch.equal(target_opt.state[target.left]['exp_avg'], target_opt.state[target.right]['exp_avg'])
+
+        # An old checkpoint has no names. Unchanged registration must still
+        # resume for both the direct PyTorch and the all-rank path.
+        old = opt_state.copy()
+        del old[checkpoint._OPTIMIZER_NON_PARALLEL_NAMES_KEY]
+        with pytest.raises(ValueError, match='legacy non-parallel optimizer parameters'):
+            checkpoint.align_state_dict_names(target, model_state, target_opt, old)
+        load_from_rank_state_dicts(target, [model_state], target_opt, [old], device='cpu')
+        assert_equal(source_opt.state[source.left], target_opt.state[target.left])
+        assert_equal(source_opt.state[source.right], target_opt.state[target.right])
+        target = wrapper(type(child)(), ['left', 'right'])
+        target_opt = build_optimizer(target, torch.optim.Adam, lr=0.02)
+        target_opt.load_state_dict(old)
+        assert_equal(source_opt.state[source.right], target_opt.state[target.right])
+        target_opt.state.clear()
+        load_from_rank_state_dicts(target, [model_state], target_opt, [old], device='cpu')
+        assert_equal(source_opt.state[source.left], target_opt.state[target.left])
+        assert_equal(source_opt.state[source.right], target_opt.state[target.right])
+
+
 # The general path copies the short runs of these small tensors by positions by default;
 # a minimum run of 1 copies them as slices, and a block of 1 splits the positions into many batches.
 @pytest.mark.parametrize('min_slice_run, block_numel', [

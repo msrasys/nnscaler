@@ -21,6 +21,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# Keep this optional rank-local identity metadata outside OptimizerExtraState so
+# readers of the earlier dataclass can still deserialize the checkpoint.
+_OPTIMIZER_NON_PARALLEL_NAMES_KEY = '_nnscaler_non_parallel_param_names'
+
+
+def _check_non_parallel_param_order(optimizer, state_dict):
+    saved = state_dict.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+    if saved is not None and saved != optimizer._non_parallel_param_names:
+        raise ValueError('Cannot load optimizer: non-parallel parameter order changed')
+
+
 class _LazyStateDict(Mapping[str, Any]):
     """Read values on demand without retaining reconstructed full tensors."""
 
@@ -501,8 +512,12 @@ def load_from_rank_state_dicts(
         else: # no zero
             # Non-parallel parameters outside ZeRO buckets retain their registration order.
             # we will read the non-parallel optimizer state from rank 0
-            target_param_names = {name for name, param in module.named_parameters() if param.requires_grad}
-            non_parallel_names = [name for name in non_parallel_states if name in target_param_names]
+            non_parallel_names = optimizer_state_dicts[0].get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+            if non_parallel_names is None:
+                # Legacy checkpoints had only positional states. Keep their original
+                # convention when the model's parameter registration is unchanged.
+                target_param_names = {name for name, param in module.named_parameters() if param.requires_grad}
+                non_parallel_names = [name for name in non_parallel_states if name in target_param_names]
             locations = opt_extra_states[0].parallel_module_locs.values()
             parallel_indices = {index for loc in locations for index in range(loc.offset, loc.offset + loc.count)}
             source_indices = [
@@ -688,7 +703,13 @@ def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_di
         raise ValueError("Cannot check the optimizer state dict: the optimizer must be created by build_optimizer")
     if ParallelModule.EXTRA_STATE_KEY not in optimizer_state_dict:
         raise ValueError(f"Cannot check the optimizer state dict: missing {ParallelModule.EXTRA_STATE_KEY}")
+    _check_non_parallel_param_order(optimizer, optimizer_state_dict)
     saved = OptimizerExtraState(**optimizer_state_dict[ParallelModule.EXTRA_STATE_KEY])
+    if (optimizer._non_parallel_param_names and _OPTIMIZER_NON_PARALLEL_NAMES_KEY not in optimizer_state_dict
+            and saved.non_parallel_extra_state is None):
+        # Positional loading cannot tell which ordinary parameter owned a legacy
+        # optimizer slot. The trainer can rebuild these slots from the rank files.
+        raise ValueError('Cannot verify the order of legacy non-parallel optimizer parameters')
     for field_name in ('parallel_module_locs', 'non_parallel_param_locs'):
         if asdict(saved)[field_name] != asdict(current)[field_name]:
             raise ValueError(f"Cannot load the optimizer state dict: {field_name} changed")
