@@ -7,7 +7,8 @@ import importlib
 import inspect
 from pathlib import Path
 import sys
-import traceback
+import linecache
+from functools import lru_cache
 
 from typing import List, Tuple, Optional
 
@@ -86,17 +87,27 @@ class FrameRecord:
             return ''
 
 
-def get_frame_record() -> Optional[FrameRecord]:
-    # record code frame, include filename, line number, and function name
-    frame_record = None
+@lru_cache(maxsize=1)
+def _ignored_frame_directories():
     cube_path = str(Path(importlib.util.find_spec('nnscaler').origin).parent) + '/'  # the cube path
     torch_path = str(Path(importlib.util.find_spec('torch').origin).parent) + '/'  # the torch path
-    ignore_dirs = [cube_path, torch_path]
-    # the last frame is the current frame [get_frame_record], so we need to skip it
-    for frame in traceback.extract_stack()[-2::-1]:
-        if any(p in frame.filename for p in ignore_dirs):
-            continue
-        frame_record = FrameRecord(frame.filename, frame.lineno, frame.line, frame.name)
-        break
-    return frame_record
+    return cube_path, torch_path
 
+
+def get_frame_record() -> Optional[FrameRecord]:
+    # Only the nearest user frame is needed. Extracting the entire stack also
+    # looks up source/bytecode positions for every internal tracer frame.
+    frame = sys._getframe(1)
+    try:
+        ignore_dirs = _ignored_frame_directories()
+        while frame is not None:
+            filename = frame.f_code.co_filename
+            if not any(p in filename for p in ignore_dirs):
+                lineno = frame.f_lineno
+                linecache.checkcache(filename)
+                line = linecache.getline(filename, lineno, frame.f_globals).strip()
+                return FrameRecord(filename, lineno, line, frame.f_code.co_name)
+            frame = frame.f_back
+        return None
+    finally:
+        del frame
