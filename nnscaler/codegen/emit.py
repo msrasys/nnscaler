@@ -61,7 +61,7 @@ def collect_known_vids(
         vid_to_svar (Dict[int, str], optional): records `value_id -> <shape_var>` for tensor dims.
     """
     if isinstance(obj, IRTensor):
-        if obj.is_scalar_tensor():
+        if obj.is_attr() or obj.is_scalar_tensor():
             return
         # Leading `_` guarantees a valid Python identifier even if `var_name` starts with `_<digit>`.
         if var_name.isidentifier():

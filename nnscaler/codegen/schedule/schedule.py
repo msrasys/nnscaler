@@ -612,8 +612,6 @@ class ScheduleCodeGen(FuncEmission):
             micro_vid_to_svar: Dict[int, Dict[int, str]] = defaultdict(dict)
 
             def _record(obj: Any, line_idx: int, target_vids: Dict[int, str], target_svars: Dict[int, str]) -> None:
-                if isinstance(obj, IRTensor) and obj.is_attr():
-                    return
                 new_shapes: Dict[str, str] = {}
                 collect_known_vids(self.tensor_name(obj), obj, target_vids, new_shapes, target_svars)
                 for svar, rhs in new_shapes.items():
