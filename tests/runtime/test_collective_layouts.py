@@ -122,6 +122,33 @@ def _rooted_layout_worker(async_op):
         AsyncCommHandler().drain_sends()
         AsyncCommHandler().check_clear()
 
+    # Dynamic shape runtime sync (`shape=(None, 6)`) with a runtime size (18, 6) different from traced (12, 6).
+    dyn_base = torch.arange(108, dtype=torch.float64).reshape(18, 6)
+    for prim, operation in cases:
+        local = prim.dispatch(rank)
+        kwargs = {**local.kwargs, 'shape': (None, 6), 'dtype': torch.float64}
+        if operation is collectives.rdgather:
+            value = None if rank == 0 else torch.arange(36, dtype=torch.float64).reshape(6, 6) + rank * 100
+        else:
+            value = dyn_base + rank * 100 if local.inputs() else None
+        actual = operation(value, **kwargs, async_op=async_op)
+        if async_op and local.outputs():
+            actual = AsyncCommHandler().wait(actual)
+        if local.outputs():
+            if operation is collectives.rdscatter:
+                expected = dyn_base.chunk(3, dim=0)[order.index(rank)]
+            elif operation is collectives.rdgather:
+                expected = torch.cat([torch.arange(36, dtype=torch.float64).reshape(6, 6) + source * 100 for source in order])
+            elif operation is collectives.rvscatter:
+                expected = dyn_base / 3
+            elif operation is collectives.rvgather:
+                expected = sum(dyn_base + source * 100 for source in order)
+            else:
+                expected = dyn_base
+            torch.testing.assert_close(actual, expected)
+        AsyncCommHandler().drain_sends()
+        AsyncCommHandler().check_clear()
+
     # These operations use global endpoints or return identical replicas;
     # their results do not depend on the group's logical rank order.
     actual = collectives.all_reduce(base + rank * 100, group_order, async_op=async_op)
