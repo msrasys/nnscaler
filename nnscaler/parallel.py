@@ -28,6 +28,7 @@ import torch
 import torch.distributed
 
 from nnscaler.codegen import ModuleCodeGen
+from nnscaler.codegen.serialization import CodegenPickler
 from nnscaler.codegen.schedule.schedule import ScheduleCodeGen
 
 from nnscaler.execplan import ExecutionPlan
@@ -1043,18 +1044,12 @@ _gen_rank_code_worker_args: Optional[_GenRankCodeArgs] = None
 def _dump_codegen_worker_args(args: _GenRankCodeArgs, path: Path) -> None:
     with path.open('w+b') as stream, recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
         try:
-            from cloudpickle import CloudPickler
-        except ImportError:
-            pass  # Support checkouts used with an older installed dependency set.
-        else:
-            try:
-                IR.dump(args, stream, pickler_type=CloudPickler)
-                return
-            except (pickle.PicklingError, AttributeError, TypeError, ValueError, RecursionError, NotImplementedError) as exc:
-                logger.debug("Falling back to dill for rank code generation: %s", exc)
-                stream.seek(0)
-                stream.truncate()
-        IR.dump(args, stream)
+            IR.dump(args, stream, pickler_type=partial(CodegenPickler, module_codegen=args[0]))
+        except (pickle.PicklingError, AttributeError, TypeError, RecursionError) as exc:
+            logger.debug("Falling back to dill for rank code generation: %s", exc)
+            stream.seek(0)
+            stream.truncate()
+            IR.dump(args, stream)
 
 
 def _init_gen_rank_code_worker(payload_path: Path) -> None:

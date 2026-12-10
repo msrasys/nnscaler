@@ -230,7 +230,6 @@ def test_dumps_from_threads_keep_their_cells():
 @pytest.mark.parametrize('fallback', [False, True])
 def test_codegen_worker_stream_keeps_closures_and_ir_cells(tmp_path, monkeypatch, fallback):
     import pickle
-    import cloudpickle
     import nnscaler.parallel as parallel
     from nnscaler.ir.cten import IR, IRObject
 
@@ -243,14 +242,14 @@ def test_codegen_worker_stream_keeps_closures_and_ir_cells(tmp_path, monkeypatch
 
     if fallback:
         class PartialWrite:
-            def __init__(self, stream):
+            def __init__(self, stream, **kwargs):
                 self.stream = stream
 
             def dump(self, obj):
                 self.stream.write(b'partial payload')
                 raise pickle.PicklingError('unsupported callable')
 
-        monkeypatch.setattr(cloudpickle, 'CloudPickler', PartialWrite)
+        monkeypatch.setattr(parallel, 'CodegenPickler', PartialWrite)
 
     filename = tmp_path / 'worker-args.pkl'
     parallel._dump_codegen_worker_args((node, emit, shared), filename)
@@ -261,3 +260,25 @@ def test_codegen_worker_stream_keeps_closures_and_ir_cells(tmp_path, monkeypatch
     assert aliases[0] is restored.input(0)
     assert aliases[0].cell is restored and aliases[0].device == (3,)
     assert '__getstate__' not in IRObject.__dict__
+
+
+def test_codegen_worker_stream_preserves_shared_nonlocal(tmp_path):
+    from nnscaler.ir.cten import IR
+    from nnscaler.parallel import _dump_codegen_worker_args
+
+    count = 0
+
+    def advance():
+        nonlocal count
+        count += 1
+
+    def read():
+        return count
+
+    path = tmp_path / 'args.pkl'
+    _dump_codegen_worker_args((None, advance, read, read.__closure__[0]), path)
+    with path.open('rb') as stream:
+        _, write, load, cell = IR.load(stream)
+    write()
+    assert load() == cell.cell_contents == 1
+    assert write.__closure__[0] is load.__closure__[0] is cell
