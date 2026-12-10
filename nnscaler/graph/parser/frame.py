@@ -7,8 +7,8 @@ from itertools import islice
 import logging
 from pathlib import Path
 import time
+from tempfile import TemporaryDirectory
 from typing import List, Any, Dict, Tuple, Optional
-from uuid import uuid4
 
 from nnscaler.flags import CompileFlag
 from nnscaler.ir.cten import IRTensor
@@ -19,14 +19,12 @@ _logger = logging.getLogger(__name__)
 
 
 def _atomic_torch_save(content: Any, path: Path):
-    # Keep the temporary file on the destination filesystem so rename is atomic.
-    # Pass a path to torch.save to retain its native file writer.
-    temp_path = path.with_name(f'.{path.name}.{uuid4().hex}.tmp')
-    try:
+    # torch.save embeds the basename in ZIP member names. Stage in a sibling
+    # directory to keep the archive stable while retaining the native writer.
+    with TemporaryDirectory(prefix='.nnscaler-shard-', dir=path.parent) as tmpdir:
+        temp_path = Path(tmpdir) / path.name
         torch.save(content, temp_path)
         temp_path.replace(path)
-    finally:
-        temp_path.unlink(missing_ok=True)
 
 
 class Frame:

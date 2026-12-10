@@ -40,6 +40,18 @@ def test_save_attr_content_index(tmp_path: Path, max_workers):
     }
 
 
+def test_save_attr_content_repeated_bytes(tmp_path: Path):
+    frame = Frame()
+    for i in range(3):
+        frame.add_attr(IRFullTensor((4,), name=f'w{i}'), torch.arange(4) + i, f'w{i}')
+
+    stem = tmp_path / 'fullmodel.pt'
+    frame.save_attr_content(stem, params_per_file=4, max_workers=1)
+    first = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    frame.save_attr_content(stem, params_per_file=4, max_workers=3)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == first
+
+
 @pytest.mark.parametrize('num_tensors', [0, 1])
 def test_save_attr_content_single_chunk(tmp_path: Path, num_tensors):
     frame = Frame()
