@@ -2222,7 +2222,7 @@ class ParallelModule(CubeModule):
             return rank_idx, reducer.ranks
 
     def _add_extra_state(self, state_dict, prefix) -> None:
-        state_dict[f'{prefix}{self.EXTRA_STATE_KEY}'] = asdict(
+        extra = asdict(
             ExtraState(
                 rank=self.rank,
                 compute_config=self.compute_config,
@@ -2233,6 +2233,8 @@ class ParallelModule(CubeModule):
                 **asdict(self._zero_metadata),
             )
         )
+        self.compute_config._omit_checkpoint_defaults(extra['compute_config'])
+        state_dict[f'{prefix}{self.EXTRA_STATE_KEY}'] = extra
 
     def _remove_extra_state(self, state_dict, prefix) -> None:
         state_dict.pop(f'{prefix}{self.EXTRA_STATE_KEY}', None)

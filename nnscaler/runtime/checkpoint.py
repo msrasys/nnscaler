@@ -629,7 +629,7 @@ def _rank_state_dict_parts(
     opt_metadata['param_groups'][0]['params'] = list(range(total))
     # Like a trimmed merged checkpoint, this is a shard in the destination
     # layout. A pre-load hook may pass it to the standard sharded loader.
-    opt_metadata[ParallelModule.EXTRA_STATE_KEY] = asdict(target_opt_extra)
+    opt_metadata[ParallelModule.EXTRA_STATE_KEY] = target_opt_extra.to_checkpoint_dict()
     if optimizer._non_parallel_param_names:
         opt_metadata[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
     yield opt_metadata

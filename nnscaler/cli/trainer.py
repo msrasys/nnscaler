@@ -914,6 +914,7 @@ class Trainer:
             'nnscaler': nnscaler.__version__,
         }
 
+        self.train_args.compute_config._omit_checkpoint_defaults(state_dict['train_args']['compute_config'])
         if self._is_resumable_dataloader():
             state_dict['dataloader'] = self.dataloader['train'].state_dict()  # problematic
 

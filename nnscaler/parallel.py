@@ -402,6 +402,19 @@ class ComputeConfig:
 
         return graph.sched
 
+    @classmethod
+    def _omit_checkpoint_defaults(cls, config: Dict[str, Any]) -> None:
+        """Keep default configurations readable by older rank-checkpoint loaders.
+
+        Those loaders construct ComputeConfig with keyword arguments from the
+        checkpoint. A missing key round-trips to its default in newer readers.
+        Keep explicit non-default settings so unsupported configurations fail
+        visibly instead of being silently reinterpreted.
+        """
+        for name in ('pipeline_deallocate_outputs', 'reducer_none_grad', 'param_init_strategy', 'param_init_seed'):
+            if name in config and config[name] == getattr(cls, name):
+                del config[name]
+
     @property
     def gpu_config(self) -> Dict[str, int]:
         return {
@@ -1796,6 +1809,14 @@ class OptimizerExtraState:
         if self.non_parallel_extra_state is not None and isinstance(self.non_parallel_extra_state, dict):
             self.non_parallel_extra_state = ExtraState(**self.non_parallel_extra_state)
 
+    def to_checkpoint_dict(self) -> Dict[str, Any]:
+        state = asdict(self)
+        for config in state['parallel_module_configs'].values():
+            ComputeConfig._omit_checkpoint_defaults(config)
+        if state['non_parallel_extra_state'] is not None:
+            ComputeConfig._omit_checkpoint_defaults(state['non_parallel_extra_state']['compute_config'])
+        return state
+
 
 class ParallelOptimizer(torch.optim.Optimizer):
     """
@@ -2255,7 +2276,7 @@ def build_optimizer(
     orig_state_dict = optimizer.state_dict
     def _patched_state_dict(self):
         state_dict = orig_state_dict()
-        state_dict[ParallelModule.EXTRA_STATE_KEY] = asdict(optimizer._extra_state)
+        state_dict[ParallelModule.EXTRA_STATE_KEY] = optimizer._extra_state.to_checkpoint_dict()
         if self._non_parallel_param_names:
             state_dict[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(self._non_parallel_param_names)
         return state_dict
@@ -2942,7 +2963,7 @@ def _trim_optimizer_merged_state_dict(
     new_optimizer_state_dict['param_groups'] = copy.deepcopy(optimizer_state_dict['param_groups'])
     new_optimizer_state_dict['param_groups'][0]['params'] = list(range(new_cur))
     # the sharded loader checks the optimizer layout against it, as optimizer.state_dict() carries it
-    new_optimizer_state_dict[ParallelModule.EXTRA_STATE_KEY] = asdict(opt_extra_state)
+    new_optimizer_state_dict[ParallelModule.EXTRA_STATE_KEY] = opt_extra_state.to_checkpoint_dict()
 
     return new_optimizer_state_dict
 
@@ -4180,7 +4201,7 @@ def trimmed_broadcast_merged_state_dict(
                     trimmed_opt_state_dict = _receive_trimmed_opt_state_dict(src_rank, group=pg)
                     # only states and param groups are transferred; restore the extra state like
                     # _trim_optimizer_merged_state_dict does on the source rank
-                    trimmed_opt_state_dict[ParallelModule.EXTRA_STATE_KEY] = asdict(optimizer._extra_state)
+                    trimmed_opt_state_dict[ParallelModule.EXTRA_STATE_KEY] = optimizer._extra_state.to_checkpoint_dict()
                 else:
                     trimmed_opt_state_dict = None
 
