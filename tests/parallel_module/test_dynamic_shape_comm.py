@@ -77,6 +77,18 @@ class _DataDepPP(torch.nn.Module):
         return out.sum()
 
 
+def _assert_grads_close(m, ref, scale: int = 1, atol: float = 1e-4):
+    m.sync_grad()
+    ref_params = dict(ref.named_parameters())
+    checked = 0
+    for attr_name, param in m.named_parameters():
+        meta = m.fullmap[attr_name]
+        assert param.grad is not None, f'missing grad for {meta.orig_name}'
+        torch.testing.assert_close(param.grad, ref_params[meta.orig_name].grad * scale, atol=atol, rtol=1e-4)
+        checked += 1
+    assert checked > 0
+
+
 def _worker_compile_time_pp(savedir: str, plan_ngpus: int, runtime_ngpus: int):
     nnscaler.init()
     rank = torch.distributed.get_rank()
@@ -132,6 +144,7 @@ def _worker_compile_time_pp(savedir: str, plan_ngpus: int, runtime_ngpus: int):
     r1.backward()
     assert torch.allclose(losses[0], r0, atol=1e-4)
     assert torch.allclose(losses[1], r1, atol=1e-4)
+    _assert_grads_close(m, ref, scale=runtime_ngpus // plan_ngpus)
 
     # Also test infer_step with another pair of dynamic shapes.
     s2 = {
@@ -187,6 +200,7 @@ def _worker_tensor_pp(savedir: str):
     r1.backward()
     assert torch.allclose(losses[0], r0, atol=1e-4)
     assert torch.allclose(losses[1], r1, atol=1e-4)
+    _assert_grads_close(m, ref)
     with torch.no_grad():
         ilosses = m.infer_step([s1, s0])
         assert torch.allclose(ilosses[0], ref(s1), atol=1e-4)
@@ -241,6 +255,7 @@ def _worker_data_dep_pp(savedir: str, async_comm: bool):
         r1.backward()
         assert torch.allclose(losses[0], r0, atol=1e-4)
         assert torch.allclose(losses[1], r1, atol=1e-4)
+        _assert_grads_close(m, ref)
         with torch.no_grad():
             ilosses = m.infer_step([s1, s0])
             assert torch.allclose(ilosses[0], ref(s1), atol=1e-4)
