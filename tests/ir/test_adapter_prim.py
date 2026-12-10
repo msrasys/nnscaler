@@ -212,7 +212,7 @@ def test_collect_known_vids_and_resolve_prim_shape_guards():
     zero_full.dim_tracks = (ValueTrack(is_constant=False), ValueTrack.new([]))
     zero_sub = _set_device(zero_full.tosub(), 0)
     known = {}
-    collect_known_vids('z', zero_sub, known)
+    collect_known_vids('z', zero_sub, known, {})
     assert zero_full.dim_tracks[0].value_id not in known
 
     move_zero = primitives.MovePrim([zero_sub], [_set_device(zero_full.tosub(), 1)])

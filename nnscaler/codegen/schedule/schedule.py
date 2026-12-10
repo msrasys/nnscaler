@@ -83,10 +83,12 @@ class ScheduleCodeGen(FuncEmission):
             'import torch', 'import nnscaler', '']
         # module member name
         self.symbols = SymbolTable()
-        # Cache of `_compute_adapter_shapes`:
-        # (id(execplan), is_train) -> {(plan_devid, line_idx): [shape_arg_expr_for_prim0, shape_arg_expr_for_prim1, ...]}
-        # Avoids re-scanning all devices for every device's `_gen()` call.
-        self._adapter_shapes_cache: Dict[Tuple[int, bool], Dict[Tuple[int, int], List[str]]] = {}
+        # Caches populated by `_compute_adapter_shapes`:
+        # id(execplan) -> {(plan_devid, line_idx): [shape_arg_expr, ...]}
+        self._adapter_shapes_cache: Dict[int, Dict[Tuple[int, int], List[str]]] = {}
+        # id(execplan) -> {(plan_devid, produce_line_idx): ['<var>_shape = <var>.shape', ...]}
+        # `produce_line_idx == -1` denotes graph inputs saved at the top of `_train_step`/`_infer_step`.
+        self._saved_shapes_cache: Dict[int, Dict[Tuple[int, int], List[str]]] = {}
 
     def gen(self, device: int, outfile=None, attach=None):
         """
@@ -334,9 +336,12 @@ class ScheduleCodeGen(FuncEmission):
                     # release code will be deferred.
                     pending_weight_release_codes.clear()
 
-                train_adapter_shapes = self._compute_adapter_shapes(execplan, is_train=True)
+                adapter_shapes, saved_shapes = self._compute_adapter_shapes(execplan)
+                if init_saves := saved_shapes.get((device_map, -1)):
+                    _append_code(fb, init_saves)
                 for line, node in enumerate(device_nodes):
-                    codes = self.emit_node(execplan, node, extra_shape_args=train_adapter_shapes.get((device_map, line)))
+                    codes = self.emit_node(execplan, node, extra_shape_args=adapter_shapes.get((device_map, line)))
+                    save_codes = saved_shapes.get((device_map, line), [])
                     tensors = lifetime.release_tensors_after_line(line)
                     release_codes = (
                         [self.emit_release(tensors)]
@@ -366,7 +371,7 @@ class ScheduleCodeGen(FuncEmission):
                         pending_weight_codes.extend(codes_weight)
                         pending_weight_release_codes.extend(release_codes)
                         release_codes = []
-                        _append_code(fb, codes_input, self._get_node_stream(execplan, node))
+                        _append_code(fb, codes_input + save_codes, self._get_node_stream(execplan, node))
                     elif (
                         use_scheduler
                         and _is_backward_segment(node)
@@ -383,6 +388,8 @@ class ScheduleCodeGen(FuncEmission):
                         pending_weight_release_codes.extend(release_codes)
                         release_codes = []
                     else:
+                        if save_codes:
+                            codes = codes + save_codes
                         if pending_weight_node is not None:
                             # Standard pipeline adapters only consume gradients produced by I
                             # and do not require W to finish. Events can still encode a
@@ -439,12 +446,7 @@ class ScheduleCodeGen(FuncEmission):
         buffered_codes.clear()
         gencode.clear()
         # infer code
-        # Check across all devices: if another device has backward nodes, its `_infer_step`
-        # resolves dynamic adapter shapes with `is_train=False`, so aliasing `_infer_step = _train_step`
-        # on a backward-free device could mismatch sender/receiver shape sync decisions.
-        # In one sentence, we need to make sure all devices go the same branch
-        # (reuse `train_step` or generate a separate `infer_step`)
-        if not any(not n.isfw() for d in self.devices for n in execplan.seq(d)):
+        if not any(not node.isfw() for node in device_nodes):
             gencode += [f'_infer_step{fn_name_suffix} = _train_step{fn_name_suffix}']
         else:
             with FunctionBlock(func_name='_infer_step' + fn_name_suffix, args=args) as fb:
@@ -452,16 +454,20 @@ class ScheduleCodeGen(FuncEmission):
                 # body code
                 if len(device_nodes) == 0:
                     _append_code(fb, 'pass')
-                infer_adapter_shapes = self._compute_adapter_shapes(execplan, is_train=False)
+                adapter_shapes, saved_shapes = self._compute_adapter_shapes(execplan)
+                if init_saves := saved_shapes.get((device_map, -1)):
+                    _append_code(fb, init_saves)
                 for line, node in enumerate(device_nodes):
                     if not node.isfw(): continue  # skip backward segments and adapters
                     # execute
                     codes = self.emit_node(
                         execplan, node, force_no_grad=True,
-                        extra_shape_args=infer_adapter_shapes.get((device_map, line)),
+                        extra_shape_args=adapter_shapes.get((device_map, line)),
                     )
                     _append_code(fb, codes, self._get_node_stream(execplan, node))
                     # release
+                    if save_codes := saved_shapes.get((device_map, line)):
+                        _append_code(fb, save_codes)
                     tensors = lifetime.release_tensors_after_line(line)
                     tensors = [t for t in tensors if isinstance(t, IRTensor) and not t.is_grad()]
                     if len(tensors) > 0 : # not necessarily to have one after each line
@@ -567,12 +573,16 @@ class ScheduleCodeGen(FuncEmission):
     def _compute_adapter_shapes(
         self,
         execplan: ExecutionPlan,
-        is_train: bool,
-    ) -> Dict[Tuple[int, int], List[str]]:
-        """Resolve dynamic `SHAPE_COMM_PRIMS` shape arguments symmetrically across all ranks."""
-        cache_key = (id(execplan), is_train)
+    ) -> Tuple[Dict[Tuple[int, int], List[str]], Dict[Tuple[int, int], List[str]]]:
+        """Resolve dynamic `SHAPE_COMM_PRIMS` shape arguments symmetrically across all ranks.
+
+        Returns `(adapter_shapes, saved_shapes)` where `saved_shapes[(devid, line)]` lists
+        `<var>_shape = <var>.shape` statements emitted right after `<var>` is produced
+        (`line == -1` for graph inputs) for tensors whose shape is needed by a later dynamic adapter.
+        """
+        cache_key = id(execplan)
         if cache_key in self._adapter_shapes_cache:
-            return self._adapter_shapes_cache[cache_key]
+            return self._adapter_shapes_cache[cache_key], self._saved_shapes_cache[cache_key]
 
         has_dynamic = any(
             isinstance((u := n.cell if isinstance(n, ExeReuseCell) else n), IRAdapter)
@@ -583,22 +593,36 @@ class ScheduleCodeGen(FuncEmission):
         )
         if not has_dynamic:
             self._adapter_shapes_cache[cache_key] = {}
-            return {}
+            self._saved_shapes_cache[cache_key] = {}
+            return {}, {}
 
-        graph_input_objs = {self.tensor_name(t): t for t in execplan.graph.inputs()}
-        # (adapter_cid, micro_idx, prim_oid) -> {receiver_devid: resolved_shape_expr_or_None}
-        receiver_exprs: Dict[Tuple[int, int, int], Dict[int, Optional[str]]] = defaultdict(dict)
+        # prim receiver expressions keyed by (adapter_cid, micro_idx, prim_oid) and receiver devid
+        # (adapter_cid, micro_idx, prim_oid) -> {receiver_devid: (resolved_shape_expr_or_None, used_shape_vars)}
+        receiver_exprs: Dict[Tuple[int, int, int], Dict[int, Tuple[Optional[str], List[str]]]] = defaultdict(dict)
+        # adapter callsites keyed by (plan_devid, line_idx) with details of the prims of an adapter involved
         # (plan_devid, line_idx) -> [(prim_key, is_receiver, fallback_shape_template), ...]
         callsites: Dict[Tuple[int, int], List[Tuple[Tuple[int, int, int], bool, Tuple[Optional[int], ...]]]] = defaultdict(list)
+        # plan_devid -> {shape_var_name: (shape_rhs_expr, produce_line_idx)}
+        shape_var_origin: Dict[int, Dict[str, Tuple[str, int]]] = defaultdict(dict)
 
         for devid in self.devices:
-            seq = execplan.seq(devid)
-            lc = LifeCycle(seq, [], execplan.outputs())
-            live_graph_inputs = dict(graph_input_objs)
-            live_objs: Dict[int, Dict[str, Any]] = defaultdict(dict)
-            for line, node in enumerate(seq):
-                if not is_train and not node.isfw():
-                    continue
+            graph_vids: Dict[int, str] = {}
+            graph_vid_to_svar: Dict[int, str] = {}
+            micro_vids: Dict[int, Dict[int, str]] = defaultdict(dict)
+            micro_vid_to_svar: Dict[int, Dict[int, str]] = defaultdict(dict)
+
+            def _record(obj: Any, line_idx: int, target_vids: Dict[int, str], target_svars: Dict[int, str]) -> None:
+                if isinstance(obj, IRTensor) and obj.is_attr():
+                    return
+                new_shapes: Dict[str, str] = {}
+                collect_known_vids(self.tensor_name(obj), obj, target_vids, new_shapes, target_svars)
+                for svar, rhs in new_shapes.items():
+                    shape_var_origin[devid].setdefault(svar, (rhs, line_idx))
+
+            for t in execplan.graph.inputs():
+                _record(t, -1, graph_vids, graph_vid_to_svar)
+
+            for line, node in enumerate(execplan.seq(devid)):
                 mid = node.micro_idx if isinstance(node, ExeReuseCell) else 0
                 unwrap = node.cell if isinstance(node, ExeReuseCell) else node
                 if isinstance(unwrap, IRAdapter) and not unwrap.is_custom_autograd:
@@ -607,18 +631,17 @@ class ScheduleCodeGen(FuncEmission):
                         if (tmpl := dynamic_shape_template(p)) is not None
                     ]
                     if dyn_prims:
-                        known_vids: Optional[Dict[int, str]] = None
+                        known_vids = {**graph_vids, **micro_vids[mid]}
+                        vid_to_svar = {**graph_vid_to_svar, **micro_vid_to_svar[mid]}
                         for prim, tmpl in dyn_prims:
                             key = (unwrap.cid, mid, prim.oid)
                             is_recv = is_shape_prim_receiver(prim, devid)
                             if is_recv:
-                                if known_vids is None:
-                                    known_vids = {}
-                                    for vname, obj in live_graph_inputs.items():
-                                        collect_known_vids(vname, obj, known_vids)
-                                    for vname, obj in live_objs[mid].items():
-                                        collect_known_vids(vname, obj, known_vids)
-                                receiver_exprs[key][devid] = resolve_prim_shape_expr(prim, known_vids)
+                                used_vids: set = set()
+                                expr = resolve_prim_shape_expr(prim, known_vids, used_vids)
+                                # exclude value IDs from IRObject
+                                used_svars = [vid_to_svar[v] for v in used_vids if v in vid_to_svar]
+                                receiver_exprs[key][devid] = (expr, used_svars)
                             callsites[(devid, line)].append((key, is_recv, tmpl))
                 # `BACKWARD_WEIGHT` binds no variables; its `outputs()` are already-produced `input_grads`.
                 # TODO: this is an inconsistency that may need polishing in future:
@@ -626,27 +649,32 @@ class ScheduleCodeGen(FuncEmission):
                 # but their `outputs()` still return the `input_grads` IR objects
                 if not (isinstance(node, ExeReuseCell) and node.action == ScheduleAction.BACKWARD_WEIGHT):
                     for out in node.outputs():
-                        if not (isinstance(out, IRTensor) and out.is_attr()):
-                            live_objs[mid][self.tensor_name(out)] = out
-                released = lc.release_tensors_after_line(line)
-                if not is_train:
-                    released = [t for t in released if isinstance(t, IRTensor) and not t.is_grad()]
-                for t in released:
-                    tname = self.tensor_name(t)
-                    live_objs[mid].pop(tname, None)
-                    live_graph_inputs.pop(tname, None)
+                        _record(out, line, micro_vids[mid], micro_vid_to_svar[mid])
 
-        resolved = {
-            (devid, line): [
-                (receiver_exprs[key][devid] if is_recv else '()')
-                if (receiver_exprs.get(key) and all(e is not None for e in receiver_exprs[key].values()))
-                else repr(tmpl)
-                for key, is_recv, tmpl in entries
-            ]
-            for (devid, line), entries in callsites.items()
-        }
+        resolved: Dict[Tuple[int, int], List[str]] = {}
+        saved_shapes: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+        for (devid, line), entries in callsites.items():
+            args: List[str] = []
+            # entries: list of prim details in the form of (key, is_recv, tmpl) of an adapter
+            for key, is_recv, tmpl in entries:
+                recv_map = receiver_exprs.get(key)
+                if recv_map and all(expr is not None for expr, _ in recv_map.values()):
+                    if is_recv:
+                        expr, used_svars = recv_map[devid]
+                        args.append(expr)
+                        for svar in used_svars:
+                            if svar in shape_var_origin[devid]:
+                                rhs, prod_line = shape_var_origin[devid].pop(svar)
+                                saved_shapes[(devid, prod_line)].append(f'{svar} = {rhs}')
+                    else:
+                        args.append('()')
+                else:
+                    args.append(repr(tmpl))
+            resolved[(devid, line)] = args
+
         self._adapter_shapes_cache[cache_key] = resolved
-        return resolved
+        self._saved_shapes_cache[cache_key] = dict(saved_shapes)
+        return resolved, self._saved_shapes_cache[cache_key]
 
     def emit_node(
         self,

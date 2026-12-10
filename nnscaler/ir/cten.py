@@ -775,18 +775,39 @@ class SymExpr:
     PY_OPS = {'add': '+', 'sub': '-', 'mul': '*', 'floordiv': '//'}
 
     @classmethod
-    def to_py_expr(cls, expr: Any, known_vids: Dict[int, str]) -> Optional[str]:
-        """Compile a `SymExpr` into a runtime Python expression using `known_vids` (`value_id -> expr`)."""
+    def to_py_expr(
+        cls,
+        expr: Any,
+        known_vids: Dict[int, str],
+        used_vids: Optional[set] = None,
+    ) -> Optional[str]:
+        """
+        Compile a `SymExpr` into a runtime Python expression using `known_vids` (`value_id -> expr`).
+
+        If you provide a `used_vids` set, it will be populated with the value IDs that are actually used in the compiled expression.
+
+        Args:
+            expr: The symbolic expression to compile.
+            known_vids: A dictionary mapping value IDs to their corresponding Python expressions.
+            used_vids: An optional set to track which value IDs are used in the compiled expression.
+
+        Returns:
+            The compiled Python expression as a string if it can be resolved, or None otherwise.
+        """
         if isinstance(expr, int) and not isinstance(expr, bool):
             return repr(expr)
         if isinstance(expr, str) and expr.startswith('#'):
-            return known_vids.get(int(expr[1:]))
+            vid = int(expr[1:])
+            res = known_vids.get(vid)
+            if res is not None and used_vids is not None:
+                used_vids.add(vid)
+            return res
         if isinstance(expr, tuple) and len(expr) == 3:
             py_op = cls.PY_OPS.get(expr[0])
             if py_op is None:
                 return None
-            l_code = cls.to_py_expr(expr[1], known_vids)
-            r_code = cls.to_py_expr(expr[2], known_vids)
+            l_code = cls.to_py_expr(expr[1], known_vids, used_vids)
+            r_code = cls.to_py_expr(expr[2], known_vids, used_vids)
             return None if (l_code is None or r_code is None) else f'({l_code} {py_op} {r_code})'
         return None
 
