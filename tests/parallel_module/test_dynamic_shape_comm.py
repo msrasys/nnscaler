@@ -328,6 +328,27 @@ def test_dynamic_shape_pp_compile_only_cpu(tmp_path):
         for code in gencodes3 for ln in code.splitlines()
     )
 
+    # 4. `trace_strategy='meta'` must preserve `mark_dynamic` across dummy-input placement.
+    d4 = tmp_path / 'meta_pp'
+    parallelize(
+        _TensorPP(),
+        {'x': mark_dynamic(torch.randn(2, 8, 16), [0, 1])},
+        'pp',
+        ComputeConfig(
+            plan_ngpus=2, runtime_ngpus=2, use_end2end=True, trace_strategy='meta',
+            param_init_strategy='shard',
+            pas_config={'pipeline_nstages': 2, 'pipeline_nmicros': 2, 'pipeline_scheduler': '1f1b'},
+        ),
+        gen_savedir=str(d4),
+        load_module=False,
+    )
+    gencodes4 = [p.read_text() for p in sorted(d4.rglob('gencode*.py'))]
+    assert any('_shape = ' in code and '.shape' in code for code in gencodes4)
+    assert any(
+        'aexecute(model.adapter' in ln and '_shape[' in ln and 'None' not in ln
+        for code in gencodes4 for ln in code.splitlines()
+    )
+
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason='requires >= 2 GPUs')
 def test_dynamic_shape_pp_compile_time_resolution_2gpu():
