@@ -40,7 +40,11 @@ If a tensor is represented as `'m^ kd+'`, it indicates the tensor has two dimens
 
     2) `'?'`: this special identifier indicates the value is not a tensor, which will be ignored
 
-  To infer the output shape, the identifiers in output tensors must be 1) appear in inputs or 2) numeric string.
+  To infer the output shape, each identifier in an output tensor annotation must be:
+    1) present in the input tensor annotations,
+    2) a numeric string,
+    3) a same-named integer argument of the operator (e.g., `'a -> a n'` with `n: int`), or
+    4) `'?'` for a dimension of unknown, non-partitionable length.
 
 * Reductions
 
@@ -65,7 +69,7 @@ If a tensor is represented as `'m^ kd+'`, it indicates the tensor has two dimens
       return out
   ```
 
-  This can be represented by annotating a dimension using brackets `()`. The bracket contains multple identifiers (and their reductions), like `'(h t)'` here for the first dimension of the input tensor. To help system infer the number of `h` and `t` in the annotation, the function requires to put in a same-named argument `h` or `t` (`h=8` here in example).
+  This can be represented by annotating a dimension using brackets `()`. The bracket contains multiple identifiers (and their reductions), like `'(h t)'` here for the first dimension of the input tensor. To help the system infer the length of `h` and `t` in the annotation, the function requires a same-named integer argument `h` or `t` (`h=8` here in the example). Only identifiers whose lengths cannot be determined from standalone input tensor dimensions (i.e., hidden-dimension identifiers and output-only identifiers) are resolved from same-named integer arguments; if an identifier is given by both a standalone input dimension and a same-named argument, their lengths should be equal, as the result depends on the order of the inputs: if the standalone dimension comes in an input before the bracketed dimension, its length is used and the argument is ignored; otherwise the argument is used, and a standalone dimension of a different length makes the annotation not match.
 
 
 ## Register Python Functions as Operators

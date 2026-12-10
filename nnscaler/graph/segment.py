@@ -421,7 +421,7 @@ class IRSegment(IRCell):
             # filter out non-autograd operators
             if fgrad is None: continue
             if isinstance(consumer, IRPyFunc): continue
-            if any(isinstance(t, IRSubTensor) and t.requires_grad for t in consumer.outputs()):
+            if any(isinstance(t, IRSubTensor) and t.requires_grad for t in consumer.oobjs()):
                 consumers.append(consumer)
                 ctensors.append(ctensor)
 

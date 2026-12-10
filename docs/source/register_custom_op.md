@@ -149,6 +149,10 @@ This function has the following parameters:
     **Note:** `fake_fn` is not supported for `torch.autograd.Function`. If you need a fake function for an autograd op,
     wrap it in a plain function and register the wrapper instead.
     Default: None.
+- `data_dependent_shape` (`bool`): whether the lengths of output dimensions annotated with `'?'` depend on the runtime
+    values inside input tensors (e.g., `nonzero`-like ops or boolean-mask selection) rather than only on input shapes
+    and arguments. When `True`, those `'?'` output dimensions are always tracked as dynamic even if all input shapes
+    and non-tensor arguments are constant. Default: `False`.
 
 ## Fake Function (`fake_fn`)
 
@@ -419,9 +423,11 @@ A shape annotation may also include tensor-level gradient control after a `:` se
 
   '->' seperates the inputs (left) and outputs (right) and ',' separates each input and output tensor.
 
-  Identifiers in output tensor annotation needs to be
-  1) apearred in input tensor annotations
-  2) using numeric string
+  Each identifier in an output tensor annotation must be:
+  1) present in the input tensor annotations
+  2) a numeric string
+  3) a same-named integer argument of the operator (e.g., `'a -> a n'` with `n: int`)
+  4) `'?'` for a dimension of unknown, non-partitionable length
 
 ### Operator Partitioning Rule:
 
@@ -447,7 +453,7 @@ A shape annotation may also include tensor-level gradient control after a `:` se
       return out
   ```
 
-  This can be represented by annotating a dimension using brackets `()`. The bracket contains multple identifiers (and their reductions), like `'(h t)'` here for the first dimension of the input tensor. To help system infer the number of `h` and `t` in the annotation, the function requires to put in a same-named argument `h` or `t` (`h=8` here in example).
+  This can be represented by annotating a dimension using brackets `()`. The bracket contains multiple identifiers (and their reductions), like `'(h t)'` here for the first dimension of the input tensor. To help the system infer the length of `h` and `t` in the annotation, the function requires a same-named integer argument `h` or `t` (`h=8` here in the example). Only identifiers whose lengths cannot be determined from standalone input tensor dimensions (i.e., hidden-dimension identifiers and output-only identifiers) are resolved from same-named integer arguments; if an identifier is given by both a standalone input dimension and a same-named argument, their lengths should be equal, as the result depends on the order of the inputs: if the standalone dimension comes in an input before the bracketed dimension, its length is used and the argument is ignored; otherwise the argument is used, and a standalone dimension of a different length makes the annotation not match.
 
 ## Inplace Operators
 

@@ -24,6 +24,7 @@ from typing import BinaryIO, ClassVar, Iterable, List, Set, Tuple, Type, Union, 
 from collections import OrderedDict
 import copy
 import io
+import operator
 import threading
 import dill
 import torch
@@ -625,6 +626,100 @@ class IRCell:
         return val
 
 
+class SymExpr:
+
+    OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+
+    @classmethod
+    def track(cls, track: ValueTrack, value: int) -> Any:
+        """The expression of a value with `track` for `ValueTrack.sym_expr`.
+
+        A constant is its value, and the expression of a track with one is inlined,
+        so that expressions only refer to tracks without expressions.
+        """
+        if track.is_constant:
+            return value
+        if track.sym_expr is not None:
+            return track.sym_expr
+        # If the track has no expression yet, it is considered a leaf expression
+        # and represented by its value_id
+        return f'#{track.value_id}'
+
+    @classmethod
+    def dim(cls, tensor: IRTensor, dim: int) -> Any:
+        """The expression of a dim of an input tensor for `ValueTrack.sym_expr`.
+
+        A partitioned dynamic dim is unknown (None):
+        its track describes the full dim, e.g. `2 * b` for a shard of length b.
+        A constant dim has its shard length directly.
+        """
+        dt = tensor.dim_tracks[dim]
+        if dt.is_constant:
+            return tensor.shape[dim]
+        if tensor.is_partitioned_dim(dim):
+            # after partitioning, the exact length/expression of this dim is unknown
+            return None
+        return cls.track(dt, tensor.shape[dim])
+
+    @classmethod
+    def value(cls, v: Any) -> Any:
+        """The expression of an int or an IRObject of int, None for other values."""
+        if IR.is_object(v):
+            if isinstance(v.value, int) and not isinstance(v.value, bool):
+                return cls.track(v.value_track, v.value)
+            return None
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+    @classmethod
+    def op(cls, op: str, lhs: Any, rhs: Any) -> Any:
+        """The expression `(op, lhs, rhs)`, or None if an operand is unknown.
+
+        Constants are folded, so that equal values tend to have equal expressions,
+        e.g. `(s - 1) + 1` is `s` (a conv with kernel size 3 and padding 1), and `s - 1` is `s + -1`.
+        """
+        if lhs is None or rhs is None:
+            return None
+        if isinstance(lhs, int) and isinstance(rhs, int):
+            return cls.OPS[op](lhs, rhs)
+
+        # normalize
+        if op == 'sub' and isinstance(rhs, int):
+            op, rhs = 'add', -rhs
+        if op in ('add', 'mul') and isinstance(lhs, int):
+            lhs, rhs = rhs, lhs  # the constant goes to the right
+
+        # fold constants in nested expressions if possible
+        if isinstance(rhs, int) and isinstance(lhs, tuple) and lhs[0] == op and isinstance(lhs[2], int) \
+                and (op != 'floordiv' or rhs > 0):
+            # (x + a) + b = x + (a + b), (x * a) * b = x * (a * b),
+            # and (x // a) // b = x // (a * b) for a positive b
+            folded = lhs[2] * rhs if op in ('mul', 'floordiv') else lhs[2] + rhs
+            return cls.op(op, lhs[1], folded)
+
+        if (op == 'add' and rhs == 0) or (op in ('mul', 'floordiv') and rhs == 1):
+            return lhs
+
+        return (op, lhs, rhs)
+
+    @classmethod
+    def referred_ids(cls, expr: Any) -> set[int]:
+        """All track `value_id`s referred to by `expr`."""
+        if isinstance(expr, str) and expr.startswith('#'):
+            return {int(expr[1:])}
+        if isinstance(expr, tuple):
+            return cls.referred_ids(expr[1]) | cls.referred_ids(expr[2])
+        return set()
+
+    @classmethod
+    def refers_to(cls, expr: Any, value_ids: set[int]) -> bool:
+        """Whether a `sym_expr` refers to any of the tracks."""
+        if isinstance(expr, str) and expr.startswith('#'):
+            return int(expr[1:]) in value_ids
+        if isinstance(expr, tuple):
+            return cls.refers_to(expr[1], value_ids) or cls.refers_to(expr[2], value_ids)
+        return False
+
+
 @dataclass
 class ValueTrack:
     """
@@ -651,6 +746,32 @@ class ValueTrack:
     # None: unknown dependencies
     # []: no dependencies
     deps: Optional[list[int]] = None
+    # Whether the value is declared dynamic by a graph input:
+    # a tensor dim marked by `mark_dynamic`, or a non-tensor graph input.
+    # Such a value always stays dynamic,
+    # even when it is found equivalent to a constant (see ValueTracker).
+    is_dynamic_input: bool = False
+    # How a dynamic value is computed from other values, if known:
+    # `f'#{value_id}'` for another track, or `(op, lhs, rhs)` with op in 'add', 'sub', 'mul' and 'floordiv'
+    # (operands may be `int`, `f'#{value_id}'`, or nested tuples),
+    # e.g. a dim merged from (b, s, 4) by a view is `('mul', ('mul', f'#{b}', f'#{s}'), 4)`.
+    # Always None when `is_constant` is True (constants are represented by their concrete value, not `sym_expr`).
+    # For a dynamic track, None means a base symbol with no known symbolic derivation (referred to as `f'#{value_id}'`).
+    # The tracks referred to have no expression themselves (they are inlined).
+    # Only dependencies tell that a value is derived from others, but not how,
+    # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
+    # None means unknown
+    sym_expr: Optional[Any] = field(default=None, repr=False)
+
+    @property
+    def is_provable_constant(self) -> bool:
+        """Whether this track is proved constant with no dependencies (`is_constant and deps == []`).
+
+        A freshly created output track defaults to `is_constant=True, deps=None` before `ValueTracker`
+        resolves it, so `is_constant` alone does not distinguish a root constant (static input dim,
+        parameter/buffer dim, or numeric annotation) from an unresolved default.
+        """
+        return self.is_constant and self.deps == []
 
     def with_no_dep(self) -> 'ValueTrack':
         """
@@ -695,6 +816,12 @@ class ValueTrack:
             self.deps = list(set(self.deps))
 
         self.is_constant = self.is_constant and other.is_constant
+        self.is_dynamic_input = self.is_dynamic_input or other.is_dynamic_input
+        if self.sym_expr is None:
+            # Keep the first expression when both exist;
+            # equal runtime lengths can have syntactically different expressions (e.g. `a - 1` and `b - 1`),
+            # and we do not solve symbolic equations across them yet.
+            self.sym_expr = other.sym_expr
         return self
 
     @classmethod
@@ -712,6 +839,7 @@ class ValueTrack:
         Mark this ValueTrack as graph input, which should be not constant and have no dependencies.
         """
         self.is_constant = False
+        self.is_dynamic_input = True
         self.deps = []
         return self
 
@@ -993,6 +1121,7 @@ class IR:
 
                 for dyn_idx in get_dynamic(obj):
                     tensor.dim_tracks[dyn_idx].is_constant = False
+                    tensor.dim_tracks[dyn_idx].is_dynamic_input = True
 
                 if tosub:
                     tensor = tensor.tosub()
@@ -1555,6 +1684,10 @@ class IRTensor(IRObject):
         Get the track of each dimension
         """
         return self._dim_tracks
+
+    def is_partitioned_dim(self, dim: int) -> bool:
+        """Whether `dim` is only a part of the full dim (overridden by `IRSubTensor`)."""
+        return False
 
     @dim_tracks.setter
     def dim_tracks(self, val: Tuple[Optional[ValueTrack], ...]):

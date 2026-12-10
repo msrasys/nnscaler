@@ -8,7 +8,7 @@ from nnscaler.algorithm.generics import GenericDistAlgo
 
 from nnscaler.graph.function.dimops import IRDimops, DimAnno, DimopSplit, TransformRule
 from nnscaler.ir.tensor import IRSubTensor
-from nnscaler.ir.cten import IRTensor
+from nnscaler.ir.cten import IR, IRTensor, IRObject
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.graph import IRGraph
 from collections import deque
@@ -52,11 +52,13 @@ class DimSplitEinops(GenericDistAlgo):
             raise TypeError(f"Expect IRDimops")
         super().__init__(node)
 
-    def get_identifier_reduce(self, idx: int, dim: int, num: int) -> Tuple[str, DimAnno.ReduceType]:
+    def get_identifier_reduce(self, idx: int, dim: int, num: int) -> Tuple[Optional[str], DimAnno.ReduceType]:
         """
         Get the partitioned identifier and reduction type.
-        If the partitioned number is 1, return the first hidden identitifer
-        Otherwise, return the first hidden identifier whose length > 1
+        If the partitioned number is 1, return the first hidden identifier.
+        Otherwise, return the first hidden identifier whose length > 1.
+        Return `(None, DimAnno.ReduceType.Freeze)` if the tensor or dimension is annotated as `?`
+        (unknown length, not partitionable) or has no identifier.
 
         Args:
             idx (int): input/output index. Take the idx-th input tensor or (idx-ninputs)-th output
@@ -65,17 +67,21 @@ class DimSplitEinops(GenericDistAlgo):
 
         Returns:
             identifier (Optional[str]): annotated dimension identifier
-            reduction (Optional[DimAnno.ReduceType])
+            reduction (DimAnno.ReduceType)
         """
         node: IRDimops = self.node
         eshapes = node.anno.inputs() + node.anno.outputs()
+        if eshapes[idx].ignore:
+            # a whole tensor annotated as '?' (e.g. the input of `x.new_zeros`, read for its dtype)
+            return None, DimAnno.ReduceType.Freeze
         hidx = None
         for hidx, adim in enumerate(eshapes[idx].dims[dim].identifiers):
             if num == 1: break
             dimlen = node.anno.getlen(adim)
             if adim == '1^' or dimlen == 1: continue
             break
-        if hidx is None: return (None, None)
+        if hidx is None or adim == '?':
+            return None, DimAnno.ReduceType.Freeze
         reduce = eshapes[idx].dims[dim].reduces[hidx]
         return adim, reduce
 
@@ -109,6 +115,14 @@ class DimSplitEinops(GenericDistAlgo):
             adim, reduce = self.get_identifier_reduce(idx, dim, num)
             if adim is None: return False
             dimlen = node.anno.getlen(adim)
+            arg = node.kwargs.get(adim)
+            if IR.is_object(arg) and not arg.is_constant:
+                # The rules (default or special) rewrite the argument of the identifier,
+                # but a dynamic argument is a runtime value that cannot be rewritten,
+                # and replacing it with its traced value would bake that value.
+                # TODO: support it by an argument computed at runtime (e.g. `h // num`),
+                # which needs the generated code to emit such expressions.
+                return False
             # first check node special rules first
             for rule in node.transform_rules:
                 splits = rule.inputs() + rule.outputs()
@@ -169,7 +183,14 @@ class DimSplitEinops(GenericDistAlgo):
         for nid in range(num):
             inputs = [t[nid] for t in ins]
             outputs = [t[nid] for t in ous]
-            kwargs = rule.modifier()(node.kwargs, idx, dim, num, nid)
+            # Modifiers (including those of registered ops) compute the new arguments from values,
+            # so a constant IRObject argument is given as its value.
+            # A dynamic one of the partitioned identifier is refused by `satisfy`.
+            node_kwargs = {
+                k: v.value if IR.is_object(v) and v.is_constant else v
+                for k, v in node.kwargs.items()
+            }
+            kwargs = rule.modifier()(node_kwargs, idx, dim, num, nid)
             sub_node: IRDimops = node.new(inputs, outputs, no_grad_reduce_inputs=rule.no_grad_reduce_inputs, **kwargs)
             sub_node.verify_shape()
             sub_nodes.append(sub_node)
@@ -180,11 +201,11 @@ class DimSplitEinops(GenericDistAlgo):
 
     def infer(self, idx: int, dim: Union[int, str], num: int) -> Optional[TransformRule]:
         """
-        Given the partition choice on `dim` dimension of idx-th input,
-        return the partitioning of the output tensor.
+        Given the partition choice on `dim` dimension of the idx-th input/output tensor,
+        return the partitioning transformation rule.
 
         Args:
-            idx (int): the input index
+            idx (int): input/output index (idx-th input tensor, or (idx - len(inputs))-th output tensor)
             dim (int): the dimension to partition
             num (int): the number of partitions
 
@@ -194,12 +215,13 @@ class DimSplitEinops(GenericDistAlgo):
         node: IRDimops = self.node
         assert isinstance(dim, int) or dim == 'v', f"expect dim to be int or 'v'"
         # check node special rules first
+        tensors = node.inputs() + node.outputs()
         for r in node.transform_rules:
             splits = r.inputs() + r.outputs()
             if isinstance(dim, int):
                 if splits[idx].isD():
                     # make negative offset to be possitive
-                    ndims = len(node.input(idx).shape)
+                    ndims = len(tensors[idx].shape)
                     rdims = tuple((d + ndims) % ndims for d in splits[idx].dims)
                     if dim in rdims:
                         return r
@@ -209,7 +231,7 @@ class DimSplitEinops(GenericDistAlgo):
         # otherwise use default rule
         assert isinstance(dim, int), f"Error: expect dim to be int for default rules"
         adim, reduce = self.get_identifier_reduce(idx, dim, num)
-        if reduce == DimAnno.ReduceType.Freeze:
+        if adim is None or reduce == DimAnno.ReduceType.Freeze:
             return None
         itransform, otransform = [], []
         # input
@@ -244,9 +266,11 @@ class DimSplitEinops(GenericDistAlgo):
         def modify(kwargs: Dict, idx: int, dim: int, num: int, pos: int):
             updated_kwargs = dict(**kwargs)
             if adim in updated_kwargs:
-                assert updated_kwargs[adim] % num == 0, \
-                    f"cannot set kwargs: {adim}: {updated_kwargs[adim]} % num ({num}) != 0"
-                updated_kwargs[adim] = updated_kwargs[adim] // num
+                arg = updated_kwargs[adim]
+                # a constant IRObject has a fixed value (a dynamic one is refused by `satisfy`)
+                arg = arg.value if isinstance(arg, IRObject) else arg
+                assert arg % num == 0, f"cannot set kwargs: {adim}: {arg} % num ({num}) != 0"
+                updated_kwargs[adim] = arg // num
             return updated_kwargs
 
         # collect inputs whose grad should not be reduced when splitting on adim

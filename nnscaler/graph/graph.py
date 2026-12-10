@@ -181,7 +181,7 @@ class IRGraph(IRSegment):
         for fnode in self.nodes()[::-1]:
             assert not isinstance(fnode, IRSegment), "Internal Error: Segment should not appear for now"
             if not isinstance(fnode, IRFwOperation): continue
-            outputs = [t for t in fnode.outputs() if isinstance(t, IRSubTensor)]
+            outputs = [t for t in fnode.oobjs() if isinstance(t, IRSubTensor)]
             # no backward op generated for fnode
             if all(t.grad is None for t in outputs):
                 continue

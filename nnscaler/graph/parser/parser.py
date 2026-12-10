@@ -328,13 +328,10 @@ class FxModuleParser:
                     _logger.warning(warning_msg)
                     is_constant = False
                 output = self.frame.get_var(node.name)
-                if not isinstance(output, IRObject):
-                    # avoid nested IRObject
-                    output = IRObject(name=node.name, value=output, is_constant=is_constant)
-                elif not isinstance(output, IRTensor):
-                    # make sure is_constant is set correctly
-                    # IRTensor is always non-constant
-                    output.is_constant = is_constant
+                for obj in IR.get_objects(output):
+                    if IR.is_object(obj):
+                        # make sure is_constant is set correctly; IRTensor is always non-constant
+                        obj.is_constant = is_constant
                 ir_node = IRPyFunc(fsig, input_vals, [output], **kwargs)
 
         if not isinstance(ir_node, IRCell):
@@ -383,6 +380,7 @@ class FxModuleParser:
 
         assert len(vals) == len(ir_node.outputs()), f'{vals}, {ir_node.outputs()}'
         contains_undefined_output = any(v is IRObject.missing for v in ir_node.outputs())
+        shared_tracks: Dict[int, ValueTrack] = {}
         for i in range(len(vals)):
             if isinstance(ir_node.output(i), IRTensor) or ir_node.output(i) is IRObject.missing:
                 # 1. output tensors are not set in function.py
@@ -393,8 +391,21 @@ class FxModuleParser:
                     assert ir_node.output(i).shape == vals[i].shape, f'Expect shape {ir_node.output(i).shape} for output {i}, but got {vals[i].shape}'
                     # We need to copy dim tracks
                     # As we will use frame version as node output, instead of the placeholder created in function.py
+                    new_dim_tracks = list(vals[i].dim_tracks)
                     for dim in range(len(vals[i].shape)):
-                        vals[i].dim_tracks[dim].merge(ir_node.output(i).dim_tracks[dim])
+                        ir_dt = ir_node.output(i).dim_tracks[dim]
+                        if self.value_tracker.is_tracked(ir_dt.value_id):
+                            # Preserve identity when an op (e.g. CubeArange, Expand)
+                            # explicitly reuses an already-tracked ValueTrack from its inputs.
+                            new_dim_tracks[dim] = ir_dt
+                        elif ir_dt.value_id in shared_tracks:
+                            # Preserve identity when an op (e.g. Chunk, Diag) shares a newly created
+                            # ValueTrack across multiple output dims of the same node.
+                            new_dim_tracks[dim] = shared_tracks[ir_dt.value_id]
+                        else:
+                            new_dim_tracks[dim].merge(ir_dt)
+                            shared_tracks[ir_dt.value_id] = new_dim_tracks[dim]
+                    vals[i].dim_tracks = new_dim_tracks
                 ir_node.set_output(i, vals[i])
             elif isinstance(ir_node.output(i), IRObject) and ir_node.output(i).is_value_missing():
                 # output is IRObject with missing value
@@ -465,6 +476,7 @@ class FxModuleParser:
         if constant_folding and ir_node.constant_foldable \
             and len(ir_node.outputs()) == 1 \
             and not contains_undefined_output \
+            and ir_node.signature != 'builtins.next' \
             and not ir_node.signature.startswith(nnscaler.runtime.function.__name__ + '.')\
             and not IR.contains_object(ir_node.output(0), lambda x: isinstance(x, IRTensor) or not x.is_constant) \
             and _is_primitive_type(cval := IR.try_unwrap(ir_node.output(0))):
@@ -653,7 +665,7 @@ class FxModuleParser:
         # note: some python operations like torch.Tensor.size() doesn't return
         # an IRTensor, thus cannot be considered as a pytorch autograd operator.
         return signature.startswith('torch.') and \
-               isinstance(self.frame.get_var(node.name), IRFullTensor)
+               IR.contains_object(self.frame.get_var(node.name), lambda o: isinstance(o, IRFullTensor))
 
     @classmethod
     def _is_custom_autograd_op(cls, node: torch.fx.Node) -> bool:

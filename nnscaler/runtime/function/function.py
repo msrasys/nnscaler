@@ -211,6 +211,15 @@ def embedding(input: torch.Tensor, weight: torch.Tensor, padding_idx: Optional[i
     return output
 
 
+def group_norm(input: torch.Tensor,
+               weight: Optional[torch.Tensor] = None, bias: Optional[torch.Tensor] = None,
+               num_groups: int = 1, eps: float = 1e-05) -> torch.Tensor:
+    """
+    GroupNorm, with the tensors first so that they can be given by position
+    """
+    return torch.nn.functional.group_norm(input, num_groups, weight, bias, eps)
+
+
 def layer_norm(input: torch.Tensor,
                weight: Optional[torch.Tensor], bias: Optional[torch.Tensor],
                normalized_shape: List[int], eps: float = 1e-05) -> torch.Tensor:
