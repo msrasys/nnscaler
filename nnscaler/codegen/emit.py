@@ -35,13 +35,14 @@ def collect_known_vids(
     """
     Populate `known_vids[value_id] -> runtime Python expression` from a live object,
     recording every referenced `IRTensor` (standalone or nested inside a tuple/list/dict)
-    as a dedicated `_<sanitized_var>_<tid>_shape` variable in `shape_sources`.
+    as a dedicated `_<var>_shape` variable in `shape_sources`
+    (`_<sanitized_var>_<tid>_shape` for a tensor nested in a container, see below).
 
     if vid_to_svar is provided, it will be populated with the mapping from value IDs to their corresponding shape variable names.
 
     For example:
     1. For a tensor `t`:
-        shape_sources['_t_<tid>_shape'] = 't.shape'
+        shape_sources['_t_<tid>_shape'] = 't_<tid>.shape'   # the variable name `t_<tid>` has the tid
         known_vids[t.dim_tracks[0].value_id] -> '_t_<tid>_shape[0]'
     2. For `samples['tokens']`:
         shape_sources['_samples_tokens_<tid>_shape'] = "samples['tokens'].shape"
@@ -63,7 +64,13 @@ def collect_known_vids(
         if obj.is_scalar_tensor():
             return
         # Leading `_` guarantees a valid Python identifier even if `var_name` starts with `_<digit>`.
-        svar = f"_{re.sub(r'[^0-9a-zA-Z_]+', '_', var_name).strip('_')}_{obj.tid}_shape"
+        if var_name.isidentifier():
+            # A variable name is unique to its tensor (it already ends with the tid, e.g. `x_38`).
+            svar = f'_{var_name}_shape'
+        else:
+            # A tensor nested in a container (e.g. `samples['tokens']` or `t[0]`) keeps its tid:
+            # different expressions can be sanitized to the same name (e.g. `a['b_c']` and `a['b']['c']`).
+            svar = f"_{re.sub(r'[^0-9a-zA-Z_]+', '_', var_name).strip('_')}_{obj.tid}_shape"
         added = False
         for d, dt in enumerate(obj.dim_tracks):
             if dt.is_constant or dt.value_id in known_vids:
