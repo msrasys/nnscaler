@@ -2,6 +2,7 @@
 #  Licensed under the MIT License.
 
 import inspect
+import re
 from typing import Generator, Iterable, List, Any, Optional, Tuple, Dict
 import logging
 
@@ -24,11 +25,46 @@ from nnscaler.utils import first_or
 _logger = logging.getLogger(__name__)
 
 
-def collect_known_vids(var_name: str, obj: Any, known_vids: Dict[int, str]) -> None:
-    """Populate `known_vids[value_id] -> runtime Python expression` from a live object."""
+def collect_known_vids(
+    var_name: str,
+    obj: Any,
+    known_vids: Dict[int, str],
+    shape_sources: Dict[str, str],
+    vid_to_svar: Optional[Dict[int, str]] = None,
+) -> None:
+    """
+    Populate `known_vids[value_id] -> runtime Python expression` from a live object,
+    recording every referenced `IRTensor` (standalone or nested inside a tuple/list/dict)
+    as a dedicated `_<sanitized_var>_<tid>_shape` variable in `shape_sources`.
+
+    if vid_to_svar is provided, it will be populated with the mapping from value IDs to their corresponding shape variable names.
+
+    For example:
+    1. For a tensor `t`:
+        shape_sources['_t_<tid>_shape'] = 't.shape'
+        known_vids[t.dim_tracks[0].value_id] -> '_t_<tid>_shape[0]'
+    2. For `samples['tokens']`:
+        shape_sources['_samples_tokens_<tid>_shape'] = "samples['tokens'].shape"
+        known_vids[tokens.dim_tracks[0].value_id] -> '_samples_tokens_<tid>_shape[0]'
+    3. For an IR object `obj` with a tracked int value:
+        known_vids[obj.value_track.value_id] -> 'var_name'
+    4. For a nested structure (tuple, list, dict) containing tensors or IR objects:
+        known_vids for each element will be populated recursively.
+
+    Args:
+        var_name (str): the variable name corresponding to `obj`
+        obj (Any): the live object
+        known_vids (Dict[int, str]): mapping from value IDs to their corresponding expressions
+        shape_sources (Dict[str, str]): records `<shape_var> -> '<expr>.shape'`
+            for every `IRTensor` that contributes a new dynamic `value_id`.
+        vid_to_svar (Dict[int, str], optional): records `value_id -> <shape_var>` for tensor dims.
+    """
     if isinstance(obj, IRTensor):
         if obj.is_scalar_tensor():
             return
+        # Leading `_` guarantees a valid Python identifier even if `var_name` starts with `_<digit>`.
+        svar = f"_{re.sub(r'[^0-9a-zA-Z_]+', '_', var_name).strip('_')}_{obj.tid}_shape"
+        added = False
         for d, dt in enumerate(obj.dim_tracks):
             if dt.is_constant or dt.value_id in known_vids:
                 continue
@@ -40,7 +76,12 @@ def collect_known_vids(var_name: str, obj: Any, known_vids: Dict[int, str]) -> N
                 scale = obj.parent.shape[d] // obj.shape[d]
             else:
                 scale = 1
-            known_vids[dt.value_id] = f'{var_name}.shape[{d}]' if scale == 1 else f'({var_name}.shape[{d}] * {scale})'
+            known_vids[dt.value_id] = f'{svar}[{d}]' if scale == 1 else f'({svar}[{d}] * {scale})'
+            if vid_to_svar is not None:
+                vid_to_svar[dt.value_id] = svar
+            added = True
+        if added:
+            shape_sources.setdefault(svar, f'{var_name}.shape')
         return
     if IR.is_object(obj):
         if isinstance(obj.value, int) and not isinstance(obj.value, bool):
@@ -48,18 +89,36 @@ def collect_known_vids(var_name: str, obj: Any, known_vids: Dict[int, str]) -> N
                 known_vids.setdefault(obj.value_track.value_id, var_name)
             return
         obj = obj.value
-
     if isinstance(obj, (tuple, list)):
         for i, elem in enumerate(obj):
-            collect_known_vids(f'{var_name}[{i}]', elem, known_vids)
+            collect_known_vids(f'{var_name}[{i}]', elem, known_vids, shape_sources, vid_to_svar)
     elif isinstance(obj, dict):
         for k, v in obj.items():
             if isinstance(k, (str, int, float)):
-                collect_known_vids(f'{var_name}[{k!r}]', v, known_vids)
+                collect_known_vids(f'{var_name}[{k!r}]', v, known_vids, shape_sources, vid_to_svar)
 
 
-def resolve_prim_shape_expr(prim: ShapeCommPrim, known_vids: Dict[int, str]) -> Optional[str]:
-    """Resolve the runtime `shape` expression for a dynamic `SHAPE_COMM_PRIMS` from `known_vids`."""
+def resolve_prim_shape_expr(
+    prim: ShapeCommPrim,
+    known_vids: Dict[int, str],
+    used_vids: Optional[set] = None,
+) -> Optional[str]:
+    """
+    Resolve the runtime `shape` expression for a dynamic `SHAPE_COMM_PRIMS` from `known_vids`.
+
+    For each dim, the expression is resolved
+    1. from `known_vids` if the value ID is known
+    2. from `sym_expr` if available and can be converted to a Python expression
+    3. otherwise it falls back to a runtime shape sync.
+
+    Args:
+        prim (ShapeCommPrim): the shape communication primitive
+        known_vids (Dict[int, str]): mapping from value IDs to their corresponding variable names
+        used_vids (set, optional): if given, collects the `value_id`s referenced from `known_vids`.
+
+    Returns:
+        Optional[str]: the resolved shape expression if possible, otherwise None
+    """
     ref_t = first_or(prim.inputs() + prim.outputs(), lambda t: isinstance(t, IRSubTensor))
     if ref_t is None:
         return None
@@ -72,8 +131,11 @@ def resolve_prim_shape_expr(prim: ShapeCommPrim, known_vids: Dict[int, str]) -> 
             dim_exprs.append(repr(prim_len))
             continue
         full_expr = known_vids.get(dt.value_id)
-        if full_expr is None and dt.sym_expr is not None:
-            full_expr = SymExpr.to_py_expr(dt.sym_expr, known_vids)
+        if full_expr is not None:
+            if used_vids is not None:
+                used_vids.add(dt.value_id)
+        elif dt.sym_expr is not None:
+            full_expr = SymExpr.to_py_expr(dt.sym_expr, known_vids, used_vids)
         # Fall back to runtime shape sync if the dim cannot be expressed, was traced as 0
         # (e.g. empty tensor where shard ratio `0 / 0` is indeterminate), or has a non-integer ratio.
         if full_expr is None or prim_len <= 0 or ref_t.parent.shape[d] % prim_len != 0:

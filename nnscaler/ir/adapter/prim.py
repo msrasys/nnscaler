@@ -7,6 +7,7 @@ The primitive used for IRAdapter
 
 from typing import List, Optional, Union, Tuple, get_args
 import copy
+import itertools
 import math
 import pickle
 
@@ -109,6 +110,8 @@ class CommPrim(IRAdapterPrim):
     """
     communication primitive
     """
+    _COMM_PRIM_OID = itertools.count(1)
+
     def __init__(self, itensors: List[IRSubTensor], otensors: List[IRSubTensor], **kwargs):
         super().__init__(itensors, otensors, **kwargs)
         devices = []
@@ -116,9 +119,9 @@ class CommPrim(IRAdapterPrim):
             devices += t.device
         self.device = list(set(devices))
         self.local = False
-        # Identity of the pre-dispatch primitive, preserved across `dispatch()` so
+        # Monotonic identity of the pre-dispatch primitive, preserved across `dispatch()` so
         # per-device sender and receiver instances can be paired back together in codegen.
-        self.oid = id(self)
+        self.oid = next(self._COMM_PRIM_OID)
 
     def dispatch(self, devid: int) -> Optional[IRAdapterPrim]:
         """

@@ -428,6 +428,8 @@ def rdgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: tor
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
     rank = torch.distributed.get_rank()
+    # All source shards are assumed to have identical shapes (guaranteed by uniform partitioning),
+    # so syncing from `srcs[0]` suffices to size every receive buffer on `dst`.
     shape = _sync_shape_p2p(itensor, shape, srcs[0], dst, async_op=async_op)
     if rank == dst:
         recv_tensors, works = [], []
