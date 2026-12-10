@@ -3,9 +3,10 @@
 
 from typing import List, Dict, Tuple, Any, Callable, Optional, Set, Union, TYPE_CHECKING
 from functools import partial
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import logging
+import weakref
 import torch
 from torch.utils.hooks import RemovableHandle
 
@@ -21,6 +22,29 @@ if TYPE_CHECKING:
 
 
 _logger = logging.getLogger(__name__)
+
+
+# A live bucket owns its parameters. Key by identity to avoid Tensor equality and
+# keep weak references off the parameters themselves (torch.save pickles their attributes).
+_param_buckets: weakref.WeakValueDictionary[int, 'Bucket'] = weakref.WeakValueDictionary()
+
+
+def _get_reducer_bucket(param: torch.nn.Parameter) -> Optional['Bucket']:
+    return _param_buckets.get(id(param))
+
+
+def mark_reducer_grad_ready(param: torch.nn.Parameter) -> bool:
+    """Let AccumulateGrad count a zero contribution without allocating param.grad.
+
+    A custom backward calls this before returning None for a reducer-owned
+    parameter. The hook still participates in gradient accumulation and async
+    reduction. Existing contributions in the bucket remain intact.
+    """
+    bucket = _get_reducer_bucket(param)
+    if bucket is None or bucket.zero3:
+        return False
+    bucket._manual_grad_pending.add(param)
+    return True
 
 
 # According to https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#device-memory-accesses
@@ -383,6 +407,10 @@ class Bucket:
         self._async_handle = None  # asynchrounous communication handler
         self._hooks: List[Tuple[Any, RemovableHandle]] = []
         self._params_with_grad: Set[torch.nn.Parameter] = set()
+        self._manual_grad_pending: Set[torch.nn.Parameter] = set()
+        self._scheduled_grad_counts: Optional[Dict[torch.nn.Parameter, int]] = None
+        self._scheduled_grad_total = 0
+        self._seen_grad_counts: Dict[torch.nn.Parameter, int] = {}
 
         self._async: bool = async_op
         self._zero: int = zero
@@ -560,15 +588,33 @@ class Bucket:
 
         @torch.no_grad()
         def post_grad_hook(param: torch.nn.Parameter, *unused): # pragma: no cover
-            # stream = DeviceGroup().get_stream('reducer')
+            count_hook = self._grad_accumulation_steps or not RuntimeFlag.skip_reducer
+            if self._async:
+                scheduled = self._scheduled_grad_counts is not None and not self._grad_accumulation_steps
+                target_cnt = (self._scheduled_grad_total if scheduled else
+                              (self._grad_accumulation_steps or 1) * self._num_grads_per_microbatch)
+                # A deferred ordered launch can be ready but still have no handle.
+                if self._async_handle is not None or self._async_param_cnt >= target_cnt:
+                    raise RuntimeError("Async reducer received a contribution after its bucket was ready.")
+                if count_hook and scheduled:
+                    seen = self._seen_grad_counts.get(param, 0) + 1
+                    if seen > self._scheduled_grad_counts[param]:
+                        raise RuntimeError("Async reducer received more contributions than scheduled for a parameter.")
+                    self._seen_grad_counts[param] = seen
+
+            grad = param.grad
+            if grad is None and param not in self._manual_grad_pending:
+                raise RuntimeError("Reducer received no gradient. Call mark_reducer_grad_ready(param) "
+                                   "before returning a manual zero contribution.")
+            if self._manual_grad_pending:
+                self._manual_grad_pending.discard(param)
             if self._use_none_grad:
                 self._params_with_grad.add(param)
             ofst = self._pofset[param]
-            rank = torch.distributed.get_rank()
             # TODO: need to handle sparse gradients in torch.nn.Embedding
             if self._z3:
                 z3_info = self._reducer.get_z3_info(param)
-                grad = param.grad.data.view(-1)
+                grad = grad.view(-1)
                 padded_numel = z3_info.numel_with_padding() * self._zgroup_sz
                 if grad.numel() < padded_numel:
                     # add padding
@@ -588,8 +634,8 @@ class Bucket:
                 # accumulate the param grad in zero3 way
                 self._contiguous_grads[ofst:ofst+z3_info.numel()]\
                     .add_(output[0:z3_info.end-z3_info.start])
-            else:
-                self._contiguous_grads[ofst:ofst+param.numel()].add_(param.grad.data.view(-1))
+            elif grad is not None:
+                self._contiguous_grads[ofst:ofst+param.numel()].add_(grad.view(-1))
 
             param.grad = None
 
@@ -598,59 +644,13 @@ class Bucket:
                 # let's add it for safety
                 self._reducer.postevict_param(param)
 
-            if not self._grad_accumulation_steps and RuntimeFlag.skip_reducer:
-                return
-
-            self._async_param_cnt += 1
-
-            # perform all-reduce
-            if self._async:
-                target_cnt = (self._grad_accumulation_steps or 1) * self._num_grads_per_microbatch
-
-                if self._async_param_cnt > target_cnt:
-                    if self._grad_accumulation_steps:
-                        raise RuntimeError(
-                            f"Asynchronous Reducer received more gradients than expected "
-                            f"({self._async_param_cnt} > {target_cnt} = "
-                            f"grad_accumulation_steps({self._grad_accumulation_steps}) * "
-                            f"num_grads_per_microbatch({self._num_grads_per_microbatch})). "
-                            f"Make sure `grad_accumulation_steps` matches the actual number of gradient accumulation steps per optimizer step."
-                        )
-                    raise RuntimeError(
-                        f"Detected gradient accumulation with asynchronous Reducer "
-                        f"({self._async_param_cnt} > {target_cnt} = num_grads_per_microbatch). "
-                        f"Run with `nnscaler.accum_mode` (or set `grad_accumulation_steps`) to manage gradient synchronization."
-                    )
-                if self._async_param_cnt == target_cnt:
-                    # apply pre hooks
-                    self._apply_pre_hooks()
-                    # communication
-                    if self._zero == 1 and self._zero_use_reduce_scatter:
-                        # when zero3 is used, the parameters and gradients are already sharded in reducer
-                        # so only allreduce is needed
-                        if self._zgroup_sz == self._wsz:
-                            rank = torch.distributed.get_rank(group=self._group)
-                            shards = list(self._contiguous_grads.chunk(self._wsz, dim=0))
-                            # inplace reduce scatter is supported
-                            # see https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/colls.html#c.ncclReduceScatter
-                            self._async_handle = torch.distributed.reduce_scatter(
-                                shards[rank], shards, op=self._reduce_op,
-                                group=self._group, async_op=True)
-                        else:
-                            assert False, "group zero + reducescatter is not supported in async mode, " \
-                                            "because the two steps (allreduce, reducescatter) use " \
-                                            "two communication groups, which may induce deadlock."
-                            self._group_reduce_scatter()
-                    elif self._zero > 1:
-                        self._async_handle = torch.distributed.all_reduce(
-                            self._contiguous_grads, op=self._reduce_op,
-                            group=self._zero_crossgroup, async_op=True)
-                    else:
-                        self._async_handle = torch.distributed.all_reduce(
-                            self._contiguous_grads, op=self._reduce_op,
-                            group=self._group, async_op=True)
+            if count_hook:
+                self._async_param_cnt += 1
+                if self._async and self._async_param_cnt == target_cnt:
+                    self._launch_async_reduce()
 
         for param in self._params:
+            _param_buckets[id(param)] = self
             # same trick with FSDP and Megatron
             # reference: https://github.com/pytorch/pytorch/blob/v1.13.1/torch/distributed/fsdp/fully_sharded_data_parallel.py#L3177-L3188
             if self._z3:
@@ -670,6 +670,34 @@ class Bucket:
             self._hooks.append((grad_acc, hook))
 
         torch.cuda.empty_cache()
+
+    def _launch_async_reduce(self):
+        """Launch the ready bucket; callers can order launches across replicas."""
+        self._apply_pre_hooks()
+        if self._zero == 1 and self._zero_use_reduce_scatter:
+            # when zero3 is used, the parameters and gradients are already sharded in reducer
+            # so only allreduce is needed
+            if self._zgroup_sz == self._wsz:
+                rank = torch.distributed.get_rank(group=self._group)
+                shards = list(self._contiguous_grads.chunk(self._wsz, dim=0))
+                # inplace reduce scatter is supported
+                # see https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/colls.html#c.ncclReduceScatter
+                self._async_handle = torch.distributed.reduce_scatter(
+                    shards[rank], shards, op=self._reduce_op,
+                    group=self._group, async_op=True)
+            else:
+                assert False, "group zero + reducescatter is not supported in async mode, " \
+                                "because the two steps (allreduce, reducescatter) use " \
+                                "two communication groups, which may induce deadlock."
+                self._group_reduce_scatter()
+        elif self._zero > 1:
+            self._async_handle = torch.distributed.all_reduce(
+                self._contiguous_grads, op=self._reduce_op,
+                group=self._zero_crossgroup, async_op=True)
+        else:
+            self._async_handle = torch.distributed.all_reduce(
+                self._contiguous_grads, op=self._reduce_op,
+                group=self._group, async_op=True)
 
     def sync_grads(self):
         """
@@ -824,6 +852,8 @@ class Bucket:
         self._async_param_cnt = 0
         self._async_handle = None
         self._params_with_grad.clear()
+        self._manual_grad_pending.clear()
+        self._seen_grad_counts.clear()
 
     def sleep(self):
         """
@@ -862,7 +892,12 @@ class Bucket:
         fields = unchecked_fields(self)
         state[fields._params] = [param_map[p] for p in self._params]
         state[fields._params_info] = {param_map[p]: info for p, info in self._params_info.items()}
-        state[fields._flatten_param_info].params_info = state[fields._params_info]
+        state[fields._flatten_param_info] = replace(
+            self._flatten_param_info, params_info=state[fields._params_info])
+        if self._scheduled_grad_counts is not None:
+            state[fields._scheduled_grad_counts] = {
+                param_map[p]: n for p, n in self._scheduled_grad_counts.items()
+            }
         state[fields._pofset] = {param_map[p]: ofst for p, ofst in self._pofset.items()}
         state[fields._param_for_optimizer] = torch.nn.Parameter(torch.empty_like(self._param_for_optimizer, device='meta'))
         state[fields._contiguous_params] = torch.empty_like(self._contiguous_params, device='meta')
@@ -873,6 +908,12 @@ class Bucket:
         state.pop(fields._async_handle, None)
         state.pop(fields._async_param_cnt, None)
         state.pop(fields._params_with_grad, None)
+        state.pop(fields._manual_grad_pending, None)
+        state.pop(fields._seen_grad_counts, None)
+        # Ordered vision reduction installs per-instance callbacks bound to live
+        # buckets and CUDA streams. Packed modules transport layout metadata.
+        state.pop('_launch_async_reduce', None)
+        state.pop('_empty_vision_order', None)
         state.pop(fields._zero_subgroup, None)
         state.pop(fields._zero_crossgroup, None)
 
@@ -894,6 +935,11 @@ class Bucket:
         bucket = object.__new__(cls)
         bucket.__dict__.update(state)
         bucket._reducer = reducer
+        bucket._manual_grad_pending = set()
+        bucket._seen_grad_counts = {}
+        # Older packed layouts predate explicit per-parameter schedules.
+        bucket._scheduled_grad_counts = state.get('_scheduled_grad_counts')
+        bucket._scheduled_grad_total = state.get('_scheduled_grad_total', 0)
         set_fparam_meta(bucket._param_for_optimizer, bucket._flatten_param_info)
 
         for param in bucket._params:
@@ -1436,6 +1482,24 @@ class Reducer:
         if RuntimeFlag.skip_reducer: return
         for bucket in self._buckets:
             bucket.sync_grads()
+
+    def set_async_grad_expected_counts(self, param_counts: Dict[torch.nn.Parameter, int]):
+        """Use a scheduled backward's per-parameter contribution counts."""
+        async_buckets = [bucket for bucket in self._buckets if bucket._async]
+        if not async_buckets:
+            return
+        schedules = []
+        for bucket in async_buckets:
+            counts = {p: param_counts.get(p, self._param_num_segments[p]) for p in bucket.params}
+            if any(not isinstance(n, int) or n < 1 for n in counts.values()):
+                raise ValueError("Scheduled gradient contribution counts must be positive integers.")
+            if bucket._async_param_cnt or bucket._async_handle is not None:
+                raise RuntimeError("Cannot replace a gradient schedule while a reduction is pending.")
+            schedules.append(counts)
+        self.grad_accumulation_steps = 0
+        for bucket, counts in zip(async_buckets, schedules):
+            bucket._scheduled_grad_counts = counts
+            bucket._scheduled_grad_total = sum(counts.values())
 
     def get_z3_info(self, param: torch.nn.Parameter) -> ReducerParamInfo:
         """
