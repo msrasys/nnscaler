@@ -225,3 +225,39 @@ def test_dumps_from_threads_keep_their_cells():
         for future in [executor.submit(dump_and_load, device) for device in range(4)]:
             future.result()                                # re-raises a worker's assertion or error
     assert '__getstate__' not in IRObject.__dict__
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_codegen_worker_stream_keeps_closures_and_ir_cells(tmp_path, monkeypatch, fallback):
+    import pickle
+    import cloudpickle
+    import nnscaler.parallel as parallel
+    from nnscaler.ir.cten import IR, IRObject
+
+    node = IRFwOperation('op', 'op', inputs=[IRObject('x')], num_outputs=0)
+    node.device = 3
+    shared = [node.input(0)]
+
+    def emit():
+        return shared
+
+    if fallback:
+        class PartialWrite:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def dump(self, obj):
+                self.stream.write(b'partial payload')
+                raise pickle.PicklingError('unsupported callable')
+
+        monkeypatch.setattr(cloudpickle, 'CloudPickler', PartialWrite)
+
+    filename = tmp_path / 'worker-args.pkl'
+    parallel._dump_codegen_worker_args((node, emit, shared), filename)
+    with filename.open('rb') as stream:
+        restored, closure, aliases = IR.load(stream)
+        assert not stream.read(1)
+    assert closure() is aliases
+    assert aliases[0] is restored.input(0)
+    assert aliases[0].cell is restored and aliases[0].device == (3,)
+    assert '__getstate__' not in IRObject.__dict__

@@ -1275,8 +1275,14 @@ class IR:
         and so further pairs: pairs are pickled until none is left, then a `None` marks the end.
         """
         buffer = io.BytesIO()
+        IR.dump(obj, buffer)
+        return buffer.getvalue()
+
+    @staticmethod
+    def dump(obj: Any, file: BinaryIO, *, pickler_type=dill.Pickler) -> None:
+        """Write the object and its cell back-references through a single pickler memo."""
         with IR.no_cell_pickle_context() as context:
-            pickler = dill.Pickler(buffer)
+            pickler = pickler_type(file)
             pickler.dump(obj)
             dumped = 0
             while dumped < len(context.dropped_cells):
@@ -1287,7 +1293,6 @@ class IR:
             # It also tells this format from an old-format dump, a single pickle,
             # whose second load hits the end of the data instead (see `IR._load`).
             pickler.dump(None)
-        return buffer.getvalue()
 
     @staticmethod
     def loads(data: bytes) -> Any:
@@ -1297,7 +1302,12 @@ class IR:
         Raises:
             ValueError: if ``data`` carries no cells, i.e. it was not written by `IR.dumps`.
         """
-        obj, cells_restored = IR._load(io.BytesIO(data))
+        return IR.load(io.BytesIO(data))
+
+    @staticmethod
+    def load(file: BinaryIO) -> Any:
+        """Read an IR.dump stream, including its cell back-references."""
+        obj, cells_restored = IR._load(file)
         if not cells_restored:
             raise ValueError("The data carries no IRObject cells: it was not written by `IR.dumps`.")
         return obj
