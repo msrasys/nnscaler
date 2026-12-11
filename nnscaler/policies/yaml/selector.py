@@ -187,12 +187,12 @@ class Selector:
         """Identify the call ``node`` belongs to, as ``(instance, invocation id)``.
 
         With ``region``, a call is one run of the matched region, of the module given by the module keys if any.
-        Otherwise it is one call of the matched module (of the op's own module without module keys).
+        Otherwise it is one call of the matched module.
         """
         entry = self.region_entry(node)
         if entry is not None:
             return (self.module_fqn(node), entry[0]), entry[1]
-        fqn = self.module_fqn(node) or node.fqn or None
+        fqn = self.module_fqn(node)
         return fqn, (node.module_call_stack or {}).get(fqn)
 
     def _match_node(self, node: IRFwOperation) -> bool:
@@ -228,9 +228,13 @@ class Selector:
             if stage_of is None:
                 raise ValueError("'stages' cannot be used before pipeline stages are assigned")
             nstages = max(stage_of.values(), default=0) + 1
-            if any(type(s) is int and not -nstages <= s < nstages for s in as_list(self.stages)):
-                raise ValueError(f"stages {self.stages!r} is out of range for {nstages} pipeline stages")
             keep = resolve_indices(self.stages, nstages, 'stages')
+            # An out-of-range stage is a mistake, unlike a slice, which may cover fewer stages than it names.
+            if any(
+                not (isinstance(s, str) and ':' in s) and not -nstages <= int(s) < nstages
+                for s in as_list(self.stages)
+            ):
+                raise ValueError(f"stages {self.stages!r} is out of range for {nstages} pipeline stages")
             matched = [n for n in matched if stage_of[n] in keep]
         for sub in self.exclude:
             excluded = set(sub.select(nodes, stage_of))

@@ -60,7 +60,6 @@ def check_ctx_manager_codegen(tempdir):
         # from typing import *
         # from pathlib import Path
         # import torch
-        # import torch.utils.checkpoint as ckpt
         # import nnscaler
         # import _operator
         # from numpy import inf

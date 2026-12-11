@@ -273,11 +273,12 @@ def test_memory_groups_and_hooks(tmp_path):
     # 'none' wins over later rules for the last call.
     assert all(p.recompute_id == -1 and p.offload_id == -1 for p in calls[3])
     assert all(p.offload_id == -1 for ps in calls for p in ps)
-    with pytest.raises(ValueError, match='out of range for 2 pipeline stages'):
-        from_yaml({
-            'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 1]},
-            'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': 2}}]},
-        })(graph, _cfg(2, pipeline_size=2))
+    for stages in (2, '2'):
+        with pytest.raises(ValueError, match='out of range for 2 pipeline stages'):
+            from_yaml({
+                'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 1]},
+                'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': stages}}]},
+            })(graph, _cfg(2, pipeline_size=2))
 
 
 def test_memory_recomputes_each_region_run(tmp_path):
