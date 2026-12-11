@@ -1096,56 +1096,66 @@ def fn(
             partitioned_nodes = op_plan.op.algorithm('dim')\
                 .instantiate(idx=op_first_partition.input, dim=op_first_partition.dim, num=tp_size)
             if not partitioned_nodes:
-                raise RuntimeError(f"Failed to partition the operator {op_plan.op} with {op_first_partition}/{tp_size}, please check the partition plan.")
-            subnode = partitioned_nodes[0]  # first subnode carries all necessary partition info
-            assert isinstance(subnode, IRDimops), "Internal Error: partitioned node should be IRDimops"
-
-            # collect input partition info
-            # key: input idx, value: partitioned dim
-            result_partitions: dict[int, int | Literal['rn', 'rr']] = {}
-            for idx, input in enumerate(subnode.inputs()):
-                if not isinstance(input, IRSubTensor):
-                    continue
-                split_dims = input.splitdims()
-                assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one input"
-                if split_dims:
-                    result_partitions[idx] = split_dims[0]
-                else:
-                    result_partitions[idx] = 'rn' if subnode.ignore_grad_reduce(input_idx=idx) else 'rr'
-
-            # check the rest partitions
-            # Note if we only have one partition plan, the check is skipped, we can always partition it
-            # In fact, if `auto` is not specified, we always have at most one partition plan
-            for op_partition in op_partitions[1:]:
-                if op_partition.input not in result_partitions or \
-                        result_partitions[op_partition.input] != op_partition.dim:
+                if op_plan.partition == 'auto':
                     _logger.warning(
-                        f"Operator {op_plan.op} cannot be partitioned as specified: {op_partition}"
+                        f"Operator {op_plan.op} cannot be auto-partitioned with {op_first_partition}/{tp_size}"
                         f", replicate it instead."
                     )
-                    op_partitions = []
-                    op_partition_map = {}
-                    break
+                else:
+                    raise RuntimeError(
+                        f"Failed to partition the operator {op_plan.op} with {op_first_partition}/{tp_size}, "
+                        f"please check the partition plan."
+                    )
             else:
-                # all partitions are satisfied
-                # then we can update input/output partition info
+                subnode = partitioned_nodes[0]  # first subnode carries all necessary partition info
+                assert isinstance(subnode, IRDimops), "Internal Error: partitioned node should be IRDimops"
 
-                # make sure the first item in op_partition_map is the first partition plan
-                if result_partitions:
-                    op_partition_map[op_first_partition.input] = op_first_partition.dim
-                    op_partition_map.update(result_partitions)
-
-                for output in subnode.outputs():
-                    if not isinstance(output, IRSubTensor):
+                # collect input partition info
+                # key: input idx, value: partitioned dim
+                result_partitions: dict[int, int | Literal['rn', 'rr']] = {}
+                for idx, input in enumerate(subnode.inputs()):
+                    if not isinstance(input, IRSubTensor):
                         continue
-                    ftensor = output.parent
-                    if output.valmap != (0, 1):
-                        output_tensor_last_split[ftensor] = 'value'
+                    split_dims = input.splitdims()
+                    assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one input"
+                    if split_dims:
+                        result_partitions[idx] = split_dims[0]
                     else:
-                        split_dims = output.splitdims()
-                        assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one output"
-                        if split_dims:
-                            output_tensor_last_split[ftensor] = split_dims[0]
+                        result_partitions[idx] = 'rn' if subnode.ignore_grad_reduce(input_idx=idx) else 'rr'
+
+                # check the rest partitions
+                # Note if we only have one partition plan, the check is skipped, we can always partition it
+                # In fact, if `auto` is not specified, we always have at most one partition plan
+                for op_partition in op_partitions[1:]:
+                    if op_partition.input not in result_partitions or \
+                            result_partitions[op_partition.input] != op_partition.dim:
+                        _logger.warning(
+                            f"Operator {op_plan.op} cannot be partitioned as specified: {op_partition}"
+                            f", replicate it instead."
+                        )
+                        op_partitions = []
+                        op_partition_map = {}
+                        break
+                else:
+                    # all partitions are satisfied
+                    # then we can update input/output partition info
+
+                    # make sure the first item in op_partition_map is the first partition plan
+                    if result_partitions:
+                        op_partition_map[op_first_partition.input] = op_first_partition.dim
+                        op_partition_map.update(result_partitions)
+
+                    for output in subnode.outputs():
+                        if not isinstance(output, IRSubTensor):
+                            continue
+                        ftensor = output.parent
+                        if output.valmap != (0, 1):
+                            output_tensor_last_split[ftensor] = 'value'
+                        else:
+                            split_dims = output.splitdims()
+                            assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one output"
+                            if split_dims:
+                                output_tensor_last_split[ftensor] = split_dims[0]
 
         if op_plan.partition == 'auto':
             if not op_partition_map:
