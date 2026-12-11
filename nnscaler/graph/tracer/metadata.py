@@ -77,8 +77,12 @@ class OpContext:
         constant_folding: Whether constant folding is enabled.
         Please note we will not unfold/fold inputs
             when we enter the code block with different constant folding setting.
+        regions: The ``nnscaler.region`` blocks around the operation, outermost first,
+            as ``(name, entry id)``: each entry of a ``with region(name)`` gets a new id,
+            so repeated runs of one block (e.g. in a loop) can be told apart.
     """
     constant_folding: Optional[bool] = None
+    regions: Tuple[Tuple[str, int], ...] = ()
 
 
 _GLOBAL_OP_CONTEXT = OpContext()

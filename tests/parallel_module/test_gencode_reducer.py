@@ -303,7 +303,8 @@ def test_pp_replicated_tp1_shared_weight(tmp_path):
     m.train()
 
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, matmul2, add, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node in [matmul1, matmul2]:
@@ -383,7 +384,8 @@ def test_pp_replicated_tp1_shared_weight(tmp_path):
 @replace_all_device_with('cpu')
 def test_tp_partitioned_weight(tmp_path):
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node in [matmul1]:
@@ -439,7 +441,8 @@ def test_tp_partitioned_weight(tmp_path):
 def test_tp_partitioned_weight_2_consumers(tmp_path):
     # partition param1
     def _pas1(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == matmul1:
@@ -491,7 +494,8 @@ def test_tp_partitioned_weight_2_consumers(tmp_path):
     )
 
     def _pas2(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == matmul2:
@@ -544,7 +548,8 @@ def test_tp_partitioned_weight_2_consumers(tmp_path):
 @replace_all_device_with('cpu')
 def test_tp_partitioned_input_2_consumers_allreduce(tmp_path):
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1 or node == matmul2:
@@ -573,7 +578,8 @@ def test_tp_partitioned_input_2_consumers_allreduce(tmp_path):
 @replace_all_device_with('cpu')
 def test_tp_partitioned_input_2_consumers_noreduce(tmp_path):
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1 or node == matmul2:
@@ -626,7 +632,8 @@ def test_tp_partitioned_input_2_consumers_noreduce(tmp_path):
 def test_pp_no_shared_tp(tmp_path):
     model_cls=SimpleModule2ConsumersTp
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == matmul1:
@@ -687,7 +694,8 @@ def test_pp_no_shared_tp(tmp_path):
 def test_pp_shared_tp(tmp_path):
     model_cls=SimpleModule2ConsumersTp
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == matmul1:
@@ -734,7 +742,8 @@ def test_pp_shared_tp(tmp_path):
 def test_pp_shared_replicated(tmp_path):
     model_cls=SimpleModule2ConsumersTp
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [matmul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == matmul1:
@@ -797,7 +806,8 @@ def test_pp_shared_replicated(tmp_path):
 def test_pp_shared_no_reduce(tmp_path):
     model_cls=SimpleModuleNoReduce
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1:
@@ -867,7 +877,8 @@ def test_pp_shared_no_reduce(tmp_path):
 def test_pp_no_shared_allreduce(tmp_path):
     model_cls=SimpleModule2ConsumersSP
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1:
@@ -909,7 +920,8 @@ def test_pp_no_shared_allreduce(tmp_path):
 def test_pp_shared_allreduce(tmp_path):
     model_cls=SimpleModule2ConsumersSP3
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, div, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1:
@@ -947,7 +959,8 @@ def test_pp_shared_allreduce(tmp_path):
 def test_pp_no_shared_noreduce(tmp_path):
     model_cls = SimpleModuleNoReduce
     def _pas(graph, cfg):
-        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition, IRFwOperation
+        from nnscaler.ir.operator import IRFwOperation
+        from nnscaler.policies import get_pas_ops, OpPlan, OpPartition
         [mul1, add, matmul2, sum] = graph.select(ntype=IRFwOperation)
         for node in get_pas_ops(graph):
             if node == mul1:

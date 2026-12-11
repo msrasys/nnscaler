@@ -2,6 +2,7 @@
 #  Licensed under the MIT License.
 
 import ast
+
 import pytest
 import torch
 import torch.nn as nn
@@ -9,350 +10,437 @@ import torch.nn.functional as F
 
 from nnscaler.graph.parser.converter import to_fx_graph, to_ir_graph
 from nnscaler.parallel import ComputeConfig, parallelize
-from nnscaler.policies import (
-    OpPartition,
-    build_op_plans,
-    from_yaml,
-    get_pas_ops,
-    load_policy_spec,
-)
+from nnscaler.policies import OpPartition, from_yaml, get_pas_ops, load_spec
 from nnscaler.utils import first
 from tests.utils import replace_all_device_with
 
 
 class TinyBlock(nn.Module):
-    def __init__(self, dim: int = 8):
+    def __init__(self, dim: int = 8, bias: bool = False):
         super().__init__()
         self.up = nn.Linear(dim, dim * 2, bias=False)
-        self.down = nn.Linear(dim * 2, dim, bias=False)
+        self.down = nn.Linear(dim * 2, dim, bias=bias)
 
     def forward(self, x):
         return x + self.down(F.relu(self.up(x)))
 
 
-class TinyPipelineModel(nn.Module):
-    def __init__(self, nlayers: int = 4, dim: int = 8, loop_first: int = 1):
+class TinyModel(nn.Module):
+    """``loops`` calls of layers[:2] (a universal loop), then the remaining layers."""
+
+    def __init__(self, nlayers: int = 4, loops: int = 1, dim: int = 8, bias: bool = False):
         super().__init__()
-        self.layers = nn.ModuleList([TinyBlock(dim) for _ in range(nlayers)])
+        self.layers = nn.ModuleList([TinyBlock(dim, bias) for _ in range(nlayers)])
         self.head = nn.Linear(dim, dim, bias=False)
-        self.loop_first = loop_first
+        self.loops = loops
 
     def forward(self, x):
-        x = x * 1.0  # preamble op
-        for _ in range(self.loop_first):
+        x = x * 1.0  # preamble
+        for _ in range(self.loops):
             for layer in self.layers[:2]:
                 x = layer(x)
-        x = x + 0.5  # between-unit op
+        x = x + 0.5  # between units
         for layer in self.layers[2:]:
             x = layer(x)
-        return self.head(x).sum()
+        return self.head(x).sum()  # tail
+
+
+def _trace(tmp_path, **model_kwargs):
+    tmp_path.mkdir(exist_ok=True)
+    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
+    with replace_all_device_with('cpu'):
+        traced = to_fx_graph(TinyModel(**model_kwargs), inputs)
+        return to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+
+
+def _cfg(plan_ngpus, **pas_config):
+    return ComputeConfig(plan_ngpus, plan_ngpus, use_end2end=True, pas_config=pas_config)
+
+
+def _block_calls(plans):
+    """Plans of each TinyBlock call: (layer fqn, plans)."""
+    calls = []
+    for plan in plans:
+        fqn = plan.op.get_module_fqn(TinyBlock)
+        if not fqn:
+            continue
+        key = (fqn, plan.op.module_call_stack[fqn])
+        if not calls or calls[-1][0] != key:
+            calls.append((key, []))
+        calls[-1][1].append(plan)
+    return [(key[0], ps) for key, ps in calls]
+
+
+MEGATRON_RULES = [
+    {'match': {'param': '*.up.weight'}, 'partition': [1, 0]},
+    {'match': {'param': '*.down.weight'}, 'partition': [1, 1]},
+]
+# Split every TinyBlock op along the batch dim of the first input.
+BATCH = {'seed': {'module_type': 'TinyBlock', 'runs': 0, 'signature': '*linear'}, 'input': 0, 'dim': 0}
 
 
 @replace_all_device_with('cpu')
-def test_pas_yaml_pp_tp_recompute_and_offload_e2e(tmp_path):
-    """End-to-end compile via pas_policy='yaml' combining PP + TP + recompute + offload."""
-    yaml_text = """
-version: 1
+def test_predefined_yaml_policy_vpp_tp_recompute_offload_e2e(tmp_path):
+    policy_file = tmp_path / 'policy.yaml'
+    policy_file.write_text("""
 pipeline:
-  unit:
-    module_type: TinyBlock
-  counts: [2, 2]
-  non_unit:
-    between: follow_prev
-    tail: last_stage
-tensor:
-  rules:
-    - match:
-        input_param:
-          input: 1
-          name: "**.down.weight"
-      partition:
-        input: 1
-        dim: 1
+  unit: {module_type: TinyBlock}
+  counts:          # one row per pass over the pipeline ranks, one count per rank
+    - [1, 1]
+    - [1, 1]
+    - [1, 1]
+partition:
+  propagate:
+    - {name: mlp, seed: {param: "*.up.weight"}, input: 1, dim: 0}
 memory:
-  - match:
-      module_type: TinyBlock
-      calls: "0:2"
-    mode: recompute
-  - match:
-      module_type: TinyBlock
-      calls: "2:4"
-    mode: offload
-explain: true
-"""
-    plan_file = tmp_path / 'plan.yaml'
-    plan_file.write_text(yaml_text, encoding='utf-8')
-
-    cfg = ComputeConfig(
-        plan_ngpus=4,
-        runtime_ngpus=4,
-        use_end2end=True,
-        pas_config={
-            'plan_path': str(plan_file),
-            'pipeline_size': 2,
-            'pipeline_nmicros': 4,
-            'pipeline_scheduler': '1f1b',
-        },
+  rules:
+    - {match: {module_path: "layers.[01]"}, mode: recompute}
+    - {match: {module_type: TinyBlock}, mode: offload}
+""")
+    cfg = _cfg(
+        4, yaml=str(policy_file), pipeline_size=2, pipeline_nstages=6,
+        pipeline_nmicros=4, pipeline_scheduler='1f1b_interleaved',
     )
     parallelize(
-        TinyPipelineModel(nlayers=4),
-        {'x': torch.randn(2, 8, requires_grad=True)},
-        'yaml',
-        cfg,
-        gen_savedir=tmp_path / 'gen',
-        load_module=False,
+        TinyModel(loops=2), {'x': torch.randn(2, 8, requires_grad=True)}, 'yaml', cfg,
+        gen_savedir=tmp_path / 'gen', load_module=False,
     )
-
-    # Stage 0 ranks (0, 1) have 2 recomputed TinyBlocks; Stage 1 ranks (2, 3) have 2 offloaded TinyBlocks
-    gencode0 = first((tmp_path / 'gen').rglob('gencode0.py')).read_text()
-    gencode2 = first((tmp_path / 'gen').rglob('gencode2.py')).read_text()
-
-    recomputes0 = [
-        node for node in ast.walk(ast.parse(gencode0))
+    # Rank 0 holds stages 0, 2, 4: two recomputed and one offloaded TinyBlock call.
+    code = first((tmp_path / 'gen').rglob('gencode0.py')).read_text()
+    recomputes = [
+        node for node in ast.walk(ast.parse(code))
         if isinstance(node, ast.FunctionDef) and node.name.startswith('recompute')
     ]
-    assert len(recomputes0) == 2
-    assert gencode0.count('with self.cpu_offloading_hooks():') == 0
-
-    assert gencode2.count('with self.cpu_offloading_hooks():') == 2
+    assert len(recomputes) == 2
+    assert code.count('with self.cpu_offloading_hooks():') == 1
 
 
-@replace_all_device_with('cpu')
-def test_vpp_counts_shared_module_rank_check_and_between_policy(tmp_path):
-    """2D VPP counts on universal-loop repeated blocks validates physical rank colocation."""
-    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
-    # 2 loops * 2 layers + 2 tail layers = 6 TinyBlock calls total
-    traced = to_fx_graph(TinyPipelineModel(nlayers=4, loop_first=2), inputs)
-    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+def test_pipeline_stages_place_units_and_neighbors(tmp_path):
+    graph = _trace(tmp_path, loops=2)
+    policy = from_yaml({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [[1, 1], [1, 1], [1, 1]]}})
+    plans = policy(graph, _cfg(2, pipeline_size=2))
 
-    cfg = ComputeConfig(
-        plan_ngpus=2,
-        runtime_ngpus=2,
-        use_end2end=True,
-        pas_config={'pipeline_size': 2, 'pipeline_nmicros': 4},
-    )
+    assert [(fqn, {p.stage_id for p in ps}) for fqn, ps in _block_calls(plans)] == [
+        ('layers.0', {0}), ('layers.1', {1}), ('layers.0', {2}), ('layers.1', {3}),
+        ('layers.2', {4}), ('layers.3', {5}),
+    ]
+    by_name = {}
+    for plan in plans:
+        if not plan.op.get_module_fqn(TinyBlock):
+            by_name.setdefault(plan.op.name, plan.stage_id)
+    assert by_name['mul'] == 0  # preamble joins the first stage
+    assert by_name['add'] == 3  # between units: follows the previous unit
+    assert by_name['linear'] == 5 and by_name['sum'] == 5  # tail: last stage
 
-    # Valid VPP: layers.0 on stage 0 & 2 (rank 0), layers.1 on stage 1 & 3 (rank 1)
-    good_spec = load_policy_spec({
-        'pipeline': {
-            'unit': {'module_type': 'TinyBlock'},
-            'counts': [[1, 1], [1, 1], [1, 1]],
-            'non_unit': {'between': 'follow_prev', 'tail': 'last_stage'},
-            'check': {'shared_module_same_rank': True},
-        }
-    })
-    plans, report = build_op_plans(graph, cfg, good_spec)
-    assert 'nstages=6' in report
+    # The last stage may hold only the tail.
+    # A flat pipeline places the looped layers on several ranks, which must be allowed.
+    flat = {'colocate_repeated_calls': False}
+    policy = from_yaml({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 3, 0], **flat}})
+    plans = policy(graph, _cfg(3))
+    assert [p.stage_id for p in plans if p.op.name == 'sum'] == [2]
+    assert {p.stage_id for p in plans} == {0, 1, 2}
+    # Ops of an excluded call follow the previous unit like any other non-unit op.
+    policy = from_yaml({'pipeline': {
+        'unit': {'module_type': 'TinyBlock', 'exclude': {'module_path': 'layers.3'}}, 'counts': [3, 2, 0], **flat,
+    }})
+    plans = policy(graph, _cfg(3))
+    assert {p.stage_id for p in plans if p.op.get_module_fqn(TinyBlock) == 'layers.3'} == {2}
+
+
+def test_repeated_calls_stay_on_one_rank(tmp_path):
+    graph = _trace(tmp_path, loops=2)
+    # layers.1 runs in stage 1 (rank 1) and stage 2 (rank 0) of a pipeline of two ranks.
+    spec = {'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [[1, 1], [2, 1], [1, 0]]}}
+    with pytest.raises(ValueError, match=r"different pipeline ranks .*\{'layers.1': \[0, 1\]\}"):
+        from_yaml(spec)(graph, _cfg(2, pipeline_size=2))
+    spec['pipeline']['colocate_repeated_calls'] = False
+    plans = from_yaml(spec)(graph, _cfg(2, pipeline_size=2))
     assert {p.stage_id for p in plans} == set(range(6))
 
-    # Misaligned VPP: layers.1 placed on different physical ranks across loops -> rejected
-    bad_spec = load_policy_spec({
-        'pipeline': {
-            'unit': {'module_type': 'TinyBlock'},
-            'counts': [[2, 0], [1, 1], [1, 1]],
-            'check': {'shared_module_same_rank': True},
-        }
-    })
-    with pytest.raises(ValueError, match='empty intermediate stages'):
-        build_op_plans(graph, cfg, bad_spec)
 
-    bad_rank_spec = load_policy_spec({
-        'pipeline': {
-            'unit': {'module_type': 'TinyBlock'},
-            'counts': [[1, 1], [2, 1], [1, 0]],
-            'check': {'shared_module_same_rank': True},
-        }
-    })
-    with pytest.raises(ValueError, match='different physical ranks'):
-        build_op_plans(graph, cfg, bad_rank_spec)
+@pytest.mark.parametrize(('stages', 'pas_config', 'match'), [
+    ([2, 2], {}, 'places 4 units, but pipeline.unit matched 6'),
+    ([6, 0, 0], {}, r'empty pipeline stages \[1\]'),
+    ([[2, 1], [2, 1]], {'pipeline_size': 3}, "pas_config\\['pipeline_size'\\] is 3"),
+    # policies.fn would treat every stage as its own rank without pipeline_size.
+    ([[2, 1], [2, 1]], {}, "pas_config\\['pipeline_size'\\] is None"),
+    ([[2, 1], [2, 1]], {'pipeline_size': 2, 'pipeline_nstages': 2}, "pas_config\\['pipeline_nstages'\\] is 2"),
+])
+def test_pipeline_stages_validation(tmp_path, stages, pas_config, match):
+    """Each case breaks one constraint; [6, 0, 0] keeps the looped layers on one rank."""
+    graph = _trace(tmp_path, loops=2)
+    policy = from_yaml({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': stages}})
+    with pytest.raises(ValueError, match=match):
+        policy(graph, _cfg(4, **pas_config))
 
 
-@replace_all_device_with('cpu')
-def test_pipeline_boundaries_and_hook_preservation(tmp_path):
-    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
-    traced = to_fx_graph(TinyPipelineModel(nlayers=4), inputs)
-    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
-    ops = get_pas_ops(graph)
-
-    def _dummy_hook(module, meta, inputs, kwargs, output):
-        pass
-
-    # Attach an existing post_hook on the first relu op
-    first_relu = first(op for op in ops if op.name == 'relu')
-    first_relu.post_hook = _dummy_hook
-    first_relu.hook_meta = {'tag': 'keep_me'}
-
-    spec = load_policy_spec({
-        'pipeline': {
-            'boundaries': [
-                {'module_path': 'layers.2.**'},
-            ],
-        },
-        'memory': [
-            {'match': {'module_type': 'TinyBlock', 'stages': [0]}, 'mode': 'recompute'},
-        ],
-    })
-    cfg = ComputeConfig(plan_ngpus=2, runtime_ngpus=2, use_end2end=True, pas_config={'pipeline_size': 2})
-    plans, report = build_op_plans(graph, cfg, spec)
-
-    plan_by_op = {p.op: p for p in plans}
-    assert {p.stage_id for p in plans} == {0, 1}
-    # Pre-existing hook is preserved, and hooked op is skipped by recompute
-    assert plan_by_op[first_relu].post_hook is _dummy_hook
-    assert plan_by_op[first_relu].hook_meta == {'tag': 'keep_me'}
-    assert plan_by_op[first_relu].recompute_id == -1
-    assert 'skipped_hook_ops=1' in report
-
-
-@replace_all_device_with('cpu')
-def test_validation_unmatched_rule_and_optional(tmp_path):
-    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
-    traced = to_fx_graph(TinyPipelineModel(nlayers=2), inputs)
-    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
-    cfg = ComputeConfig(plan_ngpus=2, runtime_ngpus=2)
-
-    strict_spec = load_policy_spec({
-        'tensor': {
-            'rules': [
-                {'match': {'module_type': 'NonExistent'}, 'partition': {'input': 0, 'dim': 0}},
-            ]
-        }
-    })
-    with pytest.raises(ValueError, match='matched 0 operators'):
-        build_op_plans(graph, cfg, strict_spec)
-
-    optional_spec = load_policy_spec({
-        'tensor': {
-            'rules': [
-                {
-                    'match': {'module_type': 'NonExistent'},
-                    'partition': {'input': 0, 'dim': 0},
-                    'optional': True,
-                }
-            ]
-        }
-    })
-    plans, _ = build_op_plans(graph, cfg, optional_spec)
-    assert all(p.partition is None for p in plans)
-
-
-def test_yaml_extends_compact_partition_and_strict_mode(tmp_path):
-    """Test YAML extends inheritance, compact [input, dim] syntax, and tensor.strict."""
-    base_file = tmp_path / 'base.yaml'
-    base_file.write_text(
-        """
-version: 1
-tensor:
-  strict: false
+def test_partition_rules_first_match_extends_and_when(tmp_path):
+    (tmp_path / 'base.yaml').write_text("""
+partition:
+  default: replica
   rules:
-    - match: { module_type: NonExistentInBase }
-      partition: [0, 0]
-    - match: { input_param: { input: 1, name: "**.down.weight" } }
-      partition: [1, 1]
-memory:
-  - match: { module_type: TinyBlock, calls: "0:2" }
-    mode: recompute
-""",
-        encoding='utf-8',
-    )
-    child_file = tmp_path / 'child.yaml'
-    child_file.write_text(
-        """
-extends: ./base.yaml
-pipeline:
-  unit: { module_type: TinyBlock }
-  counts: [2, 2]
-memory:
-  - match: { module_type: TinyBlock, calls: "2:4" }
-    mode: offload
-""",
-        encoding='utf-8',
-    )
+    - {match: {param: "*.up.weight"}, partition: [1, 0]}
+    - {match: {param: "*.down.weight"}, partition: [1, 1]}
+""")
+    child = {
+        'extends': str(tmp_path / 'base.yaml'),
+        'partition': {'rules': [
+            # Child rules go first, so they win over the base rules.
+            {'match': {'module_path': 'layers.0', 'param': '*.up.weight'}, 'partition': 'replica'},
+            {'match': {'signature': '*relu'}, 'when': {'relu_auto': True}, 'partition': 'auto'},
+        ]},
+    }
+    spec = load_spec(child)
+    assert [r.get('partition') for r in spec['partition']['rules']] == ['replica', 'auto', [1, 0], [1, 1]]
+    assert spec['partition']['default'] == 'replica'
+    # Keys inside a section, e.g. a selector, are replaced rather than merged.
+    assert load_spec({
+        'extends': str(tmp_path / 'base.yaml'),
+        'pipeline': {'unit': {'module_path': 'layers.*'}},
+    })['pipeline'] == {'unit': {'module_path': 'layers.*'}}
+    # An empty section keeps the base one.
+    assert load_spec({'extends': str(tmp_path / 'base.yaml'), 'partition': None})['partition']['default'] == 'replica'
+    (tmp_path / 'unit.yaml').write_text('pipeline: {unit: {module_type: TinyBlock}, counts: [4]}')
+    assert load_spec({
+        'extends': str(tmp_path / 'unit.yaml'), 'pipeline': {'unit': {'module_path': 'layers.*'}},
+    })['pipeline'] == {'unit': {'module_path': 'layers.*'}, 'counts': [4]}
 
-    spec = load_policy_spec(child_file)
-    assert spec.pipeline is not None and spec.pipeline.counts == [2, 2]
-    assert spec.tensor is not None and spec.tensor.strict is False
-    assert len(spec.tensor.rules) == 2
-    assert spec.tensor.rules[1].partition == OpPartition(input=1, dim=1)
-    assert [m.mode for m in spec.memory] == ['recompute', 'offload']
+    graph = _trace(tmp_path)
+    # A boolean condition treats a missing key as false.
+    for relu_auto in (None, False, True):
+        plans = from_yaml(child)(graph, _cfg(2) if relu_auto is None else _cfg(2, relu_auto=relu_auto))
+        calls = _block_calls(plans)
+        up = [p.partition for _, ps in calls for p in ps if p.op.name == 'linear'][::2]
+        assert up == [None] + [OpPartition(input=1, dim=0)] * 3
+        relu = [p.partition for _, ps in calls for p in ps if p.op.name == 'relu']
+        assert relu == ['auto' if relu_auto else None] * 4
 
-    # Verify child compiles cleanly through build_op_plans
-    with replace_all_device_with('cpu'):
-        inputs = {'x': torch.randn(2, 8, requires_grad=True)}
-        traced = to_fx_graph(TinyPipelineModel(nlayers=4), inputs)
-        graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
-        cfg = ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={'pipeline_size': 2})
-        plans, _ = build_op_plans(graph, cfg, spec)
-        down_plans = [p for p in plans if p.op.name == 'linear' and p.op.input(1).name.endswith('down.weight')]
-        up_plans = [p for p in plans if p.op.name == 'linear' and p.op.input(1).name.endswith('up.weight')]
-        assert all(p.partition == OpPartition(input=1, dim=1) for p in down_plans)
-        assert all(p.partition == OpPartition(input=1, dim=0) for p in up_plans)
+    off = {'partition': {'rules': [{'match': {'signature': '*relu'}, 'when': {'relu_auto': False}, 'partition': 'replica'}]}}
+    assert _partitions(from_yaml(off)(graph, _cfg(2)), 'relu') == [None] * 4
+    assert _partitions(from_yaml(off)(graph, _cfg(2, relu_auto=True)), 'relu') == ['auto'] * 4
 
-    # Cyclic extends must raise ValueError
-    cyc_a = tmp_path / 'a.yaml'
-    cyc_b = tmp_path / 'b.yaml'
-    cyc_a.write_text('extends: ./b.yaml\n', encoding='utf-8')
-    cyc_b.write_text('extends: ./a.yaml\n', encoding='utf-8')
-    with pytest.raises(ValueError, match='Cyclic YAML extends'):
-        load_policy_spec(cyc_a)
+    # {output, dim} splits along an output dim; OpPartition indexes the inputs, then the outputs.
+    by_output = {'partition': {'rules': [{'match': {'param': '*.up.weight'}, 'partition': {'output': 0, 'dim': 1}}]}}
+    up = [p.partition for _, ps in _block_calls(from_yaml(by_output)(graph, _cfg(2))) for p in ps if p.op.name == 'linear'][::2]
+    assert up == [OpPartition(input=2, dim=1)] * 4
+    with pytest.raises(ValueError, match=r'partition.rules\[0\].partition: .* has no output 1'):
+        from_yaml({'partition': {'rules': [{'match': {'param': '*.up.weight'}, 'partition': {'output': 1, 'dim': 0}}]}})(
+            graph, _cfg(2))
+
+    # One device: nothing is partitioned.
+    assert all(p.partition is None for p in from_yaml(child)(graph, _cfg(1)))
 
 
-@replace_all_device_with('cpu')
-def test_memory_allow_hooks_whitelist_and_hook_attribute(tmp_path):
-    """Recompute allows hooks marked with allow_recompute=True or listed in allow_hooks."""
-    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
-    traced = to_fx_graph(TinyPipelineModel(nlayers=2), inputs)
-    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+def test_strict_rejects_rules_matching_nothing(tmp_path):
+    graph = _trace(tmp_path)
+    spec = {'partition': {'rules': [{'match': {'module_type': 'Missing'}, 'partition': 'replica'}]}}
+    from_yaml(spec)(graph, _cfg(2))
+    with pytest.raises(ValueError, match=r'cover no operator: \[.partition.rules\[0\].\]'):
+        from_yaml({**spec, 'strict': True})(graph, _cfg(2))
+
+
+def test_memory_groups_and_hooks(tmp_path):
+    graph = _trace(tmp_path)
     ops = get_pas_ops(graph)
 
-    def diag_printer(module, meta, inputs, kwargs, output):
+    def guarded_hook(*args):
         pass
 
-    def safe_attr_hook(module, meta, inputs, kwargs, output):
-        pass
+    guarded_hook.allow_recompute = True
 
-    safe_attr_hook.allow_recompute = True
-
-    def unsafe_hook(module, meta, inputs, kwargs, output):
+    def unsafe_hook(*args):
         pass
 
     relus = [op for op in ops if op.name == 'relu']
-    adds = [op for op in ops if op.name == 'add']
-    relus[0].post_hook = diag_printer
-    relus[1].post_hook = safe_attr_hook
-    adds[0].post_hook = unsafe_hook
+    relus[0].post_hook = guarded_hook
+    relus[1].pre_hook = guarded_hook
+    relus[2].post_hook = unsafe_hook
+    relus[2].hook_meta = {'tag': 'keep'}
 
-    spec = load_policy_spec({
-        'memory': [
-            {
-                'match': {'module_type': 'TinyBlock'},
-                'mode': 'recompute',
-                'allow_hooks': ['diag_printer'],
-            }
-        ]
-    })
-    cfg = ComputeConfig(plan_ngpus=1, runtime_ngpus=1)
-    plans, report = build_op_plans(graph, cfg, spec)
-    plan_by_op = {p.op: p for p in plans}
+    plans = from_yaml({
+        'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 1]},
+        'memory': {
+            'rules': [
+                {'match': {'module_path': 'layers.3'}, 'mode': 'none'},
+                {'match': {'module_type': 'TinyBlock', 'stages': 0}, 'mode': 'recompute'},
+                {'match': {'module_type': 'TinyBlock'}, 'mode': 'offload'},
+            ],
+        },
+    })(graph, _cfg(2, pipeline_size=2))
+    calls = [ps for _, ps in _block_calls(plans)]
+    plan_of = {p.op: p for p in plans}
 
-    assert plan_by_op[relus[0]].recompute_id >= 0  # whitelisted by name
-    assert plan_by_op[relus[1]].recompute_id >= 0  # allowed via hook.allow_recompute = True
-    assert plan_by_op[adds[0]].recompute_id == -1  # unsafe hook still skipped
-    assert 'skipped_hook_ops=1' in report
+    # One recompute group per module call; the unsafe hook splits its call.
+    assert [p.recompute_id for p in calls[0]] == [0] * 4
+    assert [p.recompute_id for p in calls[1]] == [1] * 4
+    assert [p.recompute_id for p in calls[2]] == [2, -1, 3, 3]
+    assert plan_of[relus[2]].post_hook is unsafe_hook and plan_of[relus[2]].hook_meta == {'tag': 'keep'}
+    # 'none' wins over later rules for the last call.
+    assert all(p.recompute_id == -1 and p.offload_id == -1 for p in calls[3])
+    assert all(p.offload_id == -1 for ps in calls for p in ps)
+    with pytest.raises(ValueError, match='out of range for 2 pipeline stages'):
+        from_yaml({
+            'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 1]},
+            'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': 2}}]},
+        })(graph, _cfg(2, pipeline_size=2))
 
 
-def test_yaml_schema_rejects_unknown_keys_and_bad_version():
-    with pytest.raises(ValueError, match='Unknown keys'):
-        load_policy_spec({'version': 1, 'unknown_section': {}})
+def test_memory_recomputes_each_region_run(tmp_path):
+    from tests.policies.test_selector import RegionModel
+    inputs = {'x': torch.randn(2, 8, requires_grad=True)}
+    with replace_all_device_with('cpu'):
+        graph = to_ir_graph(to_fx_graph(RegionModel(), inputs), inputs, attr_savedir=tmp_path, constant_folding=False)
+    plans = from_yaml({'memory': {'rules': [{'match': {'region': 'body'}}]}})(graph, _cfg(1))
+    assert [p.recompute_id for p in plans] == [0, 0, 1, 1, -1]
 
-    with pytest.raises(ValueError, match='Unsupported policy spec version'):
-        load_policy_spec({'version': 2})
 
-    with pytest.raises(ValueError, match="exactly one of 'partition' or 'allowed'"):
-        load_policy_spec({
-            'tensor': {
-                'rules': [
-                    {'match': {'module_type': 'Block'}},
-                ]
-            }
-        })
+def test_memory_groups_are_runs(tmp_path):
+    graph = _trace(tmp_path)
+    # Each run (here a module call) is one group, also for adjacent runs of one rule.
+    plans = from_yaml({'memory': {'rules': [
+        {'match': {'module_path': 'layers.[01]'}, 'mode': 'offload'},
+        {'match': {'module_type': 'TinyBlock'}, 'mode': 'offload'},
+    ]}})(graph, _cfg(1))
+    assert [{p.offload_id for p in ps} for _, ps in _block_calls(plans)] == [{0}, {1}, {2}, {3}]
+
+    # runs numbers the calls of each layer: 0 is the first loop of the looped layers.
+    plans = from_yaml({'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'runs': 0}}]}})(
+        _trace(tmp_path / 'loops', loops=2), _cfg(1))
+    assert [(fqn, ps[0].recompute_id >= 0) for fqn, ps in _block_calls(plans)] == [
+        ('layers.0', True), ('layers.1', True), ('layers.0', False), ('layers.1', False),
+        ('layers.2', True), ('layers.3', True),
+    ]
+
+    # Runs in different stages are different groups as well.
+    plans = from_yaml({
+        'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [1, 3]},
+        'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}}]},
+    })(graph, _cfg(2))
+    assert [{p.recompute_id for p in ps} for _, ps in _block_calls(plans)] == [{0}, {1}, {2}, {3}]
+
+
+@pytest.mark.parametrize(('spec', 'match'), [
+    ({'tensor': {}}, 'Unknown keys in YAML policy'),
+    ({'version': 2}, 'Unsupported YAML policy version'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock'}}}, "requires both 'unit' and 'counts'"),
+    # pipeline.unit is a module selector.
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock', 'runs': 0}, 'counts': [1]}}, 'is a module selector and only takes'),
+    ({'pipeline': {'unit': {'exclude': {'module_type': 'TinyBlock'}}, 'counts': [1]}}, 'pipeline.unit is a module selector and requires one of'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock', 'exclude': {'signature': '*'}}, 'counts': [1]}}, 'pipeline.unit.exclude is a module selector'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [[1], [1, 2]]}}, 'equally long'),
+    ({'partition': {'default': 'tp'}}, 'partition.default must be'),
+    ({'partition': {'rules': [{'match': {'module_type': 'TinyBlock'}}]}}, "requires 'partition'"),
+    ({'partition': {'rules': [{'match': {}, 'partition': {'output': -1, 'dim': 0}}]}}, 'output must be non-negative'),
+    ({'partition': {'rules': [{'module_type': 'TinyBlock', 'partition': 'replica'}]}}, 'Unknown keys'),
+    ({'partition': {'rules': [{'partition': 'replica'}]}}, "requires 'match'"),
+    ({'partition': {'rules': [{'match': {'module_type': 'TinyBlock'}, 'partition': [0]}]}}, r'partition.rules\[0\].partition must be'),
+    ({'partition': {'rules': [{'match': {'module_type': 'TinyBlock'}, 'mode': 'recompute', 'partition': 'auto'}]}}, 'Unknown keys'),
+    ({'partition': {'propagate': [{'seed': {}, 'input': -1, 'dim': 0}]}}, 'non-negative tensor index'),
+    ({'partition': {'propagate': [{'name': '', 'seed': {}, 'input': 0, 'dim': 0}]}}, 'name must be a non-empty string'),
+    ({'partition': {'propagate': [{'name': 'seq', 'seed': {}, 'input': 0, 'dim': 0}] * 2}}, "'seq' is already used"),
+    ({'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}, 'mode': 'swap'}]}}, r'memory.rules\[0\].mode must be'),
+    # Memory rules select whole module calls or region runs.
+    ({'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'signature': '*'}}]}}, 'is a region selector and only takes'),
+    ({'memory': {'rules': [{'match': {'stages': 0}}]}}, 'is a region selector and requires one of'),
+])
+def test_schema_validation(spec, match):
+    with pytest.raises(ValueError, match=match):
+        from_yaml(spec)
+
+
+def test_extends_cycle_and_missing_files(tmp_path):
+    (tmp_path / 'a.yaml').write_text('extends: b.yaml\n')
+    (tmp_path / 'b.yaml').write_text('extends: a.yaml\n')
+    with pytest.raises(ValueError, match='Cyclic YAML policy extends'):
+        load_spec(tmp_path / 'a.yaml')
+    with pytest.raises(FileNotFoundError, match='missing.yaml'):
+        load_spec({'extends': str(tmp_path / 'missing.yaml')})
+    with pytest.raises(FileNotFoundError, match='typo.yaml'):
+        from_yaml(str(tmp_path / 'typo.yaml'))
+
+
+def test_extends_later_bases_take_precedence(tmp_path):
+    (tmp_path / 'a.yaml').write_text('partition: {default: replica, rules: [{match: {module_type: A}, partition: replica}]}')
+    (tmp_path / 'b.yaml').write_text('partition: {default: auto, rules: [{match: {module_type: B}, partition: auto}]}')
+    spec = load_spec({'extends': [str(tmp_path / 'a.yaml'), str(tmp_path / 'b.yaml')]})
+    assert spec['partition']['default'] == 'auto'
+    assert [r['match']['module_type'] for r in spec['partition']['rules']] == ['B', 'A']
+
+
+def _partitions(plans, name):
+    return [p.partition for p in plans if p.op.name == name]
+
+
+def test_propagated_dim_covers_every_op_with_it(tmp_path):
+    graph = _trace(tmp_path)
+    plans = from_yaml({'partition': {'propagate': [BATCH]}})(graph, _cfg(2))
+    # The batch dim of the input reaches every op through the annotations,
+    # including the preamble, the head and the reduction of the loss.
+    assert all(p.partition == OpPartition(input=0, dim=0) for p in plans)
+
+    # One seed on the intermediate dim of a bias-free MLP splits it Megatron style,
+    # seeded by the weight or by an output of an op that has the dim.
+    for seed in ({'seed': {'param': '*.up.weight'}, 'input': 1, 'dim': 0},
+                 # The output dim of up is the intermediate dim; its input dim -1 is the hidden dim.
+                 {'seed': {'param': '*.up.weight'}, 'output': 0, 'dim': -1}):
+        plans = from_yaml({'partition': {'default': 'replica', 'propagate': [seed]}})(graph, _cfg(2))
+        assert _partitions(plans, 'linear')[:2] == [OpPartition(input=1, dim=0), OpPartition(input=0, dim=1)]
+        assert _partitions(plans, 'relu') == [OpPartition(input=0, dim=1)] * 4
+        assert _partitions(plans, 'mul') == [None]
+
+    # A linear with a bias annotates its input dim as not splittable, so a biased down is not split.
+    plans = from_yaml({'partition': {'default': 'replica', 'propagate': [
+        {'seed': {'param': '*.up.weight'}, 'input': 1, 'dim': 0},
+    ]}})(_trace(tmp_path / 'bias', bias=True), _cfg(2))
+    assert _partitions(plans, 'linear')[:2] == [OpPartition(input=1, dim=0), None]
+
+
+def test_propagations_rules_and_order(tmp_path, caplog):
+    graph = _trace(tmp_path)
+    mlp = {'name': 'mlp', 'seed': {'param': '*.up.weight'}, 'input': 1, 'dim': 0}
+    spec = {'explain': True, 'partition': {
+        'propagate': [mlp, BATCH],
+        'rules': [
+            {'match': {'module_path': 'layers.0'}, 'partition': 'auto'},  # exempt from propagate
+            {'match': {'module_type': 'TinyBlock', 'signature': '*add'}, 'partition': 'replica'},
+        ],
+    }}
+    with caplog.at_level('INFO', logger='nnscaler.policies.yaml.policy'):
+        plans = from_yaml(spec)(graph, _cfg(2))
+    calls = [ps for _, ps in _block_calls(plans)]
+    assert all(p.partition == 'auto' for p in calls[0])
+    # The first propagate entry wins where an op has both dims.
+    assert [p.partition for p in calls[1]] == [
+        OpPartition(input=1, dim=0), OpPartition(input=0, dim=1), OpPartition(input=0, dim=1), None,
+    ]
+    # Entries are labeled by name, else by their location.
+    assert 'mlp=9, partition.propagate[1]=4' in caplog.text
+    assert 'dims per propagation seed: mlp=4, partition.propagate[1]=1' in caplog.text
+    # layers.0 is exempt and the other residual adds are replicated.
+    assert ('not split despite a propagated dim: torch.add=4, torch.nn.functional.linear=2, '
+            'torch.nn.functional.relu=1') in caplog.text
+
+    with pytest.raises(ValueError, match=r'partition.propagate\[0\].seed selects no operator'):
+        from_yaml({'partition': {'propagate': [{**BATCH, 'seed': {'module_type': 'Missing'}}]}})(graph, _cfg(2))
+    with pytest.raises(ValueError, match="requires 'seed', 'dim' and exactly one of 'input' or 'output'"):
+        from_yaml({'partition': {'propagate': [{'seed': {'module_type': 'TinyBlock'}, 'input': 0, 'output': 0, 'dim': 0}]}})
+
+
+def test_predefined_yaml_policy_requires_pas_config(tmp_path):
+    from nnscaler.policies import pas_yaml
+    with pytest.raises(ValueError, match="requires pas_config\\['yaml'\\]"):
+        pas_yaml(_trace(tmp_path), _cfg(1))
+
+
+def test_explain_logs_plan_summary(tmp_path, caplog):
+    graph = _trace(tmp_path)
+    with caplog.at_level('INFO', logger='nnscaler.policies.yaml.policy'):
+        from_yaml({
+            'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [2, 2]},
+            'partition': {'rules': MEGATRON_RULES},
+            'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': -1}}]},
+        }, explain=True)(graph, _cfg(4, pipeline_size=2))
+    assert '2 stages, pipeline size 2, tensor parallel size 2' in caplog.text
+    assert 'partition.rules[0]=4' in caplog.text and 'memory.rules[0]=8' in caplog.text
+    assert 'not split despite a propagated dim: none' in caplog.text
+    assert 'recompute: 2 groups (8 ops)' in caplog.text
