@@ -353,14 +353,16 @@ Each rule selects its operators with `match`, a selector, and sets `partition` t
 - `{output: o, dim: d}`: split the operator along dimension `dim` of its output `output`,
   e.g. for an operator whose inputs do not have that dimension;
 - `replica`: replicate the operator;
-- `auto`: let `policies.fn` follow the partition of the operator's inputs; this also exempts it from `propagate`.
+- `auto`: let `policies.fn` follow the partition of the operator's inputs,
+  or replicate the operator if it cannot be split that way; this also exempts it from `propagate`.
 
 Only dimension operators can be split along a dimension,
 so a rule that splits operators raises an error if its `match` also selects other operators, e.g. `size` or `getitem`.
 Narrow it with `signature`, e.g. `{module_type: Attention, signature: "*linear"}`.
 
 `default` decides the operators that neither a rule nor a propagated dimension covers:
-`auto` (the default) follows the partition of their inputs, and `replica` replicates them.
+`auto` (the default) follows the partition of their inputs, or replicates an operator that cannot be split that way,
+and `replica` replicates them.
 
 ## Memory
 
