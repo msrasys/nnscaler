@@ -645,6 +645,11 @@ def _partition_size(size, dim: int, num: int) -> tuple:
 class IRExpr:
     """Lightweight runtime arithmetic expression over IRObjects, emitted inline by codegen (e.g. `(h_1 // 2)`).
 
+    It is used in the kwargs of partitioned ops (see `DimSplitEinops.instantiate`),
+    to compute an argument (e.g. the `h` of each shard) from runtime values instead of baking traced ones.
+    Unlike `SymExpr`, which only proves relations between tracks at parse time,
+    its operands are IRObjects with runtime variables, and it is executed with Python semantics.
+
     `operands` holds 1 item for a leaf (`op is None`, wrapping an `IRObject`) or unary op,
     and 2 items `(lhs, rhs)` for a binary op.
     A call op (e.g. `exact_div`) is emitted as a call of its runtime function.
@@ -754,8 +759,19 @@ class IRExpr:
 
 
 class SymExpr:
+    """Helpers for symbolic length expressions on value tracks (`ValueTrack.sym_expr`).
 
-    OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+    An expression is an int, `'#value_id'` for the value of a track, or `(op, lhs, rhs)` of such expressions.
+    It is used at parse time to prove relations between lengths (e.g. equal, or divisible),
+    for annotations (e.g. view / reshape) and equivalence merging,
+    and it is never executed:
+    a track may have no runtime variable (e.g. the length of a tensor dim).
+
+    Unlike `IRExpr`, which is computed at runtime by the generated code from IRObjects,
+    and `SymDim` (in `nnscaler.graph.parser.register`), which is a handle of a length in a `shape_fn`.
+    """
+
+    OPS ={'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
 
     @classmethod
     def track(cls, track: ValueTrack, value: int) -> Any:
@@ -889,16 +905,6 @@ class ValueTrack:
     # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
     # None means unknown
     sym_expr: Optional[Any] = field(default=None, repr=False)
-
-    @property
-    def is_provable_constant(self) -> bool:
-        """Whether this track is proved constant with no dependencies (`is_constant and deps == []`).
-
-        A freshly created output track defaults to `is_constant=True, deps=None` before `ValueTracker`
-        resolves it, so `is_constant` alone does not distinguish a root constant (static input dim,
-        parameter/buffer dim, or numeric annotation) from an unresolved default.
-        """
-        return self.is_constant and self.deps == []
 
     def with_no_dep(self) -> 'ValueTrack':
         """

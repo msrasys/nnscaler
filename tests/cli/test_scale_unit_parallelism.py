@@ -88,3 +88,39 @@ def test_scale_unit_fake_helpers_require_positive_sizes(
             num_scale_units,
             dim=0,
         )
+
+
+def test_scale_unit_ops_shape_fn(tmp_path):
+    from nnscaler import mark_dynamic
+    from nnscaler.graph.parser.converter import convert_model
+    from tests.utils import replace_all_device_with
+
+    class ScaleUnitMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor):
+            # x: (B, S, H) with dynamic S (dim 1) and static B, H
+            dp_c = scale_unit_parallelism.dp_scale_unit_chunk(x, 2, 2, dim=-2)
+            dp_g = scale_unit_parallelism.dp_scale_unit_all_gather(dp_c, 2, 2, dim=1)
+            ep_c = scale_unit_parallelism.ep_scale_unit_chunk(x, 2, 2, dim=1)
+            ep_g = scale_unit_parallelism.ep_scale_unit_all_gather(ep_c, 2, 2, dim=-2)
+            return dp_c, dp_g, ep_c, ep_g
+
+    with replace_all_device_with('cpu'):
+        g = convert_model(
+            ScaleUnitMod(),
+            {'x': mark_dynamic(torch.randn(2, 8, 16), [1])},
+            attr_savedir=str(tmp_path),
+            constant_folding=False,
+        )
+    x_in = g.inputs()[0]
+    s_id = x_in.dim_tracks[1].value_id
+    dp_c, dp_g, ep_c, ep_g = g.outputs()
+    for out in (dp_c, dp_g, ep_c, ep_g):
+        # Untouched static dims preserve their original constant tracks
+        assert out.dim_tracks[0] is x_in.dim_tracks[0] and out.dim_tracks[0].is_constant
+        assert out.dim_tracks[2] is x_in.dim_tracks[2] and out.dim_tracks[2].is_constant
+        assert not out.dim_tracks[1].is_constant
+    assert dp_c.dim_tracks[1].sym_expr == ('floordiv', f'#{s_id}', 4)
+    assert dp_g.dim_tracks[1].sym_expr == ('mul', ('floordiv', f'#{s_id}', 4), 4)
+    assert ep_c.dim_tracks[1].sym_expr == ('floordiv', f'#{s_id}', 2)
+    assert ep_g.dim_tracks[1].sym_expr == ('mul', ('floordiv', f'#{s_id}', 2), 2)
+
