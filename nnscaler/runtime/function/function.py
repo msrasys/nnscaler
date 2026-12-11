@@ -118,11 +118,12 @@ def checkpoint(fn: Callable, *args):
     def run(*inputs):
         nonlocal calls
         calls += 1
+        old_value = getattr(_RECOMPUTE_REPLAY, 'active', False)
         _RECOMPUTE_REPLAY.active = calls > 1
         try:
             return fn(*inputs)
         finally:
-            _RECOMPUTE_REPLAY.active = False
+            _RECOMPUTE_REPLAY.active = old_value
 
     return torch.utils.checkpoint.checkpoint(run, *args, use_reentrant=False)
 

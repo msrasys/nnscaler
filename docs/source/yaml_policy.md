@@ -263,7 +263,7 @@ A layer that runs once per pass, as in universal loops, keeps its rank as long a
 The other operators are placed by position:
 
 - operators before the first unit go to the first stage;
-- operators between two units go to the stage of the previous unit; We can add an option for this behavior if needed in future.
+- operators between two units go to the stage of the previous unit;
 - operators after the last unit go to the last stage.
 
 So the first or the last stage may contain no unit at all, e.g. only the embedding or only the loss,
@@ -355,6 +355,10 @@ Each rule selects its operators with `match`, a selector, and sets `partition` t
 - `replica`: replicate the operator;
 - `auto`: let `policies.fn` follow the partition of the operator's inputs; this also exempts it from `propagate`.
 
+Only dimension operators can be split along a dimension,
+so a rule that splits operators raises an error if its `match` also selects other operators, e.g. `size` or `getitem`.
+Narrow it with `signature`, e.g. `{module_type: Attention, signature: "*linear"}`.
+
 `default` decides the operators that neither a rule nor a propagated dimension covers:
 `auto` (the default) follows the partition of their inputs, and `replica` replicates them.
 
@@ -371,8 +375,11 @@ Each rule selects its operators with `match`, a region selector:
 it recomputes or offloads whole module calls or region runs, never part of a call by operator signature.
 To recompute part of a module, mark that part as a region.
 `mode` is `recompute` (the default), `offload` (saved activations are offloaded to CPU) or `none` (excludes the operators from later rules).
-Each run that a rule selects (a module call or a region run) is one recompute or offload group,
-split at stage boundaries.
+Each run that a rule selects (a module call or a region run) is one recompute or offload group.
+A group must be a contiguous sequence of operators in one stage,
+so a run is split into several groups at stage boundaries,
+and around the operators of the run that the rule does not take,
+e.g. those taken by an earlier rule (including `mode: none`) or removed by `exclude`.
 For a larger group, select an enclosing module, or mark the code as one region.
 
 The `pre_hook`, `post_hook` and `hook_meta` that a wrapping policy sets on an operator are kept in its `OpPlan`,

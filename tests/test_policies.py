@@ -374,7 +374,7 @@ def test_codegen_fn_recompute_with_workers(tmp_path):
         max_workers=2,
     )
     for rank in range(2):
-        assert len(_gencode_contains(tmp_path, FnPolicyModule, rank, r'ckpt\.checkpoint\(')) == 1
+        assert len(_gencode_contains(tmp_path, FnPolicyModule, rank, r'nnscaler\.runtime\.function\.checkpoint\(')) == 1
 
 
 def _cpu_offload_runtime_worker(tempdir):
@@ -599,7 +599,7 @@ def test_codegen_fn_pipeline_cpu_offload(tmp_path):
             tmp_path,
             FnPolicyModuleList,
             rank,
-            r'ckpt\.checkpoint\(',
+            r'nnscaler\.runtime\.function\.checkpoint\(',
             instance_name=instance_name,
         )
 
@@ -1836,7 +1836,7 @@ def test_codegen_fn_pipeline_segment_hooks(tmp_path, explicit_fbw):
             tmp_path,
             FnPolicyModuleList,
             0,
-            r'(segment_mirror_pre_hook|backward_input|backward_weight|segment_mirror_post_hook)\(',
+            r'(segment_mirror_pre_hook(?=, )|backward_input(?=\()|backward_weight(?=\()|segment_mirror_post_hook(?=, ))',
         )
         assert events == [
             'segment_mirror_pre_hook', 'backward_input',
@@ -2600,7 +2600,7 @@ def test_codegen_fn_with_hook(tmp_path):
     # should successfully generate code without error
     # and hooks are inserted
     for rank in range(4):
-        assert _gencode_contains(tmp_path, HookModule, rank, r'tests.test_policies.hello\(self,')
+        assert _gencode_contains(tmp_path, HookModule, rank, r'call_hook\(tests\.test_policies\.hello, self,')
 
     # Generated code of rank 0 looks like:
     # def segment64(self, x_32):

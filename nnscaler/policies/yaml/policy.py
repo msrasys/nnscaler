@@ -415,8 +415,7 @@ class YamlPolicy:
                 ((ctx, p) for ctx, value_ids in dims for p in self._partitions_along(node, value_ids, tp_size)),
             )
             if node in winner:
-                action = winner[node][1].action
-                partitions[node] = action.resolve(node) if isinstance(action, _OutputPartition) else action
+                partitions[node] = self._rule_partition(winner[node][1], node)
             elif split is not None:
                 hits[split[0]] += 1
                 partitions[node] = split[1]
@@ -425,6 +424,19 @@ class YamlPolicy:
             if (split is None or partitions[node] != split[1]) and self._has_dim(node, dims):
                 unsplit[node.signature] += 1
         return partitions, unsplit
+
+    @staticmethod
+    def _rule_partition(rule: _Rule, node: IRFwOperation) -> Union[OpPartition, None, str]:
+        action = rule.action
+        if not isinstance(action, (OpPartition, _OutputPartition)):
+            return action
+        # Otherwise `fn` rejects the op without naming the rule that selected it.
+        if not isinstance(node, IRDimops):
+            raise ValueError(
+                f"{rule.ctx}: {node} ({node.signature}) cannot be split as it is not a dimension operator; "
+                f"narrow the rule's match, e.g. with 'signature'"
+            )
+        return action.resolve(node) if isinstance(action, _OutputPartition) else action
 
     @staticmethod
     def _has_dim(node: IRFwOperation, dims) -> bool:
