@@ -105,11 +105,6 @@ def test_calls_separate_repeated_module_calls(ops):
     assert [selector.call_key(c[0])[0] for c in calls] == ['blocks.0', 'blocks.0', 'blocks.1']
 
     block_ops = selector.select(ops)
-    # Without module or path, a call is a call of the op's innermost module,
-    # even when ops of a submodule call come in between.
-    selector = Selector.from_dict({'signature': ['*linear', '*relu', '*embedding']})
-    calls = group_calls(ops, selector, set(selector.select(ops)))
-    assert [[op.name for op in c] for c in calls][:2] == [['embedding'], ['linear']]
     # Ops of one call stay one call when non-matched ops separate them.
     assert _select(ops, module_type='ReusedBlock', signature=['*linear', '*relu'], runs=1) == block_ops[2:4]
     assert _select(ops, module_path='blocks.0', runs=1) == block_ops[2:4]

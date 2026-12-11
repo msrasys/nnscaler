@@ -440,3 +440,52 @@ def test_explain_logs_plan_summary(tmp_path, caplog):
     assert 'partition.rules[0]=4' in caplog.text and 'memory.rules[0]=8' in caplog.text
     assert 'not split despite a propagated dim: none' in caplog.text
     assert 'recompute: 2 groups (8 ops)' in caplog.text
+
+
+class _LinearLayerNorm(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(8, 8, bias=False)
+        self.ln = nn.LayerNorm(8)
+
+    def forward(self, x):
+        return self.ln(self.proj(x)).sum()
+
+
+@replace_all_device_with('cpu')
+def test_auto_partition_falls_back_to_replica_on_unsplittable_dim(tmp_path):
+    """propagate skips LayerNorm's frozen dim; default='auto' must fall back to replica instead of raising."""
+    spec = {
+        'partition': {
+            'default': 'auto',
+            'propagate': [
+                {'name': 'h', 'seed': {'param': '*proj.weight'}, 'input': 1, 'dim': 0},
+            ],
+        },
+    }
+    parallelize(
+        _LinearLayerNorm(),
+        {'x': torch.randn(4, 8, requires_grad=True)},
+        from_yaml(spec),
+        ComputeConfig(2, 2),
+        gen_savedir=tmp_path / 'auto_ok',
+        load_module=False,
+    )
+
+    # An explicit partition on the frozen dim still raises RuntimeError.
+    bad_spec = {
+        'partition': {
+            'default': 'replica',
+            'rules': [{'match': {'signature': '*layer_norm'}, 'partition': [0, 1]}],
+        },
+    }
+    with pytest.raises(RuntimeError):
+        parallelize(
+            _LinearLayerNorm(),
+            {'x': torch.randn(4, 8, requires_grad=True)},
+            from_yaml(bad_spec),
+            ComputeConfig(2, 2),
+            gen_savedir=tmp_path / 'explicit_fail',
+            load_module=False,
+        )
+
