@@ -489,3 +489,32 @@ def test_auto_partition_falls_back_to_replica_on_unsplittable_dim(tmp_path):
             gen_savedir=tmp_path / 'explicit_fail',
             load_module=False,
         )
+
+
+class _SingleOpRegionModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(8, 8, bias=False)
+
+    def forward(self, x):
+        import nnscaler
+        with nnscaler.region('single'):
+            y = self.proj(x)
+        return y.sum()
+
+
+@replace_all_device_with('cpu')
+def test_singleton_recompute_region_emits_checkpoint(tmp_path):
+    """A single-operator recompute region still emits a checkpoint wrapper."""
+    spec = {'memory': {'rules': [{'match': {'region': 'single'}, 'mode': 'recompute'}]}}
+    parallelize(
+        _SingleOpRegionModel(),
+        {'x': torch.randn(4, 8, requires_grad=True)},
+        from_yaml(spec),
+        ComputeConfig(1, 1),
+        gen_savedir=tmp_path / 'single_rc',
+        load_module=False,
+    )
+    code = first((tmp_path / 'single_rc').rglob('gencode0.py')).read_text()
+    assert code.count('nnscaler.runtime.function.checkpoint(') == 1
+

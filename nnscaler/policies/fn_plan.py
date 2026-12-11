@@ -56,6 +56,7 @@ class OpPlan:
     # function to be called before the op is executed
     # which will be inserted in the runtime code before the op call.
     # op's inputs will be passed to the hook.
+    # Runs under `torch.no_grad()` and is skipped during recompute replay in backward.
     # The signature will be like
     # def pre_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
     # A hooked dataloader lookup is never recomputed in other pipeline stages
@@ -65,6 +66,7 @@ class OpPlan:
     # function to be called after the op is executed
     # which will be inserted in the runtime code after the op call.
     # op's inputs and outputs will be passed to the hook.
+    # Runs under `torch.no_grad()` and is skipped during recompute replay in backward.
     # the signature will be like
     # def post_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any], output: Any) -> None:
     # A hooked dataloader lookup is never recomputed in other pipeline stages
@@ -137,8 +139,9 @@ def group_nodes_by_modules(
 
     The groups only follow module boundaries.
     Constraints of the recompute/offload group itself still apply,
-    e.g. all operators of a group must be in the same pipeline stage,
-    and an operator with a hook should not be recomputed, otherwise its hook runs twice.
+    e.g. all operators of a group must be in the same pipeline stage.
+    Hooks on recomputed operators run under ``torch.no_grad()`` and are skipped during backward replay,
+    so each hook runs once per forward pass.
 
     Returns:
         the groups, in graph order.
@@ -1236,9 +1239,8 @@ def fn(
 
     # set recompute groups
     for group in recompute_groups.values():
-        if len(group) <= 1:
-            continue
-        graph.recompute(group)
+        if group:
+            graph.recompute(group)
 
     for group in offload_groups.values():
         graph.offload(group)
