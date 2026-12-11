@@ -16,6 +16,24 @@ import datetime
 from nnscaler.flags import CompileFlag
 
 
+def exact_div(value: int, num: int) -> int:
+    """`value // num` of a partitioned length or argument (e.g. the `h` of each shard), which must be exact.
+
+    A value that is not divisible would silently give wrong shapes,
+    e.g. `x.view(h // 2, -1)` for an odd runtime h.
+    """
+    if value % num != 0:
+        raise ValueError(f'The partitioned value {value} is not divisible by {num}')
+    return value // num
+
+
+def partition_size(size, dim: int, num: int) -> tuple:
+    """Partition `size[dim]` by `num` for a runtime container size (checked exact division)."""
+    size = list(size)
+    size[dim] = exact_div(size[dim], num)
+    return tuple(size)
+
+
 def identity(tensor: torch.Tensor) -> torch.Tensor:
     """
     identity forward

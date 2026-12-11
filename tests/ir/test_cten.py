@@ -159,3 +159,40 @@ def test_from_complex(tosub, requires_grad):
         and y.shape == (2,) and y.origin_shape == (2,) and y.dtype == torch.float \
         and y.requires_grad == rgt and not y.is_constant \
         and y.name == 'n'
+
+
+def test_ir_expr_arithmetic_only():
+    from nnscaler.ir.cten import IRExpr
+    from nnscaler.runtime.function import exact_div, partition_size
+    h = IRObject(value=8, is_constant=False)
+    expr = IRExpr.exact_div(IRExpr.leaf(h), 2) - 1
+    assert expr.value == 3 and IR.get_objects(expr) == [h]
+    # plain values are computed directly, and must divide exactly
+    assert IRExpr.exact_div(8, 2) == 4
+    with pytest.raises(ValueError):
+        IRExpr.exact_div(7, 2)
+    with pytest.raises(ValueError):
+        exact_div(7, 2)
+    # partition_size on whole-container IRObject and nested IRExpr
+    sz = IRObject(value=(8, 4), is_constant=False)
+    p1 = IRExpr.partition_size(sz, 0, 2)
+    p2 = IRExpr.partition_size(p1, 1, 2)
+    assert p1.value == (4, 4) and p2.value == (4, 2) and IR.get_objects(p2) == [sz]
+    assert partition_size((8, 4), 0, 2) == (4, 4)
+    with pytest.raises(ValueError):
+        partition_size((7, 4), 0, 2)
+    # Replacing an operand via IR.modify_objects recomputes `.value` dynamically (never stale)
+    # and still supports non-evaluable codegen substitutions (e.g. IRValue).
+    h2 = IRObject(value=12, is_constant=False)
+    div_expr = IRExpr.exact_div(h, 2)
+    assert div_expr.value == 4
+    replaced = IR.modify_objects(div_expr, lambda o: h2 if o is h else o)
+    assert replaced.value == 6 and IR.try_unwrap(replaced) == 6
+    const_replaced = IR.modify_objects(div_expr, lambda o: 12 if o is h else o)
+    assert const_replaced.value == 6
+    codegen_replaced = IR.modify_objects(div_expr, lambda o: 'h_1')
+    assert 'h_1' in repr(codegen_replaced)
+    # its runtime value is unknown, e.g. `assert h % num == 0` in a modifier must not be silently False
+    for use in (lambda e: e % 2 == 0, lambda e: e > 1, lambda e: int(e), lambda e: bool(e), lambda e: [1] * e):
+        with pytest.raises(TypeError, match='only supports arithmetic'):
+            use(IRExpr.leaf(h))
