@@ -9,6 +9,7 @@ please following the assumption:
 
 from contextlib import contextmanager
 from typing import Callable, Optional, List, Tuple, Union, Any
+import itertools
 import torch
 import torch.nn.functional as TorchF
 import operator
@@ -79,6 +80,32 @@ def no_constant_folding():
     Context manager to disable constant folding.
     """
     return constant_folding(constant_folding=False)
+
+
+# Entry ids of `region` blocks, unique over the process so repeated runs of a block stay distinct.
+_REGION_ENTRIES = itertools.count()
+
+
+@contextmanager
+def region(name: str):
+    """
+    Context manager to mark the operations of a block of code as a region named ``name``.
+
+    A YAML policy can select the operations of a region (``match: {region: name}``),
+    e.g. to recompute or offload part of a module.
+    Regions can be nested, and every entry of the block is a separate run of the region.
+    Like `constant_folding`, it is not traced into the graph, and it does nothing outside tracing.
+    """
+    from nnscaler.graph.tracer.metadata import _GLOBAL_OP_CONTEXT
+
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"region name must be a non-empty string, got {name!r}")
+    old_regions = _GLOBAL_OP_CONTEXT.regions
+    _GLOBAL_OP_CONTEXT.regions = old_regions + ((name, next(_REGION_ENTRIES)),)
+    try:
+        yield
+    finally:
+        _GLOBAL_OP_CONTEXT.regions = old_regions
 
 
 def fold_constant(a: Any) -> Any:

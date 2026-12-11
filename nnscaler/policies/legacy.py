@@ -22,6 +22,7 @@ import logging
 import random
 from typing import Iterable, List, TYPE_CHECKING, Union
 
+import torch
 import more_itertools as mitr
 
 from nnscaler.autodist.apis import parallelize_graph
@@ -35,7 +36,7 @@ from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 
 if TYPE_CHECKING:
     from nnscaler.parallel import ComputeConfig
-    from .fn import OpPlan
+    from .fn_plan import OpPlan
 
 _logger = logging.getLogger(__name__)
 

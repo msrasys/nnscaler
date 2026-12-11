@@ -1,292 +1,519 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+"""Compile a declarative YAML policy into ``OpPlan`` objects for ``nnscaler.policies.fn``."""
+
 from __future__ import annotations
 
+from collections import Counter
+import copy
+import logging
+import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, TYPE_CHECKING, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, TYPE_CHECKING, Union
 
 import yaml
 
 from nnscaler.graph import IRGraph
-from nnscaler.policies.fn import OpPartition, OpPlan
-from nnscaler.policies.yaml.planner import (
-    MemoryRule,
-    PipelineSpec,
-    PolicySpec,
-    TensorRule,
-    TensorSpec,
-    build_op_plans,
-)
-from nnscaler.policies.yaml.selector import NodeSelector
+from nnscaler.graph.function.dimops import IRDimops
+from nnscaler.graph.function.pyfunc import IRPyFunc
+from nnscaler.ir.operator import IRFwOperation
+from nnscaler.ir.tensor import IRSubTensor
+from nnscaler.policies.fn_plan import OpPartition, OpPlan, get_pas_ops
+from nnscaler.policies.yaml.selector import Selector, as_list, check_selector_kind, group_calls
+from nnscaler.utils import first_or
 
 if TYPE_CHECKING:
     from nnscaler.parallel import ComputeConfig
 
 
-_TOP_KEYS = frozenset({'version', 'extends', 'pipeline', 'tensor', 'memory', 'preserve_hooks', 'explain'})
-_PIPELINE_KEYS = frozenset({'unit', 'counts', 'boundaries', 'non_unit', 'check'})
-_NON_UNIT_KEYS = frozenset({'between', 'tail'})
-_CHECK_KEYS = frozenset({'shared_module_same_rank'})
-_TENSOR_KEYS = frozenset({'rules', 'propagate', 'intra_stage_only', 'skip_dynamic_dims', 'strict'})
-_TENSOR_RULE_KEYS = frozenset({'match', 'partition', 'allowed', 'optional'})
-_MEMORY_RULE_KEYS = frozenset({'match', 'mode', 'group_by', 'skip_hooked', 'allow_hooks', 'optional'})
+_logger = logging.getLogger(__name__)
+
+PolicySource = Union[str, os.PathLike, Dict[str, Any]]
+
+# Allowed keys of the top level and of each section.
+_KEYS = {
+    'policy': {'version', 'extends', 'strict', 'explain', 'pipeline', 'partition', 'memory'},
+    'pipeline': {'unit', 'counts', 'colocate_repeated_calls'},
+    'partition': {'default', 'propagate', 'rules'},
+    'propagate': {'name', 'seed', 'input', 'output', 'dim'},
+    'memory': {'rules'},
+}
+# Keys a rule of each section has besides `match` and `when`.
+_RULE_KEYS = {
+    'partition': {'partition'},
+    'memory': {'mode'},
+}
 
 
-def _is_int(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _check_keys(data: Any, allowed: frozenset, ctx: str) -> None:
+def _check_keys(data: Any, section: str, ctx: str) -> None:
     if not isinstance(data, dict):
         raise ValueError(f"{ctx} must be a mapping, got {type(data).__name__}")
-    unknown = set(data.keys()) - allowed
+    unknown = set(data) - _KEYS[section]
     if unknown:
         raise ValueError(f"Unknown keys in {ctx}: {sorted(unknown)}")
 
 
-def _check_choice(val: Any, choices: Sequence[str], ctx: str) -> Any:
-    if val not in choices:
-        raise ValueError(f"{ctx} must be one of {list(choices)}, got {val!r}")
-    return val
+def _merge(base: Dict[str, Any], child: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge ``child`` over ``base`` section by section.
 
-
-def _parse_partition(val: Any, ctx: str) -> Union[OpPartition, str]:
-    if val is None or val == 'replica':
-        return 'replica'
-    if isinstance(val, OpPartition):
-        return val
-    if isinstance(val, (list, tuple)):
-        if len(val) == 2 and _is_int(val[0]) and _is_int(val[1]):
-            return OpPartition(input=val[0], dim=val[1])
-        raise ValueError(f"{ctx} compact partition must be [input, dim] of two ints, got {val!r}")
-    if isinstance(val, dict):
-        _check_keys(val, frozenset({'input', 'dim'}), ctx)
-        if 'input' not in val or 'dim' not in val or not (_is_int(val['input']) and _is_int(val['dim'])):
-            raise ValueError(f"{ctx} requires integer 'input' and 'dim', got {val!r}")
-        return OpPartition(input=val['input'], dim=val['dim'])
-    raise ValueError(f"Invalid partition value in {ctx}: {val!r}")
-
-
-def _parse_pipeline(data: Dict[str, Any]) -> PipelineSpec:
-    _check_keys(data, _PIPELINE_KEYS, 'pipeline')
-    unit = NodeSelector.from_dict(data['unit']) if data.get('unit') is not None else None
-    boundaries = (
-        [NodeSelector.from_dict(b) for b in data['boundaries']]
-        if data.get('boundaries') is not None
-        else None
-    )
-
-    between, tail = 'follow_prev', 'last_stage'
-    if data.get('non_unit') is not None:
-        non_unit = data['non_unit']
-        _check_keys(non_unit, _NON_UNIT_KEYS, 'pipeline.non_unit')
-        between = _check_choice(non_unit.get('between', between), ('follow_prev', 'follow_next'), 'pipeline.non_unit.between')
-        tail = _check_choice(non_unit.get('tail', tail), ('last_stage', 'follow_prev'), 'pipeline.non_unit.tail')
-
-    check_same_rank = False
-    if data.get('check') is not None:
-        _check_keys(data['check'], _CHECK_KEYS, 'pipeline.check')
-        check_same_rank = bool(data['check'].get('shared_module_same_rank', False))
-
-    return PipelineSpec(
-        unit=unit,
-        counts=data.get('counts'),
-        boundaries=boundaries,
-        between=between,  # type: ignore[arg-type]
-        tail=tail,  # type: ignore[arg-type]
-        check_shared_module_same_rank=check_same_rank,
-    )
-
-
-def _parse_tensor(data: Dict[str, Any]) -> TensorSpec:
-    _check_keys(data, _TENSOR_KEYS, 'tensor')
-    propagate = _check_choice(data.get('propagate', 'bidirectional_min_comm'), ('bidirectional_min_comm', 'none'), 'tensor.propagate')
-
-    raw_rules = data.get('rules', [])
-    if not isinstance(raw_rules, list):
-        raise ValueError(f"tensor.rules must be a list, got {type(raw_rules).__name__}")
-
-    rules: List[TensorRule] = []
-    for idx, item in enumerate(raw_rules):
-        ctx = f"tensor.rules[{idx}]"
-        _check_keys(item, _TENSOR_RULE_KEYS, ctx)
-        if 'match' not in item:
-            raise ValueError(f"{ctx} requires 'match'")
-        has_part, has_allowed = ('partition' in item), ('allowed' in item)
-        if has_part == has_allowed:
-            raise ValueError(f"{ctx} must specify exactly one of 'partition' or 'allowed'")
-
-        partition = _parse_partition(item['partition'], f"{ctx}.partition") if has_part else None
-        allowed = None
-        if has_allowed:
-            if not isinstance(item['allowed'], list) or not item['allowed']:
-                raise ValueError(f"{ctx}.allowed must be a non-empty list")
-            allowed = [_parse_partition(a, f"{ctx}.allowed[{j}]") for j, a in enumerate(item['allowed'])]
-
-        rules.append(
-            TensorRule(
-                match=NodeSelector.from_dict(item['match']),
-                partition=partition,  # type: ignore[arg-type]
-                allowed=allowed,  # type: ignore[arg-type]
-                optional=bool(item['optional']) if item.get('optional') is not None else None,
-            )
-        )
-
-    return TensorSpec(
-        rules=rules,
-        propagate=propagate,  # type: ignore[arg-type]
-        intra_stage_only=bool(data.get('intra_stage_only', True)),
-        skip_dynamic_dims=bool(data.get('skip_dynamic_dims', True)),
-        strict=bool(data.get('strict', True)),
-    )
-
-
-def _parse_memory(data: Any) -> List[MemoryRule]:
-    if not isinstance(data, list):
-        raise ValueError(f"memory must be a list of rules, got {type(data).__name__}")
-    rules: List[MemoryRule] = []
-    for idx, item in enumerate(data):
-        ctx = f"memory[{idx}]"
-        _check_keys(item, _MEMORY_RULE_KEYS, ctx)
-        if 'match' not in item:
-            raise ValueError(f"{ctx} requires 'match'")
-        mode = _check_choice(item.get('mode', 'recompute'), ('recompute', 'offload', 'none'), f"{ctx}.mode")
-        group_by = _check_choice(item.get('group_by', 'module_call'), ('module_call', 'rule', 'stage'), f"{ctx}.group_by")
-        raw_hooks = item.get('allow_hooks', ())
-        if isinstance(raw_hooks, str):
-            allow_hooks = (raw_hooks,)
-        elif isinstance(raw_hooks, (list, tuple)):
-            allow_hooks = tuple(str(h) for h in raw_hooks)
-        else:
-            raise ValueError(f"{ctx}.allow_hooks must be a string or list of strings, got {type(raw_hooks).__name__}")
-        rules.append(
-            MemoryRule(
-                match=NodeSelector.from_dict(item['match']),
-                mode=mode,  # type: ignore[arg-type]
-                group_by=group_by,  # type: ignore[arg-type]
-                skip_hooked=bool(item.get('skip_hooked', True)),
-                allow_hooks=allow_hooks,
-                optional=bool(item.get('optional', False)),
-            )
-        )
-    return rules
-
-
-def _merge_raw_spec(base: Dict[str, Any], child: Dict[str, Any]) -> Dict[str, Any]:
+    Keys of a section replace the base keys, except that child ``rules`` go before the base rules.
+    Values inside a section (e.g. a selector) are replaced as a whole,
+    since merging two selectors would silently AND their conditions.
+    """
     merged = dict(base)
-    for key, val in child.items():
-        if key == 'extends':
+    for key, value in child.items():
+        if value is None:
+            # An empty YAML section (`memory:`) keeps the base section instead of dropping it.
             continue
-        if key == 'tensor' and isinstance(val, dict) and isinstance(merged.get('tensor'), dict):
-            base_t = dict(merged['tensor'])
-            merged_rules = list(base_t.get('rules', [])) + list(val.get('rules', []))
-            base_t.update(val)
-            base_t['rules'] = merged_rules
-            merged['tensor'] = base_t
-        elif key == 'memory' and isinstance(val, list) and isinstance(merged.get('memory'), list):
-            merged['memory'] = list(merged['memory']) + list(val)
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            rules = as_list(value.get('rules')) + as_list(base[key].get('rules'))
+            merged[key] = {**base[key], **value, **({'rules': rules} if rules else {})}
         else:
-            merged[key] = val
+            merged[key] = value
     return merged
 
 
-def _load_raw_with_extends(
-    source: Union[str, Path, Dict[str, Any]],
-    *,
-    base_dir: Optional[Path] = None,
-    visited: Optional[set] = None,
-) -> Dict[str, Any]:
-    visited = set() if visited is None else visited
-    cur_dir = base_dir
-    path_to_load: Optional[Path] = None
+def load_spec(source: PolicySource, _seen: Tuple[Path, ...] = ()) -> Dict[str, Any]:
+    """Load a policy from a YAML file path, YAML text or mapping, with ``extends`` resolved.
 
-    if isinstance(source, Path):
-        path_to_load = source
-    elif isinstance(source, str) and '\n' not in source and Path(source).is_file():
-        path_to_load = Path(source)
-
-    if path_to_load is not None:
-        resolved = path_to_load.resolve()
-        if resolved in visited:
-            raise ValueError(f"Cyclic YAML extends detected: {resolved}")
-        visited = visited | {resolved}
-        cur_dir = resolved.parent
-        with resolved.open('r', encoding='utf-8') as f:
-            data = yaml.safe_load(f)
+    ``extends`` names base files relative to the extending file (or the working directory for text and mappings).
+    Later bases take precedence over earlier ones, and the extending policy over all bases.
+    """
+    base_dir = Path.cwd()
+    if isinstance(source, dict):
+        data = copy.deepcopy(source)
+    elif isinstance(source, os.PathLike) or (isinstance(source, str) and os.path.isfile(source)):
+        path = Path(source).resolve()
+        if path in _seen:
+            raise ValueError(f"Cyclic YAML policy extends: {' -> '.join(map(str, _seen + (path,)))}")
+        _seen += (path,)
+        base_dir = path.parent
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
     elif isinstance(source, str):
+        if '\n' not in source and source.endswith(('.yaml', '.yml')):
+            raise FileNotFoundError(f"YAML policy file not found: {source}")
         data = yaml.safe_load(source)
-    elif isinstance(source, dict):
-        data = dict(source)
     else:
-        raise TypeError(f"Unsupported policy spec source type: {type(source).__name__}")
-
+        raise TypeError(f"Unsupported YAML policy source: {type(source).__name__}")
     data = {} if data is None else data
-    _check_keys(data, _TOP_KEYS, 'policy spec')
+    _check_keys(data, 'policy', 'YAML policy')
 
-    raw_extends = data.get('extends')
-    if not raw_extends:
-        return data
-
-    ext_list = [raw_extends] if isinstance(raw_extends, (str, Path)) else list(raw_extends)
     merged: Dict[str, Any] = {}
-    for ext in ext_list:
-        ext_path = Path(ext)
-        if not ext_path.is_absolute() and cur_dir is not None:
-            ext_path = cur_dir / ext_path
-        if not ext_path.is_file():
-            raise FileNotFoundError(f"Extended YAML policy file not found: {ext_path}")
-        merged = _merge_raw_spec(merged, _load_raw_with_extends(ext_path, base_dir=ext_path.parent, visited=visited))
-
-    return _merge_raw_spec(merged, data)
+    for base in as_list(data.pop('extends', None)):
+        base_path = base_dir / Path(base)
+        if not base_path.is_file():
+            raise FileNotFoundError(f"Extended YAML policy not found: {base_path}")
+        merged = _merge(merged, load_spec(base_path, _seen))
+    return _merge(merged, data)
 
 
-def load_policy_spec(source: Union[str, Path, Dict[str, Any], PolicySpec]) -> PolicySpec:
-    """Load and validate a ``PolicySpec`` from a YAML path, YAML string, dict, or PolicySpec."""
-    if isinstance(source, PolicySpec):
-        return source
+class _OutputPartition(NamedTuple):
+    """Split an op along dim ``dim`` of its output ``output``; resolved per op by ``resolve``."""
+    ctx: str
+    output: int
+    dim: int
 
-    data = _load_raw_with_extends(source)
-    version = data.get('version', 1)
-    if version != 1:
-        raise ValueError(f"Unsupported policy spec version: {version!r} (expected 1)")
-
-    return PolicySpec(
-        version=version,
-        pipeline=_parse_pipeline(data['pipeline']) if data.get('pipeline') is not None else None,
-        tensor=_parse_tensor(data['tensor']) if data.get('tensor') is not None else None,
-        memory=_parse_memory(data['memory']) if data.get('memory') is not None else [],
-        preserve_hooks=bool(data.get('preserve_hooks', True)),
-        explain=bool(data.get('explain', False)),
-    )
+    def resolve(self, node: IRFwOperation) -> OpPartition:
+        # OpPartition (like the dim algorithm) indexes the inputs, then the outputs.
+        if not 0 <= self.output < len(node.outputs()):
+            raise ValueError(f"{self.ctx}: {node} ({node.signature}) has no output {self.output}")
+        return OpPartition(input=len(node.inputs()) + self.output, dim=self.dim)
 
 
-def from_yaml(
-    source: Union[str, Path, Dict[str, Any], PolicySpec],
-    *,
-    explain: Optional[bool] = None,
-) -> Callable[[IRGraph, 'ComputeConfig'], List[OpPlan]]:
-    """Create a callable policy returning ``List[OpPlan]`` from a YAML spec."""
-    spec = load_policy_spec(source)
-    if explain is not None:
-        spec.explain = explain
+def _parse_partition(value: Any, ctx: str) -> Union[OpPartition, _OutputPartition, None, str]:
+    """``replica`` -> None, ``auto`` -> 'auto', ``[input, dim]`` / ``{input, dim}`` -> OpPartition,
+    ``{output, dim}`` -> _OutputPartition."""
+    if value == 'replica':
+        return None
+    if value == 'auto':
+        return 'auto'
+    if isinstance(value, dict) and set(value) == {'output', 'dim'} and all(type(v) is int for v in value.values()):
+        if value['output'] < 0:
+            raise ValueError(f"{ctx}.output must be non-negative, got {value['output']}")
+        return _OutputPartition(ctx, value['output'], value['dim'])
+    if isinstance(value, dict) and set(value) == {'input', 'dim'}:
+        value = [value['input'], value['dim']]
+    if isinstance(value, list) and len(value) == 2 and all(type(v) is int for v in value):
+        return OpPartition(input=value[0], dim=value[1])
+    raise ValueError(f"{ctx} must be 'replica', 'auto', [input, dim], {{input, dim}} or {{output, dim}}, got {value!r}")
 
-    def _yaml_policy(graph: IRGraph, cfg: 'ComputeConfig') -> List[OpPlan]:
-        plans, _ = build_op_plans(graph, cfg, spec)
-        return plans
 
-    return _yaml_policy
+class _Rule(NamedTuple):
+    ctx: str
+    selector: Selector
+    # partition rules: the parsed partition; memory rules: the mode
+    action: Any
+    # pas_config key -> required value; the rule is ignored unless all hold
+    when: Dict[str, Any]
+
+
+class _Propagation(NamedTuple):
+    ctx: str
+    # `name`, or the location of the entry, in explain and strict messages
+    label: str
+    # the ops whose tensor dim defines the dim to split
+    seed: Selector
+    # ('input' | 'output', tensor index, dim index) of the seed tensor dim
+    port: str
+    index: int
+    dim: int
+
+
+def _parse_propagations(section: Dict[str, Any]) -> List[_Propagation]:
+    propagations = []
+    for idx, raw in enumerate(as_list(section.get('propagate'))):
+        ctx = f'partition.propagate[{idx}]'
+        _check_keys(raw, 'propagate', ctx)
+        ports = [p for p in ('input', 'output') if p in raw]
+        if 'seed' not in raw or len(ports) != 1 or 'dim' not in raw:
+            raise ValueError(f"{ctx} requires 'seed', 'dim' and exactly one of 'input' or 'output'")
+        index, dim = raw[ports[0]], raw['dim']
+        if type(index) is not int or index < 0 or type(dim) is not int:
+            raise ValueError(f"{ctx} needs a non-negative tensor index and an int dim, got {ports[0]}={index!r}, dim={dim!r}")
+        label = raw.get('name', ctx)
+        if 'name' in raw and (not isinstance(label, str) or not label):
+            raise ValueError(f"{ctx}.name must be a non-empty string, got {label!r}")
+        if any(p.label == label for p in propagations):
+            raise ValueError(f"{ctx}.name {label!r} is already used by another propagate entry")
+        propagations.append(_Propagation(
+            ctx, label, Selector.from_dict(raw['seed'], f'{ctx}.seed'), ports[0], index, dim,
+        ))
+    return propagations
+
+
+def _parse_rules(section: Dict[str, Any], name: str) -> List[_Rule]:
+    rules = []
+    for idx, raw in enumerate(as_list(section.get('rules'))):
+        ctx = f'{name}.rules[{idx}]'
+        if not isinstance(raw, dict):
+            raise ValueError(f"{ctx} must be a mapping, got {type(raw).__name__}")
+        unknown = set(raw) - _RULE_KEYS[name] - {'match', 'when'}
+        if unknown:
+            raise ValueError(f"Unknown keys in {ctx}: {sorted(unknown)}")
+        if 'match' not in raw:
+            raise ValueError(f"{ctx} requires 'match', a selector of the operators")
+        when = raw.get('when') or {}
+        if not isinstance(when, dict):
+            raise ValueError(f"{ctx}.when must be a mapping of pas_config keys to values, got {when!r}")
+        if name == 'partition':
+            if 'partition' not in raw:
+                raise ValueError(f"{ctx} requires 'partition'")
+            action = _parse_partition(raw['partition'], f'{ctx}.partition')
+        else:
+            action = raw.get('mode', 'recompute')
+            if action not in ('recompute', 'offload', 'none'):
+                raise ValueError(f"{ctx}.mode must be 'recompute', 'offload' or 'none', got {action!r}")
+        if name == 'memory':
+            # Memory rules recompute or offload whole module calls or region runs.
+            check_selector_kind(raw['match'], 'region selector', f'{ctx}.match')
+        selector = Selector.from_dict(raw['match'], f'{ctx}.match')
+        rules.append(_Rule(ctx, selector, action, when))
+    return rules
+
+
+class YamlPolicy:
+    """A parsed YAML policy; call it as a ``policies.fn`` policy: ``policy(graph, cfg) -> List[OpPlan]``."""
+
+    def __init__(self, source: PolicySource, *, explain: Optional[bool] = None):
+        spec = load_spec(source)
+        version = spec.get('version', 1)
+        if version != 1:
+            raise ValueError(f"Unsupported YAML policy version {version!r}, expected 1")
+        self.strict = bool(spec.get('strict', False))
+        self.explain = bool(spec.get('explain', False)) if explain is None else explain
+
+        pipeline = spec.get('pipeline')
+        self.unit, self.counts, self.colocate_repeated_calls = None, None, True
+        if pipeline is not None:
+            _check_keys(pipeline, 'pipeline', 'pipeline')
+            if 'unit' not in pipeline or 'counts' not in pipeline:
+                raise ValueError("pipeline requires both 'unit' and 'counts'")
+            check_selector_kind(pipeline['unit'], 'module selector', 'pipeline.unit')
+            self.unit = Selector.from_dict(pipeline['unit'], 'pipeline.unit')
+            self.counts = self._parse_counts(pipeline['counts'])
+            self.colocate_repeated_calls = pipeline.get('colocate_repeated_calls', True)
+            if not isinstance(self.colocate_repeated_calls, bool):
+                raise ValueError(
+                    f"pipeline.colocate_repeated_calls must be true or false, got {self.colocate_repeated_calls!r}"
+                )
+
+        partition = spec.get('partition') or {}
+        _check_keys(partition, 'partition', 'partition')
+        self.default = partition.get('default', 'auto')
+        if self.default not in ('auto', 'replica'):
+            raise ValueError(f"partition.default must be 'auto' or 'replica', got {self.default!r}")
+        self.propagations = _parse_propagations(partition)
+        self.partition_rules = _parse_rules(partition, 'partition')
+
+        memory = spec.get('memory') or {}
+        _check_keys(memory, 'memory', 'memory')
+        self.memory_rules = _parse_rules(memory, 'memory')
+
+    @staticmethod
+    def _parse_counts(counts: Any) -> List[List[int]]:
+        """Units per stage as rows, one per pass over the pipeline ranks, each with one count per rank."""
+        rows = counts if counts and all(isinstance(r, list) for r in counts) else [counts]
+        if not all(
+            isinstance(r, list) and r and all(type(c) is int and c >= 0 for c in r) for r in rows
+        ) or len({len(r) for r in rows}) != 1:
+            raise ValueError(
+                "pipeline.counts must be a list of non-negative unit counts, "
+                f"or a list of equally long such lists (one per pass over the pipeline ranks), got {counts!r}"
+            )
+        return rows
+
+    def __call__(self, graph: IRGraph, cfg: 'ComputeConfig') -> List[OpPlan]:
+        nodes = get_pas_ops(graph)
+        stage_of, pp_size = self._assign_stages(nodes, cfg)
+        if cfg.plan_ngpus % pp_size:
+            raise ValueError(f"plan_ngpus {cfg.plan_ngpus} is not divisible by the pipeline size {pp_size}")
+        tp_size = cfg.plan_ngpus // pp_size
+
+        # rule or propagation -> number of ops it covers; propagation -> number of seed dims
+        hits: Dict[str, int] = {}
+        seed_dims: Dict[str, int] = {}
+        partitions, unsplit = self._assign_partitions(nodes, stage_of, tp_size, cfg, hits, seed_dims)
+        recompute_ids, offload_ids, nskipped = self._assign_memory(nodes, stage_of, cfg, hits)
+
+        if self.strict and any(n == 0 for n in hits.values()):
+            raise ValueError(f"YAML policy rules or propagations cover no operator: {[c for c, n in hits.items() if n == 0]}")
+        if self.explain:
+            _logger.info(self._explain(
+                nodes, stage_of, pp_size, tp_size, hits, seed_dims, partitions, unsplit,
+                recompute_ids, offload_ids, nskipped,
+            ))
+
+        return [
+            OpPlan(
+                op=node,
+                stage_id=stage_of[node],
+                partition=partitions[node],
+                recompute_id=recompute_ids.get(node, -1),
+                offload_id=offload_ids.get(node, -1),
+                pre_hook=getattr(node, 'pre_hook', None),
+                post_hook=getattr(node, 'post_hook', None),
+                hook_meta=getattr(node, 'hook_meta', None),
+            )
+            for node in nodes
+        ]
+
+    @staticmethod
+    def _explain(nodes, stage_of, pp_size, tp_size, hits, seed_dims, partitions, unsplit,
+                 recompute_ids, offload_ids, nskipped) -> str:
+        nstages = max(stage_of.values(), default=0) + 1
+        per_stage = Counter(stage_of.values())
+        decided = Counter(
+            'replica' if p is None else 'auto' if p == 'auto' else f'[{p.input}, {p.dim}]'
+            for p in partitions.values()
+        )
+        return '\n'.join([
+            f"YAML policy: {len(nodes)} ops, {nstages} stages, pipeline size {pp_size}, tensor parallel size {tp_size}",
+            '  ops per stage: ' + ', '.join(str(per_stage[s]) for s in range(nstages)),
+            '  ops per rule or propagation: ' + ', '.join(f'{c}={n}' for c, n in hits.items()),
+            # A seed that selects too many ops pulls in unrelated dims.
+            '  dims per propagation seed: ' + (', '.join(f'{c}={n}' for c, n in seed_dims.items()) or 'none'),
+            '  partitions: ' + ', '.join(f'{k}={v}' for k, v in sorted(decided.items())),
+            # Where a propagated dim stops (a rule, or no splittable annotation),
+            # a rule or another propagation may be needed.
+            '  not split despite a propagated dim: '
+            + (', '.join(f'{sig}={n}' for sig, n in unsplit.most_common()) or 'none'),
+            f"  recompute: {len(set(recompute_ids.values()))} groups ({len(recompute_ids)} ops), "
+            f"skipped {nskipped} hooked ops; "
+            f"offload: {len(set(offload_ids.values()))} groups ({len(offload_ids)} ops)",
+        ])
+
+    def _assign_stages(self, nodes: Sequence[IRFwOperation], cfg: 'ComputeConfig') -> Tuple[Dict[IRFwOperation, int], int]:
+        """Place module calls of ``pipeline.unit`` by ``pipeline.counts``, other ops by their neighbors.
+
+        Ops before the first unit go to stage 0, ops between units follow the previous unit,
+        and ops after the last unit go to the last stage,
+        so the first and last stages may hold no unit at all (e.g. only embedding or loss).
+        """
+        if self.unit is None:
+            return {n: 0 for n in nodes}, 1
+        counts = [c for row in self.counts for c in row]
+        nstages = len(counts)
+        # policies.fn reads the pipeline size from pas_config (default: one rank per stage),
+        # so the rows only map to passes over the ranks when it is set to the row length.
+        pp_size = cfg.pas_config.get('pipeline_size', nstages) if nstages > 1 else 1
+        if len(self.counts) > 1 and pp_size != len(self.counts[0]):
+            raise ValueError(
+                f"pipeline.counts has {len(self.counts[0])} counts per row (one per pipeline rank), "
+                f"but pas_config['pipeline_size'] is {cfg.pas_config.get('pipeline_size')}"
+            )
+        expected_nstages = cfg.pas_config.get('pipeline_nstages')
+        if isinstance(expected_nstages, int) and expected_nstages != nstages:
+            raise ValueError(f"pipeline.counts defines {nstages} stages, but pas_config['pipeline_nstages'] is {expected_nstages}")
+
+        calls = group_calls(nodes, self.unit, set(self.unit.select(nodes)))
+        if len(calls) != sum(counts):
+            raise ValueError(f"pipeline.counts places {sum(counts)} units, but pipeline.unit matched {len(calls)} module calls")
+        unit_stages = [s for s, c in enumerate(counts) for _ in range(c)]
+        stage_of_unit_op = {n: s for call, s in zip(calls, unit_stages) for n in call}
+        last_unit_op = calls[-1][-1] if calls else None
+        stage_of, stage, after_units = {}, 0, last_unit_op is None
+        for node in nodes:
+            stage = nstages - 1 if after_units else stage_of_unit_op.get(node, stage)
+            stage_of[node] = stage
+            after_units = after_units or node is last_unit_op
+        # policies.fn needs consecutive non-empty stages.
+        # Only the first and last stages can get ops without units (preamble and tail).
+        empty = sorted(set(range(nstages)) - set(stage_of.values()))
+        if empty:
+            raise ValueError(f"pipeline.counts leaves empty pipeline stages {empty}: {self.counts}")
+        if self.colocate_repeated_calls:
+            # A module called in stages on different ranks needs its parameters on all of them:
+            # policies.fn then keeps them on the first stage and sends them to the others as activations.
+            ranks: Dict[str, set] = {}
+            for call, call_stage in zip(calls, unit_stages):
+                ranks.setdefault(self.unit.call_key(call[0])[0], set()).add(call_stage % pp_size)
+            spread = {fqn: sorted(r) for fqn, r in ranks.items() if len(r) > 1}
+            if spread:
+                raise ValueError(
+                    f"pipeline.counts runs repeated calls of a module on different pipeline ranks "
+                    f"(module: ranks, pipeline size {pp_size}): {spread}. "
+                    "Change pipeline.counts, or set pipeline.colocate_repeated_calls: false to allow it."
+                )
+        return stage_of, pp_size
+
+    @staticmethod
+    def _first_match(
+        rules: List[_Rule], nodes: Sequence[IRFwOperation], stage_of: Dict[IRFwOperation, int],
+        cfg: 'ComputeConfig', hits: Dict[str, int],
+    ) -> Dict[IRFwOperation, Tuple[int, _Rule]]:
+        """Map each op to the first enabled rule that selects it, as ``(rule index, rule)``."""
+        winner: Dict[IRFwOperation, Tuple[int, _Rule]] = {}
+        for idx, rule in enumerate(rules):
+            if not all(
+                (bool(cfg.pas_config.get(k)) if isinstance(v, bool) else cfg.pas_config.get(k)) == v
+                for k, v in rule.when.items()
+            ):
+                continue
+            matched = rule.selector.select(nodes, stage_of)
+            hits[rule.ctx] = len(matched)
+            for node in matched:
+                winner.setdefault(node, (idx, rule))
+        return winner
+
+    def _assign_partitions(self, nodes, stage_of, tp_size, cfg, hits, seed_dims) -> Tuple[Dict[IRFwOperation, Any], Counter]:
+        """Partition each op by its first matching rule, else along the first propagated dim it has, else by default.
+
+        Returns:
+            the partition of each op, and the signatures of ops that have a propagated dim but are not split along it.
+        """
+        winner = self._first_match(self.partition_rules, nodes, stage_of, cfg, hits)
+        if tp_size == 1:
+            # Nothing is partitioned, so propagation seeds are not needed (nor validated).
+            return {n: None for n in nodes}, Counter()
+        dims = [(p.label, self._seed_dims(p, nodes, stage_of)) for p in self.propagations]
+        for ctx, value_ids in dims:
+            hits[ctx], seed_dims[ctx] = 0, len(value_ids)
+        default = None if self.default == 'replica' else 'auto'
+        partitions, unsplit = {}, Counter()
+        for node in nodes:
+            split = first_or(
+                ((ctx, p) for ctx, value_ids in dims for p in self._partitions_along(node, value_ids, tp_size)),
+            )
+            if node in winner:
+                action = winner[node][1].action
+                partitions[node] = action.resolve(node) if isinstance(action, _OutputPartition) else action
+            elif split is not None:
+                hits[split[0]] += 1
+                partitions[node] = split[1]
+            else:
+                partitions[node] = default
+            if (split is None or partitions[node] != split[1]) and self._has_dim(node, dims):
+                unsplit[node.signature] += 1
+        return partitions, unsplit
+
+    @staticmethod
+    def _has_dim(node: IRFwOperation, dims) -> bool:
+        """Whether a (partitionable) op consumes a propagated dim; Python functions like ``getattr`` only read metadata."""
+        return not isinstance(node, IRPyFunc) and any(
+            track.value_id in value_ids
+            for _, value_ids in dims
+            for tensor in node.inputs() if isinstance(tensor, IRSubTensor)
+            for track in tensor.dim_tracks
+        )
+
+    @staticmethod
+    def _seed_dims(propagation: _Propagation, nodes, stage_of) -> set:
+        """Value ids of the seed tensor dims.
+
+        Ops tag every tensor dim with a value track,
+        and annotations give dims that must have the same length (e.g. ``l`` in ``l h -> l h``) the same track,
+        so these ids follow the seed dim through the graph, e.g. the token dim through all layers.
+        """
+        seeds = propagation.seed.select(nodes, stage_of)
+        value_ids = set()
+        for node in seeds:
+            tensors = node.inputs() if propagation.port == 'input' else node.outputs()
+            tensor = tensors[propagation.index] if propagation.index < len(tensors) else None
+            if isinstance(tensor, IRSubTensor) and -len(tensor.shape) <= propagation.dim < len(tensor.shape):
+                value_ids.add(tensor.dim_tracks[propagation.dim].value_id)
+        if not value_ids:
+            raise ValueError(
+                f"{propagation.ctx}.seed selects no operator with a tensor {propagation.port} {propagation.index} "
+                f"that has dim {propagation.dim}"
+            )
+        return value_ids
+
+    @staticmethod
+    def _partitions_along(node: IRFwOperation, value_ids: set, tp_size: int):
+        """Partitions of ``node`` along an input dim tracked by ``value_ids`` that can be split ``tp_size`` ways.
+
+        Candidates for the same annotation identifier (e.g. ``l`` of both inputs of ``l h, l h -> l h``) are equivalent.
+        When the dim appears under several identifiers (e.g. ``m`` and ``n`` of ``q @ k.T``),
+        the first input dim wins, so callers take the first candidate.
+        """
+        if not isinstance(node, IRDimops):
+            return
+        for idx, tensor in enumerate(node.inputs()):
+            if not isinstance(tensor, IRSubTensor):
+                continue
+            for dim, track in enumerate(tensor.dim_tracks):
+                if track.value_id in value_ids and node.algorithm('dim').satisfy(idx=idx, dim=dim, num=tp_size):
+                    yield OpPartition(input=idx, dim=dim)
+
+    def _assign_memory(self, nodes, stage_of, cfg, hits) -> Tuple[Dict[IRFwOperation, int], Dict[IRFwOperation, int], int]:
+        """Make one group of each run (module call or region run) that a rule selects, split at stage boundaries.
+
+        A recompute group replays its hooks in backward,
+        so a hooked op is left out unless every hook on it is marked with ``hook.allow_recompute = True``.
+        """
+        winner = self._first_match(self.memory_rules, nodes, stage_of, cfg, hits)
+        ids: Dict[str, Dict[IRFwOperation, int]] = {'recompute': {}, 'offload': {}}
+        ngroups = {'recompute': 0, 'offload': 0}
+        prev, nskipped = None, 0
+        for node in nodes:
+            idx, rule = winner.get(node, (None, None))
+            mode = rule.action if rule else 'none'
+            if mode == 'recompute' and not all(
+                hook is None or getattr(hook, 'allow_recompute', False)
+                for hook in (getattr(node, 'pre_hook', None), getattr(node, 'post_hook', None))
+            ):
+                nskipped += 1
+                mode = 'none'
+            if mode == 'none':
+                prev = None
+                continue
+            key = (idx, stage_of[node], rule.selector.call_key(node))
+            if key != prev:
+                ngroups[mode] += 1
+                prev = key
+            ids[mode][node] = ngroups[mode] - 1
+        return ids['recompute'], ids['offload'], nskipped
+
+
+def from_yaml(source: PolicySource, *, explain: Optional[bool] = None) -> YamlPolicy:
+    """Create a ``policies.fn`` policy from a YAML file path, YAML text or mapping."""
+    return YamlPolicy(source, explain=explain)
 
 
 def pas_yaml(graph: IRGraph, cfg: 'ComputeConfig') -> List[OpPlan]:
-    """Predefined declarative YAML policy (`pas_policy='yaml'`)."""
-    pas_cfg = cfg.pas_config
-    has_plan = pas_cfg.get('plan') is not None
-    has_path = bool(pas_cfg.get('plan_path'))
-    if has_plan == has_path:
-        raise ValueError("pas_yaml requires exactly one of pas_config['plan'] or pas_config['plan_path']")
-    spec = load_policy_spec(pas_cfg['plan'] if has_plan else Path(pas_cfg['plan_path']))
-    if 'explain' in pas_cfg:
-        spec.explain = bool(pas_cfg['explain'])
-    plans, _ = build_op_plans(graph, cfg, spec)
-    return plans
+    """Predefined policy ``'yaml'``: run the YAML policy given by ``pas_config['yaml']`` (path or mapping)."""
+    source = cfg.pas_config.get('yaml')
+    if source is None:
+        raise ValueError("pas_policy='yaml' requires pas_config['yaml'] (a YAML policy path or mapping)")
+    return YamlPolicy(source)(graph, cfg)

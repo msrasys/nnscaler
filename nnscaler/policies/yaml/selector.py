@@ -1,369 +1,265 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+"""Operator selectors shared by every rule of a YAML policy."""
+
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import fnmatch
-import math
 import re
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.utils import first_or, load_type
 
 
-_ALLOWED_SELECTOR_KEYS = frozenset({
-    'module_type',
-    'include_subclass',
-    'module_path',
-    'signature',
-    'input_param',
-    'calls',
-    'stages',
-    'any_of',
-    'exclude',
-})
+# Three kinds of selectors, each a subset of the next:
+# a module selector selects module calls, a region selector selects regions (module calls or region runs),
+# and a selector selects operators.
+MODULE_SELECTOR_KEYS = frozenset({'module_type', 'module_path', 'exclude'})
+REGION_SELECTOR_KEYS = MODULE_SELECTOR_KEYS | {'region', 'runs', 'stages'}
+SELECTOR_KEYS = REGION_SELECTOR_KEYS | {'signature', 'param'}
+# kind -> (allowed keys, keys of which one is required)
+_SELECTOR_KINDS = {
+    'module selector': (MODULE_SELECTOR_KEYS, frozenset({'module_type', 'module_path'})),
+    'region selector': (REGION_SELECTOR_KEYS, frozenset({'module_type', 'module_path', 'region'})),
+}
 
 
-def _compile_segment_glob(pattern: str, sep: str = '.') -> re.Pattern:
-    """Compile a dot-segmented glob (`*` within segment, `**` across segments, `?` single char)."""
-    if not pattern:
-        return re.compile(r'^$')
-
-    parts: List[str] = ['^']
-    i, n, esc_sep = 0, len(pattern), re.escape(sep)
-    while i < n:
-        if pattern[i:i + 2] == '**':
-            if i + 2 < n and pattern[i + 2] == sep:
-                parts.append(f'(?:.*{esc_sep})?')
-                i += 3
-            elif i > 0 and pattern[i - 1] == sep and parts[-1] == esc_sep:
-                parts.pop()
-                parts.append(f'(?:{esc_sep}.*)?')
-                i += 2
-            else:
-                parts.append('.*')
-                i += 2
-        elif pattern[i] == '*':
-            parts.append(f'[^{esc_sep}]*')
-            i += 1
-        elif pattern[i] == '?':
-            parts.append(f'[^{esc_sep}]')
-            i += 1
-        else:
-            parts.append(re.escape(pattern[i]))
-            i += 1
-    parts.append('$')
-    return re.compile(''.join(parts))
+def as_list(value: Any) -> list:
+    if value is None:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-def _compile_signature_glob(pattern: str) -> re.Pattern:
-    """Compile a wildcard pattern (`*` crosses dots, plain names require exact match)."""
-    return re.compile(fnmatch.translate(pattern))
+def compile_globs(patterns: Sequence[str], ctx: str) -> Optional[re.Pattern]:
+    """One regex matching any of the fnmatch ``patterns`` (``*`` also crosses dots)."""
+    if not patterns:
+        return None
+    if not all(isinstance(p, str) and p for p in patterns):
+        raise ValueError(f"{ctx} must be a non-empty string or a list of them, got {patterns!r}")
+    return re.compile('|'.join(f'(?:{fnmatch.translate(p)})' for p in patterns))
 
 
-def _as_tuple(val: Any) -> Tuple[Any, ...]:
-    if val is None:
-        return ()
-    return tuple(val) if isinstance(val, (list, tuple)) else (val,)
+def resolve_indices(spec: Any, total: int, ctx: str) -> set:
+    """Resolve ``int | 'start:stop[:step]' | list`` into indices of ``range(total)``, as Python indexes and slices.
 
-
-def _parse_items(
-    raw: Any,
-    item_cls: Type[Any],
-    parser: Callable[[Dict[str, Any]], Any],
-    ctx: str,
-    *,
-    allow_single: bool = True,
-    require_non_empty: bool = False,
-) -> Tuple[Any, ...]:
-    if raw is None:
-        return ()
-    if allow_single and isinstance(raw, (dict, item_cls)):
-        items = [raw]
-    elif isinstance(raw, (list, tuple)):
-        if require_non_empty and not raw:
-            raise ValueError(f"{ctx} must be a non-empty list")
-        items = list(raw)
-    else:
-        raise ValueError(f"{ctx} has invalid type {type(raw).__name__}")
-    return tuple(item if isinstance(item, item_cls) else parser(item) for item in items)
-
-
-@dataclass(frozen=True)
-class InputParamSpec:
-    """Match an operator input that is a parameter whose name matches ``name``."""
-    input: int
-    name: str
-    _regex: re.Pattern = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self):
-        if isinstance(self.input, bool) or not isinstance(self.input, int) or self.input < 0:
-            raise ValueError(f"input_param.input must be a non-negative int, got {self.input!r}")
-        if not isinstance(self.name, str) or not self.name:
-            raise ValueError(f"input_param.name must be a non-empty string, got {self.name!r}")
-        object.__setattr__(self, '_regex', _compile_segment_glob(self.name, sep='.'))
-
-    def matches(self, node: IRFwOperation) -> bool:
-        inputs = node.inputs()
-        if self.input >= len(inputs):
-            return False
-        tensor = inputs[self.input]
-        return isinstance(tensor, IRSubTensor) and tensor.is_param() and bool(self._regex.match(tensor.name or ''))
-
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'InputParamSpec':
-        if not isinstance(data, dict):
-            raise ValueError(f"input_param must be a mapping, got {type(data).__name__}")
-        unknown = set(data.keys()) - {'input', 'name'}
-        if unknown:
-            raise ValueError(f"Unknown keys in input_param: {sorted(unknown)}")
-        if 'input' not in data or 'name' not in data:
-            raise ValueError("input_param requires both 'input' and 'name'")
-        return cls(input=data['input'], name=data['name'])
-
-
-def _match_module_type(mod_cls: Type[Any], target: Union[str, Type[Any]], include_subclass: bool) -> bool:
-    if not isinstance(mod_cls, type):
-        return False
-    if isinstance(target, type):
-        return issubclass(mod_cls, target) if include_subclass else mod_cls is target
-
-    classes = mod_cls.__mro__ if include_subclass else (mod_cls,)
-    if '.' not in target:
-        return any(cls.__name__ == target for cls in classes)
-
-    if any(f"{cls.__module__}.{cls.__qualname__}" == target for cls in classes):
-        return True
-    if include_subclass:
+    Out-of-range indices select nothing.
+    """
+    indices = range(total)
+    result = set()
+    for item in as_list(spec):
+        if isinstance(item, bool) or not isinstance(item, (int, str)):
+            raise ValueError(f"{ctx} items must be ints or 'start:stop[:step]' strings, got {item!r}")
         try:
-            loaded = load_type(target)
-            return isinstance(loaded, type) and issubclass(mod_cls, loaded)
-        except Exception:
-            return False
-    return False
-
-
-def _parse_bound(token: str, total: int, default: int) -> int:
-    token = token.strip()
-    if not token:
-        return default
-    if token.endswith('%'):
-        pct = float(token[:-1])
-        if pct < 0 or pct > 100:
-            raise ValueError(f"Percentage bound must be within 0%..100%, got {token!r}")
-        return int(math.floor(total * pct / 100.0))
-    return int(token)
-
-
-def _resolve_call_indices(calls_spec: Union[int, str, Sequence[Union[int, str]]], total: int) -> set[int]:
-    """Resolve ``calls`` spec into a set of 0-based invocation indices in ``[0, total)``."""
-    if total == 0:
-        return set()
-
-    def _resolve_one(item: Union[int, str]) -> set[int]:
-        if isinstance(item, bool):
-            raise ValueError(f"Invalid call selector value: {item!r}")
-        if isinstance(item, int):
-            idx = item if item >= 0 else total + item
-            return {idx} if 0 <= idx < total else set()
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(f"Unsupported call selector item: {item!r}")
-
-        text = item.strip()
-        if text.endswith('%') and ':' not in text and '..' not in text:
-            pct = float(text[:-1])
-            if pct < 0 or pct > 100:
-                raise ValueError(f"Percentage must be within 0%..100%, got {text!r}")
-            return set() if pct == 0 else set(range(min(max(1, int(math.floor(total * pct / 100.0))), total)))
-
-        if ':' in text:
-            parts = text.split(':')
-            if len(parts) not in (2, 3):
-                raise ValueError(f"Invalid slice syntax in calls: {text!r}")
-            start = _parse_bound(parts[0], total, 0)
-            stop = _parse_bound(parts[1], total, total)
-            step = int(parts[2].strip()) if len(parts) == 3 and parts[2].strip() else 1
-            return set(range(*slice(start, stop, step).indices(total)))
-
-        if '..' in text:
-            parts = text.split('..')
-            if len(parts) != 2:
-                raise ValueError(f"Invalid range syntax in calls: {text!r}")
-            left, right = parts[0].strip(), parts[1].strip()
-            if left.endswith('%') or right.endswith('%'):
-                return set(range(max(0, _parse_bound(left, total, 0)), min(total, _parse_bound(right, total, total))))
-            start = int(left) if left else 0
-            end = int(right) if right else total - 1
-            start = start + total if start < 0 else start
-            end = end + total if end < 0 else end
-            return set(range(max(0, start), min(total, end + 1)))
-
-        idx = int(text)
-        idx = idx + total if idx < 0 else idx
-        return {idx} if 0 <= idx < total else set()
-
-    result: set[int] = set()
-    for item in _as_tuple(calls_spec):
-        result.update(_resolve_one(item))
+            if isinstance(item, str) and ':' in item:
+                bounds = [b.strip() for b in item.split(':')]
+                if len(bounds) > 3:
+                    raise ValueError
+                result.update(indices[slice(*(int(b) if b else None for b in bounds))])
+            elif -total <= int(item) < total:
+                result.add(indices[int(item)])
+        except ValueError:
+            raise ValueError(f"{ctx} has an invalid index or slice {item!r}") from None
     return result
 
 
-def _resolve_stage_set(stages_spec: Union[int, str, Sequence[Union[int, str]]]) -> set[int]:
-    result: set[int] = set()
-    for item in _as_tuple(stages_spec):
-        if isinstance(item, bool):
-            raise ValueError(f"Invalid stage selector value: {item!r}")
-        if isinstance(item, int):
-            result.add(item)
-        elif isinstance(item, str):
-            text = item.strip()
-            if '..' in text:
-                lo, hi = text.split('..', 1)
-                result.update(range(int(lo.strip()), int(hi.strip()) + 1))
-            elif ':' in text:
-                lo, hi = text.split(':', 1)
-                result.update(range(int(lo.strip()), int(hi.strip())))
-            else:
-                result.add(int(text))
-        else:
-            raise ValueError(f"Unsupported stage selector item: {item!r}")
-    return result
+def _resolve_class(target: Any, ctx: str) -> Any:
+    """Import a dotted class name, so re-exported names (e.g. ``torch.nn.Embedding``) match by identity.
+
+    A class in an op's module stack has been imported to build the model,
+    so a name that cannot be imported can never match and is an error (usually a typo).
+    Short names are kept and compared with ``cls.__name__``.
+    """
+    if isinstance(target, type):
+        return target
+    if not isinstance(target, str) or not target:
+        raise ValueError(f"{ctx} must be class names, got {target!r}")
+    if '.' not in target:
+        return target
+    try:
+        loaded = load_type(target)
+    except Exception as e:
+        raise ValueError(f"{ctx}: cannot import class {target!r}") from e
+    if not isinstance(loaded, type):
+        raise ValueError(f"{ctx}: {target!r} is not a class")
+    return loaded
+
+
+def check_selector_kind(data: Any, kind: str, ctx: str) -> None:
+    """Check that ``data`` and its ``exclude`` selectors are of ``kind`` ('module selector' or 'region selector').
+
+    Module and region selectors take whole module calls or region runs,
+    so what they select can be cut into pipeline stages or grouped for recompute without splitting a call.
+    """
+    keys, required = _SELECTOR_KINDS[kind]
+    if not isinstance(data, dict):
+        raise ValueError(f"{ctx} must be a mapping, got {type(data).__name__}")
+    unknown = set(data) - keys
+    if unknown:
+        raise ValueError(f"{ctx} is a {kind} and only takes {sorted(keys)}, got {sorted(unknown)}")
+    if not required & set(data):
+        raise ValueError(f"{ctx} is a {kind} and requires one of {sorted(required)}")
+    for sub in as_list(data.get('exclude')):
+        check_selector_kind(sub, kind, f'{ctx}.exclude')
 
 
 @dataclass(frozen=True)
-class NodeSelector:
-    """Declarative matcher for forward IR operators in an IRGraph."""
-    module_type: Tuple[Union[str, Type[Any]], ...] = ()
-    include_subclass: bool = False
-    module_path: Tuple[str, ...] = ()
-    signature: Tuple[str, ...] = ()
-    input_param: Tuple[InputParamSpec, ...] = ()
-    calls: Optional[Union[int, str, Tuple[Union[int, str], ...]]] = None
-    stages: Optional[Tuple[Union[int, str], ...]] = None
-    any_of: Tuple['NodeSelector', ...] = ()
-    exclude: Tuple['NodeSelector', ...] = ()
+class Selector:
+    """Select forward operators; all given keys must hold (AND).
 
-    _path_regexes: Tuple[re.Pattern, ...] = field(init=False, repr=False, compare=False)
-    _sig_regexes: Tuple[re.Pattern, ...] = field(init=False, repr=False, compare=False)
-    _stage_set: Optional[frozenset[int]] = field(init=False, repr=False, compare=False)
-
-    def __post_init__(self):
-        object.__setattr__(self, '_path_regexes', tuple(_compile_segment_glob(p) for p in self.module_path))
-        object.__setattr__(self, '_sig_regexes', tuple(_compile_signature_glob(s) for s in self.signature))
-        stage_set = frozenset(_resolve_stage_set(self.stages)) if self.stages is not None else None
-        object.__setattr__(self, '_stage_set', stage_set)
+    Attributes:
+        module_type: Classes of modules the op runs inside (any level of its module stack), like ``isinstance``:
+            a module of a subclass matches too.
+            A dotted name is imported and matched by identity (see ``_resolve_class``),
+            and a short name matches ``cls.__name__`` of the class or any of its bases.
+        module_path: Globs over module FQNs in the op's module stack.
+        region: Globs over names of the ``nnscaler.region`` blocks the op runs inside (at any level).
+        signature: Globs over the op signature.
+        param: Globs over names of parameters the op consumes.
+        runs: Indices of the runs to keep (see ``resolve_indices``):
+            the calls of each module instance selected by ``module_type`` / ``module_path``, or the runs of each ``region``,
+            counted per instance in forward order,
+            e.g. the loop iteration of a layer that universal loops call repeatedly.
+            Only runs with ops matched by the other keys count, and ``stages`` and ``exclude`` apply after.
+        stages: Pipeline stage indices to keep (see ``resolve_indices``).
+        exclude: Selectors whose matches are removed.
+    """
+    module_type: Tuple[Any, ...] = ()
+    module_path: Optional[re.Pattern] = None
+    region: Optional[re.Pattern] = None
+    signature: Optional[re.Pattern] = None
+    param: Optional[re.Pattern] = None
+    runs: Any = None
+    stages: Any = None
+    exclude: Tuple['Selector', ...] = ()
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'NodeSelector':
+    def from_dict(cls, data: Dict[str, Any], ctx: str = 'selector') -> 'Selector':
         if not isinstance(data, dict):
-            raise ValueError(f"Selector must be a mapping, got {type(data).__name__}")
-        unknown = set(data.keys()) - _ALLOWED_SELECTOR_KEYS
+            raise ValueError(f"{ctx} must be a mapping, got {type(data).__name__}")
+        unknown = set(data) - SELECTOR_KEYS
         if unknown:
-            raise ValueError(f"Unknown selector keys: {sorted(unknown)}")
-
-        raw_calls = data.get('calls')
-        raw_stages = data.get('stages')
+            raise ValueError(f"Unknown keys in {ctx}: {sorted(unknown)}")
+        resolve_indices(data.get('runs'), 0, f'{ctx}.runs')
+        resolve_indices(data.get('stages'), 0, f'{ctx}.stages')
+        if 'runs' in data and not {'module_type', 'module_path', 'region'} & set(data):
+            raise ValueError(f"{ctx}.runs counts the runs of the modules or regions given by module_type, module_path or region")
         return cls(
-            module_type=_as_tuple(data.get('module_type')),
-            include_subclass=bool(data.get('include_subclass', False)),
-            module_path=tuple(str(p) for p in _as_tuple(data.get('module_path'))),
-            signature=tuple(str(s) for s in _as_tuple(data.get('signature'))),
-            input_param=_parse_items(data.get('input_param'), InputParamSpec, InputParamSpec.from_dict, 'input_param'),
-            calls=tuple(raw_calls) if isinstance(raw_calls, list) else raw_calls,
-            stages=_as_tuple(raw_stages) if raw_stages is not None else None,
-            any_of=_parse_items(
-                data.get('any_of'), cls, cls.from_dict, 'any_of', allow_single=False, require_non_empty=True
-            ),
-            exclude=_parse_items(data.get('exclude'), cls, cls.from_dict, 'exclude'),
+            module_type=tuple(_resolve_class(m, f'{ctx}.module_type') for m in as_list(data.get('module_type'))),
+            module_path=compile_globs(as_list(data.get('module_path')), f'{ctx}.module_path'),
+            region=compile_globs(as_list(data.get('region')), f'{ctx}.region'),
+            signature=compile_globs(as_list(data.get('signature')), f'{ctx}.signature'),
+            param=compile_globs(as_list(data.get('param')), f'{ctx}.param'),
+            runs=data.get('runs'),
+            stages=data.get('stages'),
+            exclude=tuple(cls.from_dict(sub, f'{ctx}.exclude') for sub in as_list(data.get('exclude'))),
         )
 
-    def matched_module_fqn(self, node: IRFwOperation) -> Optional[str]:
-        """Return the outermost matching module FQN in ``node.module_stack``."""
-        stack = node.module_stack or {}
-        if self.module_type:
-            return first_or(
-                (
-                    f for f, mod_cls in stack.items()
-                    if any(_match_module_type(mod_cls, t, self.include_subclass) for t in self.module_type)
-                    and (not self._path_regexes or any(r.match(f) for r in self._path_regexes))
-                ),
-                None,
-            )
-        if self._path_regexes:
-            return first_or((f for f in stack.keys() if any(r.match(f) for r in self._path_regexes)), None)
-        if self.any_of:
-            for sub in self.any_of:
-                if sub.matches_node(node):
-                    fqn = sub.matched_module_fqn(node)
-                    if fqn is not None:
-                        return fqn
-        return node.fqn or None
+    def _match_class(self, mod_cls: Any) -> bool:
+        if not isinstance(mod_cls, type):
+            return False
+        # Like isinstance: a subclass matches through its MRO, also for short names.
+        return any(
+            c is target if isinstance(target, type) else c.__name__ == target
+            for c in mod_cls.__mro__ for target in self.module_type
+        )
 
-    def matches_node(self, node: IRFwOperation, *, stage_map: Optional[Dict[IRFwOperation, int]] = None) -> bool:
-        """Check all per-node criteria (everything except graph-wide ``calls`` grouping)."""
-        stack = node.module_stack or {}
-        if self.module_type and not any(
-            _match_module_type(mod_cls, t, self.include_subclass)
-            for mod_cls in stack.values()
-            for t in self.module_type
+    def module_fqn(self, node: IRFwOperation) -> Optional[str]:
+        """Outermost module of ``node`` matching ``module_type`` and ``module_path``; None if they are not given."""
+        if not self.module_type and self.module_path is None:
+            return None
+        return first_or(
+            (fqn for fqn, mod_cls in (node.module_stack or {}).items()
+             if (not self.module_type or self._match_class(mod_cls))
+             and (self.module_path is None or self.module_path.match(fqn))),
+        )
+
+    def region_entry(self, node: IRFwOperation) -> Optional[Tuple[str, int]]:
+        """Outermost ``(name, entry id)`` of the regions of ``node`` matching ``region``; None if not given."""
+        if self.region is None:
+            return None
+        return first_or(entry for entry in (node.op_context or {}).get('regions', ()) if self.region.match(entry[0]))
+
+    def call_key(self, node: IRFwOperation) -> Tuple[Any, Optional[int]]:
+        """Identify the call ``node`` belongs to, as ``(instance, invocation id)``.
+
+        With ``region``, a call is one run of the matched region, of the module given by the module keys if any.
+        Otherwise it is one call of the matched module (of the op's own module without module keys).
+        """
+        entry = self.region_entry(node)
+        if entry is not None:
+            return (self.module_fqn(node), entry[0]), entry[1]
+        fqn = self.module_fqn(node) or node.fqn or None
+        return fqn, (node.module_call_stack or {}).get(fqn)
+
+    def _match_node(self, node: IRFwOperation) -> bool:
+        if (self.module_type or self.module_path is not None) and self.module_fqn(node) is None:
+            return False
+        if self.region is not None and self.region_entry(node) is None:
+            return False
+        if self.signature is not None and not self.signature.match(node.signature or ''):
+            return False
+        if self.param is not None and not any(
+            isinstance(t, IRSubTensor) and t.is_param() and self.param.match(t.name or '')
+            for t in node.inputs()
         ):
-            return False
-        if self._path_regexes and not any(r.match(f) for f in stack.keys() for r in self._path_regexes):
-            return False
-        if self._sig_regexes and not any(r.match(node.signature or '') for r in self._sig_regexes):
-            return False
-        if self.input_param and not all(spec.matches(node) for spec in self.input_param):
-            return False
-        if self._stage_set is not None:
-            if stage_map is None or node not in stage_map:
-                raise ValueError("Selector uses 'stages' but stage_map is not available yet")
-            if stage_map[node] not in self._stage_set:
-                return False
-        if self.any_of and not any(sub.matches_node(node, stage_map=stage_map) for sub in self.any_of):
-            return False
-        if self.exclude and any(ex.matches_node(node, stage_map=stage_map) for ex in self.exclude):
             return False
         return True
 
+    def select(
+        self, nodes: Sequence[IRFwOperation], stage_of: Optional[Dict[IRFwOperation, int]] = None,
+    ) -> List[IRFwOperation]:
+        """Matched operators of ``nodes`` in graph order."""
+        matched = [n for n in nodes if self._match_node(n)]
+        if self.runs is not None:
+            # Number the calls of each module instance (its FQN) separately.
+            instance_calls: Dict[Optional[str], List[List[IRFwOperation]]] = {}
+            for call in group_calls(nodes, self, set(matched)):
+                instance_calls.setdefault(self.call_key(call[0])[0], []).append(call)
+            kept = {
+                n for calls in instance_calls.values()
+                for i in resolve_indices(self.runs, len(calls), 'runs') for n in calls[i]
+            }
+            matched = [n for n in matched if n in kept]
+        if self.stages is not None:
+            if stage_of is None:
+                raise ValueError("'stages' cannot be used before pipeline stages are assigned")
+            nstages = max(stage_of.values(), default=0) + 1
+            if any(type(s) is int and not -nstages <= s < nstages for s in as_list(self.stages)):
+                raise ValueError(f"stages {self.stages!r} is out of range for {nstages} pipeline stages")
+            keep = resolve_indices(self.stages, nstages, 'stages')
+            matched = [n for n in matched if stage_of[n] in keep]
+        for sub in self.exclude:
+            excluded = set(sub.select(nodes, stage_of))
+            matched = [n for n in matched if n not in excluded]
+        return matched
 
-def group_calls(
-    nodes: Sequence[IRFwOperation],
-    selector: NodeSelector,
-    *,
-    stage_map: Optional[Dict[IRFwOperation, int]] = None,
-) -> List[List[IRFwOperation]]:
-    """Group consecutive operators matching ``selector`` by module invocation."""
-    groups: List[List[IRFwOperation]] = []
-    current_key: Optional[Tuple[Optional[str], Optional[int]]] = None
 
+def group_calls(nodes: Sequence[IRFwOperation], selector: Selector, members: set) -> List[List[IRFwOperation]]:
+    """Split the ``members`` of ``nodes`` into module calls in graph order.
+
+    A key with an invocation id identifies its call,
+    even when ops of other calls (e.g. of a submodule) come in between.
+    A key without an invocation id cannot tell repeated calls of a module apart,
+    so its call ends at the next member with another key or at a non-member op.
+    """
+    # Calls in order of their first op, keyed by call key, or by a fresh object for a run without id.
+    calls: Dict[Any, List[IRFwOperation]] = {}
+    run, prev, gap = None, None, False
     for node in nodes:
-        if not selector.matches_node(node, stage_map=stage_map):
-            current_key = None
+        if node not in members:
+            gap = True
             continue
-        fqn = selector.matched_module_fqn(node)
-        calls = node.module_call_stack or {}
-        key = (fqn, calls.get(fqn) if fqn is not None else None)
-        if key != current_key:
-            groups.append([])
-            current_key = key
-        groups[-1].append(node)
-
-    if selector.calls is not None:
-        selected = _resolve_call_indices(selector.calls, len(groups))
-        groups = [g for i, g in enumerate(groups) if i in selected]
-    return groups
-
-
-def select_nodes(
-    nodes: Sequence[IRFwOperation],
-    selector: NodeSelector,
-    *,
-    stage_map: Optional[Dict[IRFwOperation, int]] = None,
-) -> List[IRFwOperation]:
-    """Return all operators in ``nodes`` matching ``selector``, preserving graph order."""
-    if selector.calls is None:
-        return [n for n in nodes if selector.matches_node(n, stage_map=stage_map)]
-    return [n for group in group_calls(nodes, selector, stage_map=stage_map) for n in group]
+        key = selector.call_key(node)
+        if key[1] is not None:
+            calls.setdefault(key, []).append(node)
+        else:
+            if run is None or key != prev or gap:
+                run = object()
+                calls[run] = []
+            calls[run].append(node)
+        prev, gap = key, False
+    return list(calls.values())

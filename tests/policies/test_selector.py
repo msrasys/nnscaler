@@ -5,34 +5,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+import nnscaler
+
 from nnscaler.graph.parser.converter import to_fx_graph, to_ir_graph
-from nnscaler.policies import (
-    InputParamSpec,
-    NodeSelector,
-    get_pas_ops,
-    group_calls,
-    select_nodes,
-)
+from nnscaler.policies import get_pas_ops
+from nnscaler.policies.yaml.selector import Selector, group_calls, resolve_indices
 from tests.utils import replace_all_device_with
-
-
-class MoEExpert(nn.Module):
-    def __init__(self, dim: int = 8):
-        super().__init__()
-        self.proj = nn.Linear(dim, dim, bias=False)
-
-    def forward(self, x):
-        return self.proj(x)
-
-
-class MoE(nn.Module):
-    def __init__(self, dim: int = 8):
-        super().__init__()
-        self.gate = nn.Linear(dim, dim, bias=False)
-        self.expert = MoEExpert(dim)
-
-    def forward(self, x):
-        return self.expert(self.gate(x))
 
 
 class CustomEmbedding(nn.Embedding):
@@ -45,7 +23,7 @@ class ReusedBlock(nn.Module):
         self.fc = nn.Linear(dim, dim, bias=False)
 
     def forward(self, x):
-        return torch.nn.functional.relu(self.fc(x))
+        return torch.relu(self.fc(x))
 
 
 class ToyModel(nn.Module):
@@ -53,103 +31,131 @@ class ToyModel(nn.Module):
         super().__init__()
         self.emb = CustomEmbedding(16, dim)
         self.blocks = nn.ModuleList([ReusedBlock(dim), ReusedBlock(dim)])
-        self.moe = MoE(dim)
 
     def forward(self, idx):
         x = self.emb(idx)
-        # Universal-loop style repeated calls on blocks[0], then blocks[1]
+        # Universal-loop style: blocks[0] is called twice in a row.
         for _ in range(2):
             x = self.blocks[0](x)
         x = self.blocks[1](x)
-        x = self.moe(x)
         return x.sum()
 
 
-@replace_all_device_with('cpu')
-def _trace_toy(tmp_path):
-    inputs = {'idx': torch.randint(0, 16, (2, 4))}
-    traced = to_fx_graph(ToyModel(), inputs)
-    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
-    return get_pas_ops(graph)
+class RegionModel(nn.Module):
+    def __init__(self, dim: int = 8):
+        super().__init__()
+        self.fc = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x):
+        for _ in range(2):
+            with nnscaler.region('body'):
+                x = self.fc(x)  # inside the fc module
+                with nnscaler.region('inner'):
+                    x = torch.relu(x)  # inside the root module
+        return x.sum()
 
 
-def test_selector_module_type_segment_and_subclass(tmp_path):
-    ops = _trace_toy(tmp_path)
-
-    # Exact short class name: MoEExpert must NOT accidentally match MoE (and vice versa)
-    expert_ops = select_nodes(ops, NodeSelector.from_dict({'module_type': 'MoEExpert'}))
-    assert len(expert_ops) == 1
-    assert expert_ops[0].input(1).name.endswith('moe.expert.proj.weight')
-
-    # Exclude MoEExpert inside MoE -> only gate linear remains
-    moe_only = select_nodes(
-        ops,
-        NodeSelector.from_dict({
-            'module_type': 'MoE',
-            'exclude': {'module_type': 'MoEExpert'},
-        }),
-    )
-    assert len(moe_only) == 1
-    assert moe_only[0].input(1).name.endswith('moe.gate.weight')
-
-    # Subclass matching for Embedding
-    emb_strict = select_nodes(ops, NodeSelector.from_dict({'module_type': 'Embedding'}))
-    assert emb_strict == []
-    emb_sub = select_nodes(
-        ops,
-        NodeSelector.from_dict({'module_type': 'Embedding', 'include_subclass': True}),
-    )
-    assert len(emb_sub) == 1
+def _trace_ops(model, inputs, tmp_path):
+    with replace_all_device_with('cpu'):
+        traced = to_fx_graph(model, inputs)
+        graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+        return get_pas_ops(graph)
 
 
-def test_selector_module_path_input_param_and_calls(tmp_path):
-    ops = _trace_toy(tmp_path)
-
-    # module_path glob matches segment boundaries
-    b0_ops = select_nodes(ops, NodeSelector.from_dict({'module_path': 'blocks.0.**'}))
-    assert len(b0_ops) == 4  # 2 repeated calls * (linear + relu)
-
-    # group_calls separates the 2 repeated invocations of blocks.0 plus 1 call of blocks.1
-    block_groups = group_calls(ops, NodeSelector.from_dict({'module_type': 'ReusedBlock'}))
-    assert len(block_groups) == 3
-    assert [len(g) for g in block_groups] == [2, 2, 2]
-
-    # calls selector: slice, negative index, and percentage
-    first_two = select_nodes(ops, NodeSelector.from_dict({'module_type': 'ReusedBlock', 'calls': '0:2'}))
-    assert first_two == block_groups[0] + block_groups[1]
-
-    last_one = select_nodes(ops, NodeSelector.from_dict({'module_type': 'ReusedBlock', 'calls': -1}))
-    assert last_one == block_groups[2]
-
-    first_half = select_nodes(ops, NodeSelector.from_dict({'module_type': 'ReusedBlock', 'calls': '50%'}))
-    assert first_half == block_groups[0]
-
-    # input_param matching
-    gate_ops = select_nodes(
-        ops,
-        NodeSelector.from_dict({'input_param': {'input': 1, 'name': '**.gate.weight'}}),
-    )
-    assert len(gate_ops) == 1
-    assert gate_ops[0].name == 'linear'
+@pytest.fixture
+def ops(tmp_path):
+    with replace_all_device_with('cpu'):
+        inputs = {'idx': torch.randint(0, 16, (2, 4))}
+        traced = to_fx_graph(ToyModel(), inputs)
+        graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+        return get_pas_ops(graph)
 
 
-def test_selector_any_of(tmp_path):
-    ops = _trace_toy(tmp_path)
-    matched = select_nodes(
-        ops,
-        NodeSelector.from_dict({
-            'any_of': [
-                {'module_type': 'MoEExpert'},
-                {'module_type': 'Embedding', 'include_subclass': True},
-            ]
-        }),
-    )
-    assert len(matched) == 2
+def _select(ops, **spec):
+    return Selector.from_dict(spec).select(ops)
 
 
-def test_selector_rejects_unknown_keys():
-    with pytest.raises(ValueError, match='Unknown selector keys'):
-        NodeSelector.from_dict({'module_types': 'Block'})
+def test_module_matching(ops):
+    emb_ops = _select(ops, module_type='CustomEmbedding')
+    assert emb_ops and all('embedding' in op.signature for op in emb_ops)
+    # A short name also matches subclasses: `Embedding` is the name of a base of CustomEmbedding.
+    assert _select(ops, module_type='Embedding') == emb_ops
+    # Dotted names are imported, so a re-exported base class matches by identity,
+    # and like isinstance a module class matches its subclasses; exclude drops them.
+    assert _select(ops, module_type='torch.nn.Embedding') == emb_ops
+    assert _select(ops, module_type='torch.nn.Embedding', exclude={'module_type': 'CustomEmbedding'}) == []
+    assert _select(ops, module_type=[f'{__name__}.CustomEmbedding']) == emb_ops
+    assert Selector(module_type=(CustomEmbedding,)).select(ops) == emb_ops
 
-    with pytest.raises(ValueError, match='Unknown keys in input_param'):
-        InputParamSpec.from_dict({'input': 1, 'name': 'w', 'extra': True})
+    block_ops = _select(ops, module_type='ReusedBlock')
+    assert len(block_ops) == 6
+    assert _select(ops, module_path='blocks.1*') == block_ops[4:]
+    assert _select(ops, module_type='ReusedBlock', signature='*relu') == block_ops[1::2]
+    assert _select(ops, param='blocks.0.*') == block_ops[0:4:2]
+    assert _select(ops, module_type='ReusedBlock', exclude={'signature': '*relu'}) == block_ops[::2]
+    # A nested exclude takes ops back: blocks minus (blocks.0 minus relus).
+    nested = {'module_path': 'blocks.0', 'exclude': {'signature': '*relu'}}
+    assert _select(ops, module_type='ReusedBlock', exclude=nested) == block_ops[1:4:2] + block_ops[4:]
+
+
+def test_calls_separate_repeated_module_calls(ops):
+    selector = Selector.from_dict({'module_type': 'ReusedBlock'})
+    calls = group_calls(ops, selector, set(selector.select(ops)))
+    assert [len(c) for c in calls] == [2, 2, 2]
+    assert [selector.call_key(c[0])[0] for c in calls] == ['blocks.0', 'blocks.0', 'blocks.1']
+
+    block_ops = selector.select(ops)
+    # Without module or path, a call is a call of the op's innermost module,
+    # even when ops of a submodule call come in between.
+    selector = Selector.from_dict({'signature': ['*linear', '*relu', '*embedding']})
+    calls = group_calls(ops, selector, set(selector.select(ops)))
+    assert [[op.name for op in c] for c in calls][:2] == [['embedding'], ['linear']]
+    # Ops of one call stay one call when non-matched ops separate them.
+    assert _select(ops, module_type='ReusedBlock', signature=['*linear', '*relu'], runs=1) == block_ops[2:4]
+    assert _select(ops, module_path='blocks.0', runs=1) == block_ops[2:4]
+    # Calls are numbered per instance: blocks.0 has calls 0 and 1, blocks.1 only call 0.
+    assert _select(ops, module_type='ReusedBlock', runs=0) == block_ops[:2] + block_ops[4:]
+    assert _select(ops, module_type='ReusedBlock', runs=1) == block_ops[2:4]
+    assert _select(ops, module_type='ReusedBlock', runs=[0, -1]) == block_ops
+    assert _select(ops, module_type='ReusedBlock', runs='1:') == block_ops[2:4]
+
+
+def test_region_selects_marked_code(tmp_path):
+    ops = _trace_ops(RegionModel(), {'x': torch.randn(2, 8, requires_grad=True)}, tmp_path)
+    body = _select(ops, region='body')
+    assert [op.name for op in body] == ['linear', 'relu'] * 2
+    assert [op.name for op in _select(ops, region=['inner', 'missing'])] == ['relu'] * 2
+    # One run of a region is one call, although its ops are in different modules.
+    selector = Selector.from_dict({'region': 'body'})
+    assert [len(c) for c in group_calls(ops, selector, set(body))] == [2, 2]
+    assert _select(ops, region='body', runs=-1) == body[2:]
+    assert _select(ops, region='body', exclude={'region': 'inner'}) == body[::2]
+
+
+def test_resolve_indices():
+    assert resolve_indices(None, 4, 'x') == set()
+    assert resolve_indices([0, -1, 9], 4, 'x') == {0, 3}
+    assert resolve_indices('::2', 5, 'x') == {0, 2, 4}
+    assert resolve_indices(['0:2', '-1'], 8, 'x') == {0, 1, 7}
+    for bad in ('1:2:3:4', '0:50%', 'last'):
+        with pytest.raises(ValueError, match='invalid index or slice'):
+            resolve_indices(bad, 4, 'x')
+    with pytest.raises(ValueError, match='items must be'):
+        resolve_indices(True, 4, 'x')
+
+
+def test_selector_rejects_bad_specs(ops):
+    with pytest.raises(ValueError, match='Unknown keys'):
+        Selector.from_dict({'module': 'ReusedBlock'})
+    with pytest.raises(ValueError, match='must be a non-empty string'):
+        Selector.from_dict({'signature': ''})
+    with pytest.raises(ValueError, match='before pipeline stages are assigned'):
+        _select(ops, stages=0)
+    # A dotted name that cannot be imported could never match, so it is an error.
+    for name in ('torch.nn.Embeding', 'not_installed_pkg.Block', '.Block'):
+        with pytest.raises(ValueError, match=f"cannot import class '{name}'"):
+            Selector.from_dict({'module_type': name})
+    with pytest.raises(ValueError, match='is not a class'):
+        Selector.from_dict({'module_type': 'torch.relu'})
+    with pytest.raises(ValueError, match='runs counts the runs of the modules or regions'):
+        Selector.from_dict({'signature': '*relu', 'runs': 0})
