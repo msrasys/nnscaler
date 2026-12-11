@@ -454,7 +454,8 @@ class _LinearLayerNorm(nn.Module):
 
 @replace_all_device_with('cpu')
 def test_auto_partition_falls_back_to_replica_on_unsplittable_dim(tmp_path):
-    """propagate skips LayerNorm's frozen dim; default='auto' must fall back to replica instead of raising."""
+    """LayerNorm cannot be split along the propagated hidden dim, so `propagate` leaves it to `default: auto`,
+    which falls back to replica instead of raising."""
     spec = {
         'partition': {
             'default': 'auto',
@@ -488,4 +489,3 @@ def test_auto_partition_falls_back_to_replica_on_unsplittable_dim(tmp_path):
             gen_savedir=tmp_path / 'explicit_fail',
             load_module=False,
         )
-

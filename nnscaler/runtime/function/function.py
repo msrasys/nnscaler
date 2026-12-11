@@ -118,6 +118,7 @@ def checkpoint(fn: Callable, *args):
     def run(*inputs):
         nonlocal calls
         calls += 1
+        # Nested recompute is not supported: the replay flag only tracks this region.
         old_value = getattr(_RECOMPUTE_REPLAY, 'active', False)
         _RECOMPUTE_REPLAY.active = calls > 1
         try:
