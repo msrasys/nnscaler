@@ -375,10 +375,11 @@ Each run that a rule selects (a module call or a region run) is one recompute or
 split at stage boundaries.
 For a larger group, select an enclosing module, or mark the code as one region.
 
-The `pre_hook`, `post_hook` and `hook_meta` that a wrapping policy sets on an operator are kept in its `OpPlan`.
-A recomputed group replays these hooks in backward,
-so an operator with a hook is not recomputed unless every hook on it has the attribute `allow_recompute = True`,
-which marks hooks that are safe to run twice.
+The `pre_hook`, `post_hook` and `hook_meta` that a wrapping policy sets on an operator are kept in its `OpPlan`,
+and operators with hooks are recomputed like any other:
+the replay of a recompute group in backward does not call the hooks again,
+so each hook runs once per forward pass.
+Hooks must therefore only observe the operator, e.g. record statistics, and not change its inputs or outputs.
 
 ## Conditional Rules
 
