@@ -413,8 +413,9 @@ class FuncEmission(CodeEmission):
             for key, val in kwargs.items():
                 code = f'{key}={val}'
                 kw_pairs.append(code)
+            # call_hook skips the hook when a recompute region replays the op in backward.
             codes.append(
-                f'{fsig}(self, ' +
+                f'nnscaler.runtime.function.call_hook({fsig}, self, ' +
                     repr(node.hook_meta) + ', ' +
                     f"{_to_tuple_str(inputs)}, " +
                     f"dict({', '.join(kw_pairs)})" +

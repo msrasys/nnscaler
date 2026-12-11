@@ -1005,7 +1005,7 @@ class ModuleCodeGen(FuncEmission):
             'tensor_4444 = torch.sum(tensor_3333)',
             'def recompute(...):',
             '    return ...',
-            'tensor_5555 = torch.utils.checkpoint(recompute, tensor_4444)',
+            'tensor_5555 = nnscaler.runtime.function.checkpoint(recompute, tensor_4444)',
             'tensor_4444 = None',   # if in dataflow there is no more reference
             # no return statement
         ]
@@ -1272,8 +1272,8 @@ class ModuleCodeGen(FuncEmission):
             tensor_3333 = torch.view(tensor_2222, size=[3,6,9])
             tensor_2222 = None      # no more reference
             return tensor_3333
-        # in the beginning we have `import torch.utils.checkpoint as ckpt`
-        tensor_4444 = ckpt.checkpoint(recompute, tensor_1111)
+        # nnscaler.runtime.function.checkpoint marks the replay in backward, where hooks are skipped
+        tensor_4444 = nnscaler.runtime.function.checkpoint(recompute, tensor_1111)
         ```
 
         REMARK:
@@ -1317,7 +1317,7 @@ class ModuleCodeGen(FuncEmission):
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
         codes.append(
-            f'{output_names_tuple} = ckpt.checkpoint(recompute, {input_names_tuple}, use_reentrant=False)'
+            f'{output_names_tuple} = nnscaler.runtime.function.checkpoint(recompute, {input_names_tuple})'
         )
 
         return codes

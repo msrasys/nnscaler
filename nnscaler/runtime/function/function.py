@@ -10,7 +10,9 @@ please following the assumption:
 from contextlib import contextmanager
 from typing import Callable, Optional, List, Tuple, Union, Any
 import itertools
+import threading
 import torch
+import torch.utils.checkpoint
 import torch.nn.functional as TorchF
 import operator
 import datetime
@@ -80,6 +82,49 @@ def no_constant_folding():
     Context manager to disable constant folding.
     """
     return constant_folding(constant_folding=False)
+
+
+# Whether a recompute region (see `checkpoint`) replays its forward in backward, per thread:
+# the replay runs in the autograd thread of the backward pass, which also calls the hooks.
+_RECOMPUTE_REPLAY = threading.local()
+
+
+def in_recompute_replay() -> bool:
+    """Whether a recompute region is replaying its forward to rebuild activations in backward."""
+    return getattr(_RECOMPUTE_REPLAY, 'active', False)
+
+
+def call_hook(hook: Callable, *args) -> None:
+    """
+    Call an `OpPlan` pre/post hook, except in the replay of a recompute region.
+
+    Hooks observe operations (e.g. record statistics) and must not change the computation,
+    so skipping them in the replay runs each hook once per forward pass
+    without changing the recomputed values.
+    """
+    if not in_recompute_replay():
+        hook(*args)
+
+
+def checkpoint(fn: Callable, *args):
+    """
+    Activation checkpoint of a recompute region, marking its replay for `call_hook`.
+
+    `torch.utils.checkpoint` calls `fn` in the forward pass,
+    and calls it again in backward to rebuild the activations: every later call is a replay.
+    """
+    calls = 0
+
+    def run(*inputs):
+        nonlocal calls
+        calls += 1
+        _RECOMPUTE_REPLAY.active = calls > 1
+        try:
+            return fn(*inputs)
+        finally:
+            _RECOMPUTE_REPLAY.active = False
+
+    return torch.utils.checkpoint.checkpoint(run, *args, use_reentrant=False)
 
 
 # Entry ids of `region` blocks, unique over the process so repeated runs of a block stay distinct.

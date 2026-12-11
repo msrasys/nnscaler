@@ -274,14 +274,14 @@ class YamlPolicy:
         hits: Dict[str, int] = {}
         seed_dims: Dict[str, int] = {}
         partitions, unsplit = self._assign_partitions(nodes, stage_of, tp_size, cfg, hits, seed_dims)
-        recompute_ids, offload_ids, nskipped = self._assign_memory(nodes, stage_of, cfg, hits)
+        recompute_ids, offload_ids = self._assign_memory(nodes, stage_of, cfg, hits)
 
         if self.strict and any(n == 0 for n in hits.values()):
             raise ValueError(f"YAML policy rules or propagations cover no operator: {[c for c, n in hits.items() if n == 0]}")
         if self.explain:
             _logger.info(self._explain(
                 nodes, stage_of, pp_size, tp_size, hits, seed_dims, partitions, unsplit,
-                recompute_ids, offload_ids, nskipped,
+                recompute_ids, offload_ids,
             ))
 
         return [
@@ -300,7 +300,7 @@ class YamlPolicy:
 
     @staticmethod
     def _explain(nodes, stage_of, pp_size, tp_size, hits, seed_dims, partitions, unsplit,
-                 recompute_ids, offload_ids, nskipped) -> str:
+                 recompute_ids, offload_ids) -> str:
         nstages = max(stage_of.values(), default=0) + 1
         per_stage = Counter(stage_of.values())
         decided = Counter(
@@ -318,8 +318,7 @@ class YamlPolicy:
             # a rule or another propagation may be needed.
             '  not split despite a propagated dim: '
             + (', '.join(f'{sig}={n}' for sig, n in unsplit.most_common()) or 'none'),
-            f"  recompute: {len(set(recompute_ids.values()))} groups ({len(recompute_ids)} ops), "
-            f"skipped {nskipped} hooked ops; "
+            f"  recompute: {len(set(recompute_ids.values()))} groups ({len(recompute_ids)} ops); "
             f"offload: {len(set(offload_ids.values()))} groups ({len(offload_ids)} ops)",
         ])
 
@@ -476,25 +475,18 @@ class YamlPolicy:
                 if track.value_id in value_ids and node.algorithm('dim').satisfy(idx=idx, dim=dim, num=tp_size):
                     yield OpPartition(input=idx, dim=dim)
 
-    def _assign_memory(self, nodes, stage_of, cfg, hits) -> Tuple[Dict[IRFwOperation, int], Dict[IRFwOperation, int], int]:
+    def _assign_memory(self, nodes, stage_of, cfg, hits) -> Tuple[Dict[IRFwOperation, int], Dict[IRFwOperation, int]]:
         """Make one group of each run (module call or region run) that a rule selects, split at stage boundaries.
 
-        A recompute group replays its hooks in backward,
-        so a hooked op is left out unless every hook on it is marked with ``hook.allow_recompute = True``.
+        Hooked ops are recomputed as well: the generated code skips hooks in the replay (see ``call_hook``).
         """
         winner = self._first_match(self.memory_rules, nodes, stage_of, cfg, hits)
         ids: Dict[str, Dict[IRFwOperation, int]] = {'recompute': {}, 'offload': {}}
         ngroups = {'recompute': 0, 'offload': 0}
-        prev, nskipped = None, 0
+        prev = None
         for node in nodes:
             idx, rule = winner.get(node, (None, None))
             mode = rule.action if rule else 'none'
-            if mode == 'recompute' and not all(
-                hook is None or getattr(hook, 'allow_recompute', False)
-                for hook in (getattr(node, 'pre_hook', None), getattr(node, 'post_hook', None))
-            ):
-                nskipped += 1
-                mode = 'none'
             if mode == 'none':
                 prev = None
                 continue
@@ -503,7 +495,7 @@ class YamlPolicy:
                 ngroups[mode] += 1
                 prev = key
             ids[mode][node] = ngroups[mode] - 1
-        return ids['recompute'], ids['offload'], nskipped
+        return ids['recompute'], ids['offload']
 
 
 def from_yaml(source: PolicySource, *, explain: Optional[bool] = None) -> YamlPolicy:

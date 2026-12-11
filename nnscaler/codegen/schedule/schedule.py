@@ -559,10 +559,13 @@ class ScheduleCodeGen(FuncEmission):
         module_path = inspect.getmodule(hook).__name__
         fsig = f'{module_path}.{hook.__name__}'
         kwargs = '{}' # always pass empty kwargs for now, can be extended in the future if needed
+        # Segment hooks go through call_hook like operator hooks.
         if is_pre:
-            return [f'{fsig}(model, {repr(hook_meta)}, {inputs_str}, {kwargs})']
+            return [f'nnscaler.runtime.function.call_hook({fsig}, model, {repr(hook_meta)}, {inputs_str}, {kwargs})']
         else:
-            return [f'{fsig}(model, {repr(hook_meta)}, {inputs_str}, {kwargs}, {outputs_str})']
+            return [
+                f'nnscaler.runtime.function.call_hook({fsig}, model, {repr(hook_meta)}, {inputs_str}, {kwargs}, {outputs_str})'
+            ]
 
     def emit_detach(self, tensor: IRTensor) -> str:
         """

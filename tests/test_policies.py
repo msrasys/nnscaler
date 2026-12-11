@@ -715,7 +715,7 @@ def test_codegen_fn_pipeline(tmp_path):
             assert len(_gencode_contains(tmp_path, FnPolicyModuleList, rank, f'nnscaler.runtime.adapter.nn.')) == 1
         else:
             assert len(_gencode_contains(tmp_path, FnPolicyModuleList, rank, f'nnscaler.runtime.adapter.nn.')) == 2
-        assert len(_gencode_contains(tmp_path, FnPolicyModuleList, rank, r'ckpt.checkpoint\(recompute')) == 1
+        assert len(_gencode_contains(tmp_path, FnPolicyModuleList, rank, r'nnscaler\.runtime\.function\.checkpoint\(recompute')) == 1
         assert len(_gencode_contains(tmp_path, FnPolicyModuleList, rank, r'def recompute\(')) == 1
 
 
@@ -778,7 +778,7 @@ def test_codegen_fn_pipeline(tmp_path):
     #             del linear_2_59
     #             return dropout_60
 
-    #         dropout_60 = ckpt.checkpoint(recompute, mul_51, use_reentrant=False)
+    #         dropout_60 = nnscaler.runtime.function.checkpoint(recompute, mul_51)
     #         return dropout_60
 
     #     def adapter196(self, dropout_60):
@@ -1282,7 +1282,7 @@ def test_codegen_zero_bubble_multi_scheduler(tmp_path):
             assert train_step.count('executor.backward_weight(') == num_microbatches
             assert len(re.findall(
                 r'executor\.backward_weight\([^\n]+\)\n'
-                r'\s+tests\.test_policies\.segment_mirror_post_hook\([^\n]+\)\n'
+                r'\s+nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_mirror_post_hook, [^\n]+\)\n'
                 r'\s+del ',
                 train_step,
             )) == num_microbatches
@@ -1815,19 +1815,19 @@ def test_codegen_fn_pipeline_segment_hooks(tmp_path, explicit_fbw):
     )
     assert len(_gencode_contains(
         tmp_path, FnPolicyModuleList, 0,
-        r"tests\.test_policies\.segment_pre_hook\(model, 'stage0', \(x_.*, \), {}\)"
+        r"nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_pre_hook, model, 'stage0', \(x_.*, \), {}\)"
     )) == 4
     assert len(_gencode_contains(
         tmp_path, FnPolicyModuleList, 0,
-        r"tests\.test_policies\.segment_post_hook\(model, 'stage0', \(x_.*, \), {}, dropout_.*\)"
+        r"nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_post_hook, model, 'stage0', \(x_.*, \), {}, dropout_.*\)"
     )) == 4
     assert len(_gencode_contains(
         tmp_path, FnPolicyModuleList, 0,
-        r"tests\.test_policies\.segment_mirror_pre_hook\(model, 'stage0_mirror', \(\(\), \(dropout_.*, \), \(gdropout_.*, \)\), {}\)"
+        r"nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_mirror_pre_hook, model, 'stage0_mirror', \(\(\), \(dropout_.*, \), \(gdropout_.*, \)\), {}\)"
     )) == 2
     assert len(_gencode_contains(
         tmp_path, FnPolicyModuleList, 0,
-        r"tests\.test_policies\.segment_mirror_post_hook\(model, 'stage0_mirror', \(\(\), \(dropout_.*, \), \(gdropout_.*, \)\), {}, _\)"
+        r"nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_mirror_post_hook, model, 'stage0_mirror', \(\(\), \(dropout_.*, \), \(gdropout_.*, \)\), {}, _\)"
     )) == 2
     # the backward hooks receive the forward outputs, so those are not deallocated after the send
     assert not _gencode_contains(tmp_path, FnPolicyModuleList, 0, r'release_storage\(')
@@ -1874,7 +1874,7 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     )
     assert len(re.findall(
         r'executor\.backward_weight\([^\n]+\)\n'
-        r'\s+tests\.test_policies\.segment_mirror_post_hook\([^\n]+\)\n'
+        r'\s+nnscaler\.runtime\.function\.call_hook\(tests\.test_policies\.segment_mirror_post_hook, [^\n]+\)\n'
         r'\s+del ',
         train_step,
     )) == 2
@@ -1892,9 +1892,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         x_47 = next(*(dataloader_69, ))
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         x_47.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_pre_hook(model, 'stage0', (x_47, ), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_pre_hook, model, 'stage0', (x_47, ), {})
     #         dropout_58 = nnscaler.runtime.executor.fexecute('segment78', model.segment78, *(x_47, ), requires_grad=True)
-    #         tests.test_policies.segment_post_hook(model, 'stage0', (x_47, ), {}, dropout_58)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_post_hook, model, 'stage0', (x_47, ), {}, dropout_58)
 
     #     del x_47
 
@@ -1908,9 +1908,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         x_251 = next(*(dataloader_69, ))
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         x_251.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_pre_hook(model, 'stage0', (x_251, ), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_pre_hook, model, 'stage0', (x_251, ), {})
     #         dropout_256 = nnscaler.runtime.executor.fexecute('segment78', model.segment78, *(x_251, ), requires_grad=True)
-    #         tests.test_policies.segment_post_hook(model, 'stage0', (x_251, ), {}, dropout_256)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_post_hook, model, 'stage0', (x_251, ), {}, dropout_256)
 
     #     del x_251
 
@@ -1927,9 +1927,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         dropout_58.record_stream(torch.cuda.current_stream())
     #         gdropout_79.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_mirror_pre_hook(model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_pre_hook, model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {})
     #         _ = nnscaler.runtime.executor.backward('segment78', (), (dropout_58, ), (gdropout_79, ))
-    #         tests.test_policies.segment_mirror_post_hook(model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {}, _)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_post_hook, model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {}, _)
 
     #     del dropout_58, gdropout_79
 
@@ -1943,9 +1943,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         dropout_256.record_stream(torch.cuda.current_stream())
     #         gdropout_257.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_mirror_pre_hook(model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_pre_hook, model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {})
     #         _ = nnscaler.runtime.executor.backward('segment78', (), (dropout_256, ), (gdropout_257, ))
-    #         tests.test_policies.segment_mirror_post_hook(model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {}, _)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_post_hook, model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {}, _)
 
     #     del dropout_256, gdropout_257
 
@@ -1971,9 +1971,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         x_47 = next(*(dataloader_69, ))
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         x_47.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_pre_hook(model, 'stage0', (x_47, ), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_pre_hook, model, 'stage0', (x_47, ), {})
     #         dropout_58 = nnscaler.runtime.executor.fexecute('segment78', model.segment78, *(x_47, ), requires_grad=True)
-    #         tests.test_policies.segment_post_hook(model, 'stage0', (x_47, ), {}, dropout_58)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_post_hook, model, 'stage0', (x_47, ), {}, dropout_58)
 
     #     del x_47
 
@@ -1987,9 +1987,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         x_251 = next(*(dataloader_69, ))
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         x_251.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_pre_hook(model, 'stage0', (x_251, ), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_pre_hook, model, 'stage0', (x_251, ), {})
     #         dropout_256 = nnscaler.runtime.executor.fexecute('segment78', model.segment78, *(x_251, ), requires_grad=True)
-    #         tests.test_policies.segment_post_hook(model, 'stage0', (x_251, ), {}, dropout_256)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_post_hook, model, 'stage0', (x_251, ), {}, dropout_256)
 
     #     del x_251
 
@@ -2006,9 +2006,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         dropout_58.record_stream(torch.cuda.current_stream())
     #         gdropout_79.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_mirror_pre_hook(model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_pre_hook, model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {})
     #         _ = nnscaler.runtime.executor.backward('segment78', (), (dropout_58, ), (gdropout_79, ))
-    #         tests.test_policies.segment_mirror_post_hook(model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {}, _)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_post_hook, model, 'stage0_mirror', ((), (dropout_58, ), (gdropout_79, )), {}, _)
 
     #     del dropout_58, gdropout_79
 
@@ -2022,9 +2022,9 @@ def test_codegen_legacy_fbw_post_hook_lifetime(tmp_path):
     #         torch.cuda.current_stream().wait_stream(nnscaler.runtime.device.DeviceGroup().get_stream('comm'))
     #         dropout_256.record_stream(torch.cuda.current_stream())
     #         gdropout_257.record_stream(torch.cuda.current_stream())
-    #         tests.test_policies.segment_mirror_pre_hook(model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {})
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_pre_hook, model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {})
     #         _ = nnscaler.runtime.executor.backward('segment78', (), (dropout_256, ), (gdropout_257, ))
-    #         tests.test_policies.segment_mirror_post_hook(model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {}, _)
+    #         nnscaler.runtime.function.call_hook(tests.test_policies.segment_mirror_post_hook, model, 'stage0_mirror', ((), (dropout_256, ), (gdropout_257, )), {}, _)
 
     #     del dropout_256, gdropout_257
 
@@ -2155,7 +2155,7 @@ def test_codegen_fn_pipeline_shared_weight(tmp_path):
     #             del linear_3_64
     #             return dropout_65
 
-    #         dropout_65 = ckpt.checkpoint(recompute, linear_56, use_reentrant=False)
+    #         dropout_65 = nnscaler.runtime.function.checkpoint(recompute, linear_56)
     #         return dropout_65, input_projection_weight_174
 
     #     def adapter190(self, input_projection_weight_174):
@@ -2299,7 +2299,7 @@ def test_codegen_fn_pipeline_shared_weight(tmp_path):
     #             del linear_6_73
     #             return dropout_1_74
 
-    #         dropout_1_74 = ckpt.checkpoint(recompute, dropout_180, use_reentrant=False)
+    #         dropout_1_74 = nnscaler.runtime.function.checkpoint(recompute, dropout_180)
     #         del dropout_180
     #         # File "/home/weijiangxu/MagicCube/tests/test_policies.py", line 444, in forward,  x = self.output_projection(x)
     #         linear_7_75 = torch.nn.functional.linear(dropout_1_74, input_projection_weight_184, bias=None)
@@ -2726,7 +2726,7 @@ def test_codegen_fsdp(tmp_path):
     #         del linear_2_59
     #         return dropout_60
 
-    #     dropout_60 = ckpt.checkpoint(recompute, mul_51, use_reentrant=False)
+    #     dropout_60 = nnscaler.runtime.function.checkpoint(recompute, mul_51)
     #     del mul_51
 
     #     def recompute(dropout_60):
@@ -2767,7 +2767,7 @@ def test_codegen_fsdp(tmp_path):
     #         del linear_5_68
     #         return dropout_1_69
 
-    #     dropout_1_69 = ckpt.checkpoint(recompute, dropout_60, use_reentrant=False)
+    #     dropout_1_69 = nnscaler.runtime.function.checkpoint(recompute, dropout_60)
     #     del dropout_60
     #     # File "/home/weijiangxu/MagicCube/tests/test_policies.py", line 242, in forward,  x = x + 3
     #     add_70 = torch.add(dropout_1_69, 3, alpha=1)

@@ -243,18 +243,12 @@ def test_memory_groups_and_hooks(tmp_path):
     graph = _trace(tmp_path)
     ops = get_pas_ops(graph)
 
-    def guarded_hook(*args):
-        pass
-
-    guarded_hook.allow_recompute = True
-
-    def unsafe_hook(*args):
+    def hook(*args):
         pass
 
     relus = [op for op in ops if op.name == 'relu']
-    relus[0].post_hook = guarded_hook
-    relus[1].pre_hook = guarded_hook
-    relus[2].post_hook = unsafe_hook
+    relus[1].pre_hook = hook
+    relus[2].post_hook = hook
     relus[2].hook_meta = {'tag': 'keep'}
 
     plans = from_yaml({
@@ -270,11 +264,12 @@ def test_memory_groups_and_hooks(tmp_path):
     calls = [ps for _, ps in _block_calls(plans)]
     plan_of = {p.op: p for p in plans}
 
-    # One recompute group per module call; the unsafe hook splits its call.
+    # One recompute group per module call, also with hooked ops: the replay skips their hooks.
     assert [p.recompute_id for p in calls[0]] == [0] * 4
     assert [p.recompute_id for p in calls[1]] == [1] * 4
-    assert [p.recompute_id for p in calls[2]] == [2, -1, 3, 3]
-    assert plan_of[relus[2]].post_hook is unsafe_hook and plan_of[relus[2]].hook_meta == {'tag': 'keep'}
+    assert [p.recompute_id for p in calls[2]] == [2] * 4
+    assert plan_of[relus[1]].pre_hook is hook
+    assert plan_of[relus[2]].post_hook is hook and plan_of[relus[2]].hook_meta == {'tag': 'keep'}
     # 'none' wins over later rules for the last call.
     assert all(p.recompute_id == -1 and p.offload_id == -1 for p in calls[3])
     assert all(p.offload_id == -1 for ps in calls for p in ps)
