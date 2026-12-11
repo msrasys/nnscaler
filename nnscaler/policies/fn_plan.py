@@ -1,408 +1,32 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
-"""
-Policy Writing Guidelines
-
-Users can write the policy following the steps:
-
-1. Apply multiref
-    If all consumers of a full tensor consume the same subtensor (the partitions are exactly the same), we can skip this step.
-2. Apply recompute (if needed)
-3. Graph staging (pipeline only)
-4. Graph partition & assign
-5. Apply schedule (pipeline only)
-
-Note the steps 1, 2, 3 must be finished before any graph partition.
-
-IRDataOperation is recommended to be replicated to all devices.
-"""
+from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
 import logging
-from typing import Any, List, Literal, Optional, TYPE_CHECKING, Callable, Iterable, Union
-import random
+from typing import Any, Callable, Iterable, List, Literal, Optional, TYPE_CHECKING, Union
 
 import torch
-import more_itertools as mitr
 
-from nnscaler.autodist.apis import parallelize_graph
-from nnscaler.autodist.autodist_config import AutoDistConfig
 from nnscaler.graph import IRGraph
-from nnscaler.graph.function.anchor import IRGraphAnchor
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.graph.segment import IRSegment
-from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
-from nnscaler.ir import IRCell, IRSubTensor, IRFullTensor
+from nnscaler.ir import IRCell, IRFullTensor, IRSubTensor
 from nnscaler.ir.cten import IR, IRObject
+from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.unique import IDGenerator
 from nnscaler.runtime.function import identity, multiref
 from nnscaler.utils import load_type
 
+from .legacy import _replica, _tp, is_tensor_in_output
 
 if TYPE_CHECKING:
     from nnscaler.parallel import ComputeConfig, ParallelModule
 
-
 _logger = logging.getLogger(__name__)
-
-
-def _tp(graph: IRGraph, node: IRDimops, devs: List[int], idx: int, dim: int):
-    if len(devs) > 1:
-        sub_nodes = graph.partition(
-            node, node.algorithm('dim'), idx=idx, dim=dim, num=len(devs))
-    else:
-        sub_nodes = [node]
-    for devid, sub_node in zip(devs, sub_nodes):
-        graph.assign(sub_node, devid)
-    return sub_nodes
-
-
-def _replica(graph: IRGraph, node, devs: List[int]):
-    sub_nodes = graph.replicate(node, times=len(devs))
-    for devid, sub_node in zip(devs, sub_nodes):
-        graph.assign(sub_node, devid)
-    return sub_nodes
-
-
-def is_tensor_in_output(t: IRFullTensor, graph: IRSegment) -> bool:
-    for output in IRCell.get_objects_from_complex(graph.outputs()):
-        if isinstance(output, IRSubTensor) and output.parent == t:
-            return True
-    return False
-
-
-def auto_multiref(graph: IRGraph):
-    for ftensor in graph.full_tensors():
-        if ftensor.is_grad(): continue
-        in_output = int(is_tensor_in_output(ftensor, graph))
-        if len(graph.consumers(ftensor)) + in_output > 1:
-            graph.multiref(ftensor, comment='auto_multiref')
-
-
-def pas_dp(graph: IRGraph, cfg: 'ComputeConfig'):
-    """
-    pure data parallelism policy
-    """
-    ngpus = cfg.plan_ngpus
-    if ngpus != 1:
-        raise ValueError("Data parallelism only supports 1 plan GPU")
-
-    # no partition is done, so we can skip multiref safely
-    for node in graph.select(ntype=(IRFwOperation, IRDataOperation)):
-        _replica(graph, node, [0])
-    return graph
-
-
-def pas_tp(graph: IRGraph, cfg: 'ComputeConfig'):
-    """
-    random tensor parallelism inside a scale unit, and dp across scale units
-    """
-    ngpus = cfg.plan_ngpus
-    pas_cfg = cfg.pas_config
-    enable_random_replicated = pas_cfg.get('enable_random_replicated', False)
-    # get the current random state
-    state = random.getstate()
-
-    seed = cfg.pas_config.get('seed', 1)  # by default we fix the seed for test reproducibility
-    random.seed(seed)
-    devs = list(range(ngpus))
-
-    auto_multiref(graph)
-
-    for node in graph.select(ntype=(IRFwOperation, IRDataOperation)):
-        if node.name == 'multiref' or isinstance(node, IRGraphAnchor):
-            continue
-        if isinstance(node, IRDimops):
-            configs = node.transform_space()
-            if len(configs) == 0 or (enable_random_replicated and random.random() < 0.5):
-                _replica(graph, node, devs)
-            else:
-                configs = sorted(configs, reverse=True,
-                                key=lambda config: node.input(config[0]).shape[config[1]])
-                random.shuffle(configs)
-                for (idx, dim) in configs:
-                    if node.input(idx).shape[dim] % len(devs) != 0: continue
-                    # only partition when all input tensors are constant on this dim
-                    if not node.input(idx).dim_tracks[dim].is_constant: continue
-                    if node.algorithm('dim').satisfy(idx=idx, dim=dim, num=len(devs)):
-                        _tp(graph, node, devs, idx, dim)
-                        break
-                else:
-                    _replica(graph, node, devs)
-        else:
-            _replica(graph, node, devs)
-
-    # restore the random state
-    random.setstate(state)
-    return graph
-
-
-def pas_pp(graph: IRGraph, cfg: 'ComputeConfig'):
-    """
-    pipeline parallelism inside a scale unit, and dp across scale units
-    """
-    nstages = cfg.pas_config.get('pipeline_nstages', 'auto')
-    if nstages != 'auto' and nstages != cfg.plan_ngpus:
-        raise ValueError("pas_pp requires pipeline_nstages == plan_ngpus")
-    return pas_hybrid(graph, cfg)
-
-
-def pas_data(graph: IRGraph, env_resource: 'ComputeConfig'):
-    """
-    tensor partition on batch dimension inside a scale unit, and dp across scale units
-    """
-    ngpus = env_resource.plan_ngpus
-    auto_multiref(graph)
-
-    batch_dim = 0
-    for dl in graph.select(ntype=IRDataOperation):
-        _replica(graph, dl, list(range(ngpus)))
-
-    for node in graph.nodes():
-        if isinstance(node, IRFwOperation):
-            try:
-                algo = node.algorithm('dim')
-                idx = 0
-                sub_nodes = graph.partition(
-                    node, algo, idx=idx, dim=batch_dim, num=ngpus)
-            except Exception:
-                sub_nodes = graph.replicate(node, ngpus)
-
-            for idx, node in enumerate(sub_nodes):
-                graph.assign(node, idx)
-    return graph
-
-
-def pas_hybrid(graph: IRGraph, cfg: 'ComputeConfig'):
-    """
-    pipeline and tensor parallelism inside a scale unit, and dp across scale units
-    """
-    if not cfg.use_end2end:
-        raise ValueError("Hybrid policy only supports end2end module")
-
-    ngpus: int = cfg.plan_ngpus
-    nstages = cfg.pas_config.get('pipeline_nstages', 'auto')
-    if nstages == 'auto':
-        nstages = cfg.plan_ngpus
-    nmicros = cfg.pas_config['pipeline_nmicros']
-    scheduler = cfg.pas_config.get('pipeline_scheduler', '1f1b')
-    pp_size = cfg.pas_config.get('pipeline_size', nstages)
-
-    if pp_size < 1:
-        raise ValueError('pipeline_size must be >= 1 when set')
-
-    if nstages % pp_size != 0:
-        raise ValueError(f'invalid pipeline_size {pp_size} for nstages {nstages}')
-    if ngpus % pp_size != 0:
-        raise ValueError(f'invalid pipeline_size {pp_size} for ngpus {ngpus}')
-    tp_size = ngpus // pp_size
-
-
-    auto_multiref(graph)
-    fnodes = graph.select(ntype=IRFwOperation)
-    stages = mitr.divide(nstages, fnodes)
-    stages = [list(s) for s in stages]
-    for idx, stage in enumerate(stages):
-        _logger.info(f'> stage {idx}: {stage[0]}')
-    graph.staging([s[0] for s in stages])
-
-    stages: List[IRSegment] = graph.select(ntype=IRSegment, flatten=False)
-    stages = [s for s in stages if s.isfw()]
-    assert len(stages) == nstages, "Internal Error"
-
-    # stage-wise tensor parallelism
-    curr_devices = list(range(ngpus))
-    for idx, stage in enumerate(stages):
-        idx = idx % pp_size
-        devs = curr_devices[idx * tp_size: (idx + 1)* tp_size]
-        for node in stage.nodes():
-            try:
-                _tp(graph, node, devs, idx=0, dim=0)
-            except Exception as e:
-                _replica(graph, node, devs)
-
-    # replicate dataloader
-    for dl in graph.select(ntype=IRDataOperation):
-        _replica(graph, dl, devs=list(range(ngpus)))
-
-    cfg.apply_pipeline_scheduler(graph, nstages, nmicros, scheduler)
-    return graph
-
-
-def pas_autodist(graph: IRGraph, cfg: 'ComputeConfig') -> Union[IRGraph, Iterable['OpPlan']]:
-    from nnscaler.autodist.util import get_default_profile_path
-
-    pas_cfg = cfg.pas_config
-
-    update_freq_config = pas_cfg.get('update_freq', 1)
-    if isinstance(update_freq_config, dict):
-        update_freqs = update_freq_config.values()
-    elif isinstance(update_freq_config, (tuple, list)):
-        update_freqs = update_freq_config
-    else:
-        update_freqs = [update_freq_config]
-
-    if not all(isinstance(freq, int) or (isinstance(freq, str) and freq.isdigit()) for freq in update_freqs):
-        raise ValueError(f'update_freq must be int, but got {update_freq_config}')
-
-    update_freqs = set(int(freq) for freq in update_freqs)
-
-    if len(update_freqs) != 1:
-        raise ValueError(
-            f'autodist only supports a single update_freq, but got {update_freq_config}'
-        )
-    update_freq = update_freqs.pop()
-    if update_freq <= 0:
-        raise ValueError(f'update_freq must be positive, but got {update_freq}')
-
-    # optional parameters
-
-    # Note we don't directly pass pipeline_nstages to autodist.
-    # when `pipeline_nstages == 'auto'`, we will check if there are options incompatible with pipeline.
-    # if we find incompabible options (here use_async_reducer and pipeline_pivots),
-    # we will disable pipeline effectively by setting it to 1.
-    pipeline_nstages = pas_cfg.get('pipeline_nstages', 'auto')
-
-    if pipeline_nstages == 'auto':
-        if cfg.inference_only:
-            # Currently we don't support pipeline, so disable pipeline for inference.
-            pipeline_nstages = 1
-        if not pas_cfg.get('pipeline_pivots'):
-            pipeline_nstages = 1
-        if not cfg.use_end2end or cfg.use_async_reducer:
-            pipeline_nstages = 1
-    elif pipeline_nstages > 1:
-        if cfg.inference_only:
-            raise ValueError("pipeline_nstages > 1 is not supported for inference")
-        # the user manually enabled pipeline, should not disable, so raise
-        if not pas_cfg.get('pipeline_pivots'):
-            raise ValueError("pipeline_pivots must be set to enable pipeline")
-        if not cfg.use_end2end:
-            raise ValueError("pipeline cannot be enabled if use_end2end is False")
-        if cfg.use_async_reducer:
-            raise ValueError("pipeline cannot be enabled if use_async_reducer is True")
-    else:
-        if pipeline_nstages != 1:
-            raise ValueError(f"pipeline_nstages must be 1 or 'auto' or >1, but got {pipeline_nstages}")
-        if pas_cfg.get('pipeline_pivots'):
-            raise ValueError("pipeline_pivots must not be set because pipeline is disabled by pipeline_nstages<=1")
-
-    pipeline_scheduler = pas_cfg.get('pipeline_scheduler', '1f1b')
-    if pipeline_scheduler != '1f1b':
-        raise ValueError(f"Only 1f1b scheduler is supported in autodist.")
-
-    mesh_col = pas_cfg.get('max_partition_degree', cfg.plan_ngpus)
-    if cfg.plan_ngpus % mesh_col != 0:
-        raise ValueError(f"plan_ngpus {cfg.plan_ngpus} should be divisible by max_partition_degree {mesh_col}")
-    mesh_row = cfg.plan_ngpus // mesh_col
-    if pipeline_nstages == 1 and mesh_row != 1:
-        raise ValueError("mesh_row should be 1 if pipeline is not enabled")
-    memory_constraint = pas_cfg.get('mem_constraint', -1)
-    task_name = pas_cfg.get('task_name', '_')
-    use_memory_efficient_fp16 = pas_cfg.get('use_memory_efficient_fp16', False)
-    use_memory_efficient_bf16 = pas_cfg.get('use_memory_efficient_bf16', False)
-    use_fp16 = pas_cfg.get('use_fp16', use_memory_efficient_fp16)
-    use_bf16 = pas_cfg.get('use_bf16', use_memory_efficient_bf16)
-    profile_dir = pas_cfg.get('profile_dir', None)
-    if profile_dir is None:
-        profile_dir = get_default_profile_path()
-    re_profile = pas_cfg.get('re_profile', False)
-    verbose = pas_cfg.get('verbose', False)
-    load_plan_path = pas_cfg.get('load_plan_path', None)
-    save_plan_path = pas_cfg.get('save_plan_path', None)
-    partition_constraints_path = pas_cfg.get('partition_constraints_path', '')
-    recompute_modules = pas_cfg.get('recompute_modules', '')
-    recompute_ratio = pas_cfg.get('recompute_ratio', 1.0)
-    pipeline_pivots = pas_cfg.get('pipeline_pivots', '')
-    max_pipeline_bubble_ratio = pas_cfg.get('max_pipeline_bubble_ratio', 0.2)
-    max_pipeline_unbalance_ratio = pas_cfg.get('max_pipeline_unbalance_ratio', 0.5)
-    use_apex_fused_adam_v2 = pas_cfg.get('use_apex_fused_adam_v2', False)
-    parallel_profile = pas_cfg.get('parallel_profile', True)
-    transient_mem_coef = pas_cfg.get('transient_mem_coef', 2)
-    disable_shared_param_constraint = pas_cfg.get('disable_shared_param_constraint', False)
-    solver = pas_cfg.get('solver', 'dp')
-    legacy = pas_cfg.get('legacy', True)
-
-    task_name = f'{task_name}_{cfg.plan_ngpus}gpus_{update_freq}update_freq'
-    if memory_constraint == -1:
-        # consider memory fragmentation and other buffers, use 80% of the memory
-        memory_constraint = int(0.8 * torch.cuda.mem_get_info()[1] / 1024 /
-                                1024 / 1024)
-    if cfg.use_zero:
-        if cfg.use_zero > 1:
-            raise ValueError(f"autodist only supports zero_stage 1, but got {cfg.use_zero}")
-        zero_stage = 1
-        zero_ngroups = cfg.zero_ngroups
-    else:
-        zero_stage = 0
-        zero_ngroups = 1
-    if use_fp16 or use_bf16:
-        support_inkernel_cast = use_apex_fused_adam_v2
-        if use_memory_efficient_fp16 or use_memory_efficient_bf16:
-            # Check fairseq/optim/fused_adam.py
-            # If memory efficient:
-            # Considered in opt_resident_mem: fp32 moment1, fp32 moment2.
-            # Considered in opt_transient_mem: fp32 weight, fp32 gradient,
-            # because fp16 weight and gradient are casted to fp32.
-            # Here weight_mem is in fp16, so multiply by (2+2).
-            opt_resident_coef = 4
-            opt_transient_coef = 0 if support_inkernel_cast else 4
-        else:
-            # If not memory efficient:
-            # Considered in opt_resident_mem: fp32 moment1, fp32 moment2, fp32 weight.
-            # Considered in opt_transient_mem: fp32 gradient,
-            # because fp16 gradient are casted to fp32.
-            # Here weight_mem is in fp16, so multiply by (2+2+2).
-            opt_resident_coef = 6
-            # inkernel cast between fp32 weight and fp16 grad has not support
-            opt_transient_coef = 2 if support_inkernel_cast else 2
-    else:
-        # Considered in opt_resident_mem: fp32 moment1, fp32 moment2
-        # Considered in opt_transient_mem: 0
-        # Here weight_mem is in fp32, so multiply by (1+1).
-        opt_resident_coef = 2
-        opt_transient_coef = 0
-
-    autodist_cfg = AutoDistConfig(
-        mesh_row=mesh_row,
-        mesh_col=mesh_col,
-        update_freq=update_freq,
-        task_name=task_name,
-        is_train=not cfg.inference_only,
-        ignore_small_tensor_threshold=524288,  # 0.5 MB is a good threshold to reduce search time and make the result correct, will refine later
-        memory_granularity=524288,             # 0.5 MB is a good threshold to reduce search time and make the result correct, will refine later
-        consider_mem=True,
-        partition_constraints_path=partition_constraints_path,
-        memory_constraint=memory_constraint,
-        opt_resident_coef=opt_resident_coef,
-        opt_transient_coef=opt_transient_coef,
-        verbose=verbose,
-        re_profile=re_profile,
-        profile_dir=profile_dir,
-        world_size=cfg.runtime_ngpus,
-        recompute_modules=recompute_modules,
-        recompute_ratio=recompute_ratio,
-        zero_stage=zero_stage,
-        zero_ngroups=zero_ngroups,
-        load_plan_path=load_plan_path,
-        save_plan_path=save_plan_path,
-        pipeline_pivots=pipeline_pivots,
-        pipeline_nstages=pipeline_nstages,
-        max_pipeline_bubble_ratio=max_pipeline_bubble_ratio,
-        max_pipeline_unbalance_ratio=max_pipeline_unbalance_ratio,
-        parallel_profile=parallel_profile,
-        transient_mem_coef=transient_mem_coef,
-        disable_shared_param_constraint=disable_shared_param_constraint,
-        solver=solver,
-        legacy=legacy,
-    )
-
-    result = parallelize_graph(graph, autodist_cfg)
-    pas_cfg['pipeline_nmicros'] = update_freq
-    return result
 
 
 @dataclass(unsafe_hash=True, frozen=True)
@@ -432,6 +56,7 @@ class OpPlan:
     # function to be called before the op is executed
     # which will be inserted in the runtime code before the op call.
     # op's inputs will be passed to the hook.
+    # Runs under `torch.no_grad()` and is skipped during recompute replay in backward.
     # The signature will be like
     # def pre_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
     # A hooked dataloader lookup is never recomputed in other pipeline stages
@@ -441,6 +66,7 @@ class OpPlan:
     # function to be called after the op is executed
     # which will be inserted in the runtime code after the op call.
     # op's inputs and outputs will be passed to the hook.
+    # Runs under `torch.no_grad()` and is skipped during recompute replay in backward.
     # the signature will be like
     # def post_hook(module: ParallelModule, meta: Any, inputs: Tuple[Any, ...], kwargs: Dict[str, Any], output: Any) -> None:
     # A hooked dataloader lookup is never recomputed in other pipeline stages
@@ -513,8 +139,9 @@ def group_nodes_by_modules(
 
     The groups only follow module boundaries.
     Constraints of the recompute/offload group itself still apply,
-    e.g. all operators of a group must be in the same pipeline stage,
-    and an operator with a hook should not be recomputed, otherwise its hook runs twice.
+    e.g. all operators of a group must be in the same pipeline stage.
+    Hooks on recomputed operators run under ``torch.no_grad()`` and are skipped during backward replay,
+    so each hook runs once per forward pass.
 
     Returns:
         the groups, in graph order.
@@ -1472,56 +1099,66 @@ def fn(
             partitioned_nodes = op_plan.op.algorithm('dim')\
                 .instantiate(idx=op_first_partition.input, dim=op_first_partition.dim, num=tp_size)
             if not partitioned_nodes:
-                raise RuntimeError(f"Failed to partition the operator {op_plan.op} with {op_first_partition}/{tp_size}, please check the partition plan.")
-            subnode = partitioned_nodes[0]  # first subnode carries all necessary partition info
-            assert isinstance(subnode, IRDimops), "Internal Error: partitioned node should be IRDimops"
-
-            # collect input partition info
-            # key: input idx, value: partitioned dim
-            result_partitions: dict[int, int | Literal['rn', 'rr']] = {}
-            for idx, input in enumerate(subnode.inputs()):
-                if not isinstance(input, IRSubTensor):
-                    continue
-                split_dims = input.splitdims()
-                assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one input"
-                if split_dims:
-                    result_partitions[idx] = split_dims[0]
-                else:
-                    result_partitions[idx] = 'rn' if subnode.ignore_grad_reduce(input_idx=idx) else 'rr'
-
-            # check the rest partitions
-            # Note if we only have one partition plan, the check is skipped, we can always partition it
-            # In fact, if `auto` is not specified, we always have at most one partition plan
-            for op_partition in op_partitions[1:]:
-                if op_partition.input not in result_partitions or \
-                        result_partitions[op_partition.input] != op_partition.dim:
+                if op_plan.partition == 'auto':
                     _logger.warning(
-                        f"Operator {op_plan.op} cannot be partitioned as specified: {op_partition}"
+                        f"Operator {op_plan.op} cannot be auto-partitioned with {op_first_partition}/{tp_size}"
                         f", replicate it instead."
                     )
-                    op_partitions = []
-                    op_partition_map = {}
-                    break
+                else:
+                    raise RuntimeError(
+                        f"Failed to partition the operator {op_plan.op} with {op_first_partition}/{tp_size}, "
+                        f"please check the partition plan."
+                    )
             else:
-                # all partitions are satisfied
-                # then we can update input/output partition info
+                subnode = partitioned_nodes[0]  # first subnode carries all necessary partition info
+                assert isinstance(subnode, IRDimops), "Internal Error: partitioned node should be IRDimops"
 
-                # make sure the first item in op_partition_map is the first partition plan
-                if result_partitions:
-                    op_partition_map[op_first_partition.input] = op_first_partition.dim
-                    op_partition_map.update(result_partitions)
-
-                for output in subnode.outputs():
-                    if not isinstance(output, IRSubTensor):
+                # collect input partition info
+                # key: input idx, value: partitioned dim
+                result_partitions: dict[int, int | Literal['rn', 'rr']] = {}
+                for idx, input in enumerate(subnode.inputs()):
+                    if not isinstance(input, IRSubTensor):
                         continue
-                    ftensor = output.parent
-                    if output.valmap != (0, 1):
-                        output_tensor_last_split[ftensor] = 'value'
+                    split_dims = input.splitdims()
+                    assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one input"
+                    if split_dims:
+                        result_partitions[idx] = split_dims[0]
                     else:
-                        split_dims = output.splitdims()
-                        assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one output"
-                        if split_dims:
-                            output_tensor_last_split[ftensor] = split_dims[0]
+                        result_partitions[idx] = 'rn' if subnode.ignore_grad_reduce(input_idx=idx) else 'rr'
+
+                # check the rest partitions
+                # Note if we only have one partition plan, the check is skipped, we can always partition it
+                # In fact, if `auto` is not specified, we always have at most one partition plan
+                for op_partition in op_partitions[1:]:
+                    if op_partition.input not in result_partitions or \
+                            result_partitions[op_partition.input] != op_partition.dim:
+                        _logger.warning(
+                            f"Operator {op_plan.op} cannot be partitioned as specified: {op_partition}"
+                            f", replicate it instead."
+                        )
+                        op_partitions = []
+                        op_partition_map = {}
+                        break
+                else:
+                    # all partitions are satisfied
+                    # then we can update input/output partition info
+
+                    # make sure the first item in op_partition_map is the first partition plan
+                    if result_partitions:
+                        op_partition_map[op_first_partition.input] = op_first_partition.dim
+                        op_partition_map.update(result_partitions)
+
+                    for output in subnode.outputs():
+                        if not isinstance(output, IRSubTensor):
+                            continue
+                        ftensor = output.parent
+                        if output.valmap != (0, 1):
+                            output_tensor_last_split[ftensor] = 'value'
+                        else:
+                            split_dims = output.splitdims()
+                            assert len(split_dims) <= 1, "Internal Error: multiple splitdims in one output"
+                            if split_dims:
+                                output_tensor_last_split[ftensor] = split_dims[0]
 
         if op_plan.partition == 'auto':
             if not op_partition_map:
@@ -1602,9 +1239,8 @@ def fn(
 
     # set recompute groups
     for group in recompute_groups.values():
-        if len(group) <= 1:
-            continue
-        graph.recompute(group)
+        if group:
+            graph.recompute(group)
 
     for group in offload_groups.values():
         graph.offload(group)

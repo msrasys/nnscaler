@@ -263,7 +263,7 @@ def test_parallelize_with_root_recompute():
 
         # Check that recompute is applied
         recompute_matches = _gencode_contains(tempdir, SimpleModel, 0, r'def recompute\(')
-        checkpoint_matches = _gencode_contains(tempdir, SimpleModel, 0, r'ckpt\.checkpoint\(recompute')
+        checkpoint_matches = _gencode_contains(tempdir, SimpleModel, 0, r'nnscaler\.runtime\.function\.checkpoint\(recompute')
 
         print(f"\nFound {len(recompute_matches)} recompute function definitions")
         print(f"Found {len(checkpoint_matches)} checkpoint calls")
