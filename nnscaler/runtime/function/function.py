@@ -96,14 +96,18 @@ def in_recompute_replay() -> bool:
 
 def call_hook(hook: Callable, *args) -> None:
     """
-    Call an `OpPlan` pre/post hook, except in the replay of a recompute region.
+    Call an `OpPlan` or segment pre/post hook under `torch.no_grad()`,
+    except in the replay of a recompute region.
 
-    Hooks observe operations (e.g. record statistics) and must not change the computation,
-    so skipping them in the replay runs each hook once per forward pass
-    without changing the recomputed values.
+    Hooks observe operations (e.g. record statistics) and must not change the computation.
+    Running under `torch.no_grad()` keeps read-only tensor ops inside a hook from saving
+    autograd tensors during a checkpointed forward,
+    so skipping the hook in backward replay preserves PyTorch's saved-tensor count
+    and runs each hook once per forward pass.
     """
     if not in_recompute_replay():
-        hook(*args)
+        with torch.no_grad():
+            hook(*args)
 
 
 def checkpoint(fn: Callable, *args):

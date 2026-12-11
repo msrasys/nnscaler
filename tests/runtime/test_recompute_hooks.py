@@ -27,3 +27,21 @@ def test_checkpoint_replay_skips_hooks():
 
     call_hook(hook, 'plain')
     assert calls[-1] == ('plain', False)
+
+
+def test_checkpoint_replay_isolates_read_only_tensor_stat_hook():
+    stats = []
+
+    def stat_hook(t):
+        stats.append(t.square().sum().item())
+
+    def region(x):
+        call_hook(stat_hook, x)
+        return x.sin()
+
+    x = torch.randn(4, requires_grad=True)
+    y = checkpoint(region, x)
+    y.sum().backward()
+    assert len(stats) == 1
+    assert torch.allclose(x.grad, torch.cos(x.detach()))
+

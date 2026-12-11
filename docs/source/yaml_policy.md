@@ -386,8 +386,8 @@ For a larger group, select an enclosing module, or mark the code as one region.
 
 The `pre_hook`, `post_hook` and `hook_meta` that a wrapping policy sets on an operator are kept in its `OpPlan`,
 and operators with hooks are recomputed like any other:
-the replay of a recompute group in backward does not call the hooks again,
-so each hook runs once per forward pass.
+hooks run under `torch.no_grad()` and are skipped during the backward replay of a recompute group,
+so each hook runs once per forward pass without altering autograd saved tensors.
 Hooks must therefore only observe the operator, e.g. record statistics, and not change its inputs or outputs.
 
 ## Conditional Rules
