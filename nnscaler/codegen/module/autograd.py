@@ -5,7 +5,7 @@ from typing import List, Optional
 
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.adapter import IRAdapter
-from nnscaler.ir.adapter.prim import IRAdapterPrim
+from nnscaler.ir.adapter.prim import IRAdapterPrim, dynamic_shape_template
 
 from nnscaler.codegen.syntax.blocks import ClassBlock, FunctionBlock
 
@@ -31,9 +31,15 @@ class AutogradAdapterCodeGen(FuncEmission):
             itensors = self.tensor_name(prim.inputs()[0])
         else:
             itensors = self.tuple_name(prim.inputs())
-        kwargs = list()
-        for name, val in prim.kwargs.items():
-            kwargs.append(f'{name}={val}')
+        prim_kwargs = dict(prim.kwargs)
+        # Always use runtime shape sync if the dim cannot be expressed, was traced as 0
+        # Note AutogradAdapter are mostly used inside segments (instead of cross-segments),
+        # In most cases, `dynamic_shape_template` will return None
+        # because SHAPE_COMM_PRIMS are mostly used for cross-segment communication,
+        # It isn't worth to get the compile-time shape for these cases
+        if (tmpl := dynamic_shape_template(prim)) is not None:
+            prim_kwargs['shape'] = tmpl
+        kwargs = [f'{name}={val}' for name, val in prim_kwargs.items()]
         kwargs = ', '.join(kwargs)
         outputs = self.return_name(prim.outputs())
         code = f'{outputs} = {prim.signature}({itensors}, {kwargs})'

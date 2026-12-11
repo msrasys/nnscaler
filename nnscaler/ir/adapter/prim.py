@@ -5,13 +5,16 @@
 The primitive used for IRAdapter
 """
 
-from typing import List, Optional, Union, Tuple
+from typing import List, Optional, Union, Tuple, get_args
 import copy
+import itertools
+import math
 import pickle
 
 from nnscaler.ir.cten import IRObject
 from nnscaler.ir.tensor import IRSubTensor, IndexMap, ValueMap
 from nnscaler.flags import CompileFlag
+from nnscaler.utils import first_or
 
 
 # the general adapter primitive class
@@ -107,6 +110,8 @@ class CommPrim(IRAdapterPrim):
     """
     communication primitive
     """
+    _COMM_PRIM_OID = itertools.count(1)
+
     def __init__(self, itensors: List[IRSubTensor], otensors: List[IRSubTensor], **kwargs):
         super().__init__(itensors, otensors, **kwargs)
         devices = []
@@ -114,6 +119,9 @@ class CommPrim(IRAdapterPrim):
             devices += t.device
         self.device = list(set(devices))
         self.local = False
+        # Monotonic identity of the pre-dispatch primitive, preserved across `dispatch()` so
+        # per-device sender and receiver instances can be paired back together in codegen.
+        self.oid = next(self._COMM_PRIM_OID)
 
     def dispatch(self, devid: int) -> Optional[IRAdapterPrim]:
         """
@@ -126,6 +134,7 @@ class CommPrim(IRAdapterPrim):
         otensors = [otensor for otensor in self.outputs() if devid in otensor.device]
         prim = type(self)(itensors, otensors, **self.kwargs)
         prim.signature = self.signature
+        prim.oid = self.oid
         return prim
 
     def __repr__(self) -> str:
@@ -151,10 +160,25 @@ class SelectPrim(SpatialPrim):
                  itensor: IRSubTensor,
                  indmap: IndexMap, valmap: ValueMap,
                  otensor: IRSubTensor):
-        indmap = IndexMap(indmap).indices
-        indmap = tuple(slice(s, e) for s, e in indmap)
+        indices = IndexMap(indmap).indices
+        slices = []
+        for dim, (s, e) in enumerate(indices):
+            dim_len = itensor.shape[dim]
+            if itensor.dim_tracks[dim].is_constant:
+                slices.append(slice(s, e))
+            elif s == 0 and e == dim_len:
+                slices.append(slice(None))
+            else:
+                # Encode the dynamic partial slice as a reduced rational range `(num_s, num_e, denom)`
+                # representing `[num_s / denom : num_e / denom]` of the runtime dim length.
+                # This is a superset of `(chunk_idx, num_chunks)`:
+                # `SelectPrim` slices come from producer/consumer shard intersections (`itensor.common`),
+                # which can span multiple chunks (e.g. `[0:8]` of 12 -> `(0, 2, 3)`) or align
+                # different split counts (e.g. 2-way `[0:6]` vs 3-way `[4:8]` -> `(2, 3, 3)`).
+                g = math.gcd(s, e, dim_len)
+                slices.append((s // g, e // g, dim_len // g))
         valmap = ValueMap(valmap).weight[1]
-        super().__init__([itensor], [otensor], indmap=indmap, valmap=valmap)
+        super().__init__([itensor], [otensor], indmap=tuple(slices), valmap=valmap)
         self.signature = f"nnscaler.runtime.adapter.select"
 
     def __repr__(self):
@@ -674,3 +698,42 @@ class BroadcastRedducePrim(CollectivePrim):
     """
     def __init__(self, itensors: List[IRSubTensor], otensors: List[IRSubTensor], src: int, **kwargs):
         super().__init__(itensors, otensors, src=src, **kwargs)
+
+
+# Communication primitives whose runtime receiver allocates its buffer from `kwargs['shape']`.
+ShapeCommPrim = Union[
+    MovePrim,
+    BroadcastPrim,
+    RDScatterPrim,
+    RVScatterPrim,
+    RDGatherPrim,
+    RVGatherPrim,
+]
+SHAPE_COMM_PRIMS = get_args(ShapeCommPrim)
+
+
+def dynamic_shape_template(prim: IRAdapterPrim) -> Optional[Tuple[Optional[int], ...]]:
+    """Return a shape template `(None | int, ...)` for dynamic `SHAPE_COMM_PRIMS`, or `None` if static/unsupported."""
+    if not isinstance(prim, SHAPE_COMM_PRIMS):
+        return None
+    # All tensors in a CommPrim belong to the same IRFullTensor, so any sub-tensor carries the dim_tracks.
+    ref_t = first_or(prim.inputs() + prim.outputs(), lambda t: isinstance(t, IRSubTensor))
+    if ref_t is None or ref_t.is_scalar_tensor():
+        return None
+    if all(dt.is_constant for dt in ref_t.dim_tracks):
+        return None
+    return tuple(
+        prim_len if ref_t.dim_tracks[d].is_constant else None
+        for d, prim_len in enumerate(prim.kwargs['shape'])
+    )
+
+
+def is_shape_prim_receiver(prim: IRAdapterPrim, devid: int) -> bool:
+    """Return True if `devid` (plan device id) allocates the recv buffer for `prim`."""
+    if isinstance(prim, (MovePrim, RDGatherPrim, RVGatherPrim)):
+        return devid == prim.kwargs['dst']
+    if isinstance(prim, (RDScatterPrim, RVScatterPrim)):
+        return devid in prim.kwargs['dsts']
+    if isinstance(prim, BroadcastPrim):
+        return devid != prim.kwargs['src'] and devid in prim.kwargs['ranks']
+    return False

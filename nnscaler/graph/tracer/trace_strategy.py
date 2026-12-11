@@ -12,6 +12,7 @@ from torch.overrides import TorchFunctionMode, is_tensor_method_or_property
 from . import pytree_utils, metadata, wrap_utils
 from .metadata import EmptyResult
 from .operator_patcher import OperatorPatcherContext
+from nnscaler.utils import copy_dynamic
 
 if TYPE_CHECKING:
     from .concrete_tracer import ConcreteTracer
@@ -191,7 +192,11 @@ class BaseTraceStrategy:
         # To handle this case, we need manually set the `requires_grad` field after device placement operation.
         if device not in ['cpu', 'cuda', 'meta']:
             raise ValueError(f'unsupported device type: {device}')
-        return pytree_utils.tree_map_only(torch.Tensor, lambda x: x.to(device).requires_grad_(x.requires_grad), args)
+        return pytree_utils.tree_map_only(
+            torch.Tensor,
+            lambda x: copy_dynamic(x, x.to(device).requires_grad_(x.requires_grad)),
+            args,
+        )
 
     # The method forms of a device argument (`x.cuda()`); see `_DeviceRedirect`.
     _DEVICE_METHODS = (torch.Tensor.cuda,)
