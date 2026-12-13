@@ -16,6 +16,15 @@ from nnscaler.ir.operator import IRFwOperation
 from nnscaler.ir.tensor import IRFullTensor
 
 
+def test_empty_segment_releases_only_unused_inputs():
+    kept = IRFullTensor((4,), name='kept', dtype=torch.float32).tosub()
+    unused = IRObject('unused')
+    segment = IRSegment([], [kept, unused], [kept])
+    emitter = ModuleCodeGen.__new__(ModuleCodeGen)
+    FuncEmission.__init__(emitter)
+    assert emitter._emit_segment_nodes(segment, [], 0) == [emitter.emit_release([unused])]
+
+
 @pytest.mark.parametrize('whole_group', [False, True])
 @pytest.mark.parametrize('unused_tensor', [False, True])
 @pytest.mark.parametrize('returned', [False, True])

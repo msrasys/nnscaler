@@ -24,6 +24,11 @@ def cooperative_linear(x, weight):
     return fragment(x, weight, [])
 
 
+@register_op('n h -> n h')
+def tail_input(x):
+    return x.sin()
+
+
 class CooperativeLayer(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -40,6 +45,74 @@ class CooperativeModel(torch.nn.Module):
 
     def forward(self, x):
         return self.expert(x).sin()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+@pytest.mark.parametrize('checkpoint_tail', [False, True], ids=['side_forward', 'tail_consumer'])
+def test_unanchored_dw_in_forward_branch_or_checkpoint_tail(tmp_path, monkeypatch, checkpoint_tail):
+    import torch.distributed as dist
+    import nnscaler
+    from nnscaler.runtime.weight_accumulator import WeightGradientAccumulator
+    from nnscaler.runtime import checkpoint_tail as tails
+
+    class Expert(CooperativeLayer):
+        def forward(self, x):
+            return cooperative_linear(tail_input(x), self.weight)
+
+    class Model(CooperativeModel):
+        def forward(self, x):
+            return x.cos() + self.expert(x)
+
+    def policy(graph, config):
+        if checkpoint_tail:
+            nodes = [op for op in graph.select(ntype=IRFwOperation)
+                     if op.signature.endswith(('.tail_input', '.cooperative_linear'))]
+            graph.recompute(nodes)
+        return pas_dp(graph, config)
+
+    rebuilds, contributions = [], []
+    def rebuild(args, kwargs, following, other_kwargs):
+        x, = args
+        _, weight = following
+        rebuilds.append(True)
+        with torch.no_grad():
+            saved_input = x.sin()
+        nnscaler.checkpoint_save_for_backward(x, x, saved_input, weight)
+        return True
+
+    if checkpoint_tail:
+        monkeypatch.setattr(tails, '_tails', dict(tails._tails))
+        nnscaler.register_checkpoint_tail(tail_input, cooperative_linear, rebuild=rebuild)
+        placement = ModuleStreamRule('expert', stream='default', recompute_only=True, recompute_saved_state=True)
+    else:
+        placement = ModuleStreamRule('expert', stream='expert_forward', launch_before='torch.cos')
+    accumulate = WeightGradientAccumulator.accumulate
+    def observe(region, indices, callback, inputs):
+        contributions.append(indices)
+        return accumulate(region, indices, callback, inputs)
+    monkeypatch.setattr(WeightGradientAccumulator, 'accumulate', observe)
+    dist.init_process_group('nccl', init_method=f'file://{tmp_path}/pg', rank=0, world_size=1)
+    try:
+        nnscaler.init()
+        model = Model()
+        model.expert = Expert()
+        reference = copy.deepcopy(model).cuda()
+        x = torch.randn(4, 8, device='cuda', requires_grad=True)
+        generated = parallelize(model, {'x': x}, policy, ComputeConfig(1, 1, module_streams=(placement, RULE)),
+                                gen_savedir=tmp_path, instance_name=f'combined_dw_{checkpoint_tail}')
+        code = next(tmp_path.rglob('gencode0.py')).read_text()
+        assert ('checkpoint_tail.rebuild(' if checkpoint_tail else '_module_streams.fork(') in code
+        ref_x = x.detach().clone().requires_grad_()
+        actual, expected = generated(x), reference(ref_x)
+        actual.square().sum().backward()
+        expected.square().sum().backward()
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        torch.testing.assert_close(next(generated.parameters()).grad, reference.expert.weight.grad)
+        assert contributions == [(0,)] and len(rebuilds) == int(checkpoint_tail)
+    finally:
+        nnscaler.uninit()
+        dist.destroy_process_group()
 
 
 RULE = ModuleStreamRule('expert', operators='*.cooperative_linear', stream='linear_dw', weight_backward_only=True)

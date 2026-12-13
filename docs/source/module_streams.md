@@ -158,13 +158,15 @@ ModuleStreamRule('*.expert', stream='default', recompute_only=True,
 ```
 
 Checkpoint prefetch requires saved-tensor hook inspection, introduced in upstream PyTorch 2.8.
-NNScaler checks this capability when configuring a rule with `recompute_prefetch_on`.
+NNScaler checks this capability when executing a checkpoint with prefetch enabled.
 Remove the prefetch rule to keep ordinary on-demand checkpoint replay on older builds.
 
 The phase is `forward` or `backward`. Replay keeps the original checkpoint
 operations and belongs to the same forward invocation. Prefetches on each device
-share a byte counter. Each policy keeps its own fixed admission limit against
-that counter. An exhausted budget leaves saved inputs packed for ordinary lazy replay.
+share a byte counter. All prefetch rules in one plan use the same admission
+limit for retained checkpoint storage. Replay may temporarily allocate more.
+When the estimate exceeds the available budget, or the actual storage exceeds
+the reservation, backward uses ordinary on-demand replay.
 `stream='default'` runs replay on the caller before installing the backend's
 result wait. Forward prefetches join before
 the segment returns; saved inputs and parameters retain their version checks.

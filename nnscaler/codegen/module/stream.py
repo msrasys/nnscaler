@@ -215,7 +215,7 @@ def emit_module_streams(codegen, segment, runtime_devid, plan):
                 if producer:
                     body.append(f'_module_streams.publish({names(producer)}, stream={region.stream!r})')
             if region.overlap_backward:
-                dependencies = tuple(obj for obj in region.outputs if obj.requires_grad)
+                dependencies = tuple(obj for obj in region.outputs if isinstance(obj, IRTensor) and obj.requires_grad)
                 body.append(f'nnscaler.runtime.backward.prioritize_backward('
                             f'{names(dependencies)}, _{region.key}_backward_boundaries)')
                 body.append(f'del _{region.key}_backward_boundaries')

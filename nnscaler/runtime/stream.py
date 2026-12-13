@@ -217,9 +217,7 @@ class ModuleStreams(AsyncOperators):
     def publish(self, outputs, *, stream=None):
         # record_stream does not read the data or wait for its producer. It
         # protects storage when a later caller-stream consumer outlives Python.
-        context = (
-            torch.cuda.stream(_get_module_stream(self.caller.device, stream)) if stream is not None else nullcontext()
-        )
+        context = torch.cuda.stream(self.stream(stream)) if stream is not None else nullcontext()
         with context, input_stream_lifetime(outputs, True) as owners:
             self.owners.extend(owners)
         if self.owners:
@@ -239,7 +237,7 @@ class ModuleStreams(AsyncOperators):
                 if id(value) in seen:
                     continue
                 seen.add(id(value))
-                if isinstance(value, torch.Tensor) and value.requires_grad:
+                if isinstance(value, torch.Tensor) and value.grad_fn is not None:
                     value.register_hook(on_gradient)
                 elif type(value) in (dict, OrderedDict):
                     pending.extend(value.values())

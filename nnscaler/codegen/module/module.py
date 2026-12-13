@@ -1124,7 +1124,7 @@ class ModuleCodeGen(FuncEmission):
 
         codes: List[str] = []
         unused_inputs = (lifetime.release_tensors_after_line(-1)
-                         if release_unused and nodes and lifetime.get_line(nodes[0]) == 0 else [])
+                         if release_unused and (not nodes or lifetime.get_line(nodes[0]) == 0) else [])
         if unused_inputs:
             codes.append(self.emit_release(unused_inputs))
         for rc_group in rc_groups:
@@ -1450,16 +1450,19 @@ class ModuleCodeGen(FuncEmission):
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
         context = ''
+        checkpoint_inputs = ', '.join(input_names + captures)
         if stream is not None and (stream != 'default' or prefetch is not None):
             self.rank_has_module_streams = True
-            dependencies = list(dict.fromkeys([*inputs, *[obj for node in nodes for obj in node.iobjs() if obj.is_attr()]]))
-            dependencies = self.tuple_name(dependencies, prefix_attr='self.')
+            parameters = list(dict.fromkeys(obj for node in nodes for obj in node.iobjs() if obj.is_attr()))
             if prefetch is not None:
+                dependencies = self.tuple_name([*inputs, *parameters], prefix_attr='self.')
                 context = f', context_fn=lambda: {prefetch}.contexts({dependencies})'
             else:
-                context = (f', context_fn=lambda: nnscaler.runtime.checkpoint_stream.contexts('
-                           f'{stream!r}, {dependencies})')
-        checkpoint_inputs = ', '.join(input_names + captures)
+                arguments = ', '.join(['recompute', *input_names, *captures])
+                parameters = self.tuple_name(parameters, prefix_attr='self.')
+                codes.append(f'{output_names_tuple} = nnscaler.runtime.checkpoint_stream.run('
+                             f'{arguments}, stream={stream!r}, parameters={parameters}, saved_state={bool(tail)!r})')
+                return codes
         if tail:
             codes.append(f'{output_names_tuple} = nnscaler.runtime.checkpoint_tail.run('
                          f'recompute, {checkpoint_inputs}{context})')

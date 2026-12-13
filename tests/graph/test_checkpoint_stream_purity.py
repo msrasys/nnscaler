@@ -84,3 +84,21 @@ def test_attention_replay_requires_deterministic_dropout(dropout, allowed):
     else:
         with pytest.raises(ValueError, match='pure operations.*scaled_dot_product_attention'):
             checkpoint_stream([node], [RULE])
+
+
+@pytest.mark.parametrize('name', ['dropout1d', 'dropout2d', 'dropout3d', 'alpha_dropout',
+                                  'feature_alpha_dropout', 'rrelu', 'gumbel_softmax'])
+def test_random_functions_cannot_be_reordered(name):
+    node = operation(f'torch.nn.functional.{name}', [], IRObject('out'))
+    with pytest.raises(ValueError, match='pure operations'):
+        checkpoint_stream([node], [RULE])
+
+
+def test_positional_attention_dropout_and_output_writes():
+    out = IRObject('out')
+    writes = operation('torch.add', [], out)
+    writes.kwargs['out'] = out
+    for node in (operation('torch.nn.functional.scaled_dot_product_attention', [out] * 4 + [0.2], out),
+                 operation('_operator.iadd', [out, 1], out), writes):
+        with pytest.raises(ValueError, match='pure operations'):
+            checkpoint_stream([node], [RULE])

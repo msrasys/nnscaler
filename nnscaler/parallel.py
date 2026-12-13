@@ -245,9 +245,6 @@ class ComputeConfig:
     def __post_init__(self):
         super().__setattr__('module_streams', normalize_module_stream_rules(self.module_streams))
         super().__setattr__('multi_stream_ops', normalize_multi_stream_ops(self.multi_stream_ops))
-        if any(rule.recompute_prefetch_on for rule in self.module_streams):
-            from nnscaler.runtime.checkpoint_prefetch import require_prefetch_hook_inspection
-            require_prefetch_hook_inspection()
         if self.module_streams and self.use_zero > 1:
             raise ValueError('module_streams currently supports ZeRO 0/1 only')
         if self.multi_stream_ops and self.use_zero > 1:

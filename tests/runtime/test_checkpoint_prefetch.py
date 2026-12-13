@@ -333,7 +333,7 @@ def test_input_mutation_after_prefetch_still_rejects_stale_values(when):
     assert point.budget.used == 0 and not point.gids
 
 
-def test_changed_storage_capacity_cannot_bypass_budget():
+def test_larger_replayed_storage_falls_back_to_on_demand_replay():
     point = Prefetch('default', Budget(1024))
     x = torch.randn(4, requires_grad=True)
     calls = []
@@ -345,9 +345,24 @@ def test_changed_storage_capacity_cannot_bypass_budget():
         return hidden.square()
     y = checkpoint(function, x, use_reentrant=False,
                    context_fn=lambda: point.contexts((x,)))
-    with pytest.raises(RuntimeError, match='storage footprint'):
-        point.prefetch()
+    assert not point.prefetch()
     assert point.budget.used == 0
+    expected, = torch.autograd.grad(x.sin().square().sum(), (x,))
+    actual, = torch.autograd.grad(y.sum(), (x,))
+    torch.testing.assert_close(actual, expected)
+    assert len(calls) == 3 and point.stats['budget_skips'] == 1
+
+
+def test_inference_input_uses_on_demand_replay():
+    point = Prefetch('default', Budget(1024))
+    with torch.inference_mode():
+        extra = torch.randn(4)
+    x = torch.randn(4, requires_grad=True)
+    y = checkpoint(lambda v: (v + extra).sin(), x, use_reentrant=False,
+                   context_fn=lambda: point.contexts((x, extra)))
+    assert not point.prefetch()
+    y.sum().backward()
+    torch.testing.assert_close(x.grad, (x + extra).cos())
 
 
 def test_inference_has_no_prefetch_work():

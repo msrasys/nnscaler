@@ -203,3 +203,18 @@ def test_opaque_checkpoint_input_survives_queued_backward():
     drain_stream_holds(wait=True)
     gc.collect()
     assert reference() is None
+
+
+@requires_cuda
+def test_offloaded_checkpoint_input_is_released_before_replay():
+    from nnscaler.runtime.checkpoint_stream import run
+
+    x = torch.randn(256, device='cuda', requires_grad=True)
+    activation = x + 1
+    reference = weakref.ref(activation)
+    with torch.autograd.graph.save_on_cpu():
+        y = run(lambda a: a.sin(), activation, stream='offloaded_checkpoint')
+    del activation
+    assert reference() is None
+    y.sum().backward()
+    torch.testing.assert_close(x.grad, (x + 1).cos())

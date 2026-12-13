@@ -140,3 +140,23 @@ def test_opaque_input_owner_survives_backward_on_another_stream():
     gc.collect()
     assert reference() is None
     del garbage
+
+
+def test_publishing_a_persistent_leaf_does_not_accumulate_owner_hooks():
+    class Owner:
+        pass
+
+    weight = torch.nn.Parameter(torch.ones(8, device='cuda'))
+    references = []
+    for _ in range(3):
+        owner = Owner()
+        references.append(weakref.ref(owner))
+        with ModuleStreams() as streams:
+            streams.publish((weight.contiguous(), owner), stream='leaf_publication')
+            assert streams.stream('leaf_publication') in streams.streams
+            with pytest.raises(ValueError, match='distinct nonempty name'):
+                streams.publish((weight,), stream='default')
+        del owner
+    drain_stream_holds(wait=True)
+    assert not weight._backward_hooks
+    assert all(ref() is None for ref in references)

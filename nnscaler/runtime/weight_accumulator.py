@@ -31,9 +31,13 @@ def weight_backward_scopes():
     regions = []
     try:
         yield regions
+        for region in regions:
+            if not region.forward_closed:
+                region.close_forward()
     finally:
         for region in regions:
-            region.close_forward(failed=True)
+            if not region.forward_closed:
+                region.close_forward(failed=True)
 
 
 class _ParameterGrads(torch.autograd.Function):

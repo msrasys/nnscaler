@@ -206,6 +206,18 @@ def test_early_anchor_failure_releases_deferred_aliases_with_gc_disabled():
         if enabled:gc.enable()
 
 
+def test_successful_forward_scope_checks_an_unbound_fragment():
+    from nnscaler.runtime.weight_accumulator import weight_backward_scopes
+
+    with pytest.raises(RuntimeError, match='Every accumulator parameter must be bound'):
+        with weight_backward_scopes() as regions:
+            w = torch.nn.Parameter(torch.ones(4))
+            region = WeightGradientAccumulator('default', (w,), defer_until_backward=True)
+            regions.append(region)
+            region.after_backward(torch.ones(4, requires_grad=True))
+    assert not region.aliases
+
+
 class FragmentLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, binding, records, kind, delay):

@@ -193,8 +193,10 @@ class Prefetch(BackwardLaunchPoint):
             self.input_owner_ids = {id(value) for value in operands if not isinstance(value, torch.Tensor)}
         if isinstance(self.budget, int):
             self.budget = device_budget(self.device, self.budget)
-        if self.cuda and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError('Checkpoint prefetch requires eager execution')
+        if self.cuda:
+            with torch.cuda.device(self.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError('Checkpoint prefetch requires eager execution')
         return self.forward_context(inputs), Reusable(self.recompute_context)
 
     def record_ready(self):
@@ -301,7 +303,13 @@ class Prefetch(BackwardLaunchPoint):
         if self.cuda:
             self.forward_done = torch.cuda.Event()
             self.forward_done.record(self.forward_stream)
-        self.input_versions = tuple((weakref.ref(value), value._version) for value in tensors(inputs))
+        versioned = []
+        for value in tensors(inputs):
+            if torch.is_inference(value):
+                self.supported = False
+                break
+            versioned.append((weakref.ref(value), value._version))
+        self.input_versions = tuple(versioned)
 
     @staticmethod
     def graph_id():
@@ -412,9 +420,9 @@ class Prefetch(BackwardLaunchPoint):
                 if value.device == self.device and storage._cdata not in self.input_storage:
                     storages[storage._cdata] = storage.nbytes()
             actual_bytes = sum(storages.values())
-            if self.has_outer_hooks and actual_bytes > lease.size:
-                # A hook may unpack a view of a much larger allocation. Drop
-                # this speculative state; the ordinary checkpoint can replay it.
+            if actual_bytes > lease.size:
+                # The reconstructed views may own more storage than the forward
+                # estimates. Discard them and let the next unpack replay normally.
                 self.clear(frame, key)
                 lease.release(self.done)
                 self.lease = None

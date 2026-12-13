@@ -60,6 +60,35 @@ class AsyncModel(torch.nn.Module):
         return main + self.side(x)
 
 
+@register_op('n h -> ?, n h')
+def branch_with_metadata(x):
+    return x.shape[0], x.square()
+
+
+@replace_all_device_with('cpu', force=True)
+def test_backward_region_can_export_metadata(tmp_path):
+    class BranchWithMetadata(torch.nn.Module):
+        def forward(self, x):
+            return branch_with_metadata(x)
+
+    class Model(AsyncModel):
+        def forward(self, x):
+            main = submitted_sin(x)
+            n, branch = self.side(x)
+            return (main + branch) / n
+
+    model = Model()
+    model.side = BranchWithMetadata()
+    x = torch.randn(4, 8, requires_grad=True)
+    rule = ModuleStreamRule('side', stream='default', launch_after='*.submitted_sin', overlap_backward=True)
+    parallelize(model, {'x': x}, 'dp', ComputeConfig(1, 1, module_streams=(rule,)),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(Model, gen_savedir=tmp_path, rank=0), device='cpu')
+    expected, actual = model(x), generated(x)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual.sum(), x), torch.autograd.grad(expected.sum(), x))
+
+
 class AsyncNoGradModel(AsyncModel):
     def forward(self, x):
         with torch.no_grad():

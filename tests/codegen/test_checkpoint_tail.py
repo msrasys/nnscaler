@@ -140,7 +140,7 @@ def test_generated_tail_rebuild_preserves_values_and_gradients(monkeypatch, appl
 @pytest.mark.parametrize('invalid', ['extra_output', 'duplicate'])
 def test_falls_back_when_producer_value_escapes_its_declared_edge(monkeypatch, invalid):
     source = build(monkeypatch, lambda *args: True, **{invalid: True})
-    assert 'nnscaler.runtime.checkpoint_tail.' not in source and 'ckpt.checkpoint' in source
+    assert 'checkpoint_tail.rebuild' not in source and 'saved_state=False' in source
 
 
 @pytest.mark.parametrize(('limit', 'applicable'), [(1024, True), (1024, False), (0, True)])
@@ -209,7 +209,7 @@ def test_caller_rebuild_preserves_single_stream_execution_plan(monkeypatch):
     assert 'module_stream_parameters =' not in module
     assert 'import nnscaler.runtime.checkpoint_prefetch' not in module
     assert 'nnscaler.runtime.stream.ModuleStreams(' not in module
-    assert 'nnscaler.runtime.checkpoint_stream.contexts(' not in module
+    assert 'nnscaler.runtime.checkpoint_stream.run(' not in module
     assert 'track_stream=False' in schedule
 
 

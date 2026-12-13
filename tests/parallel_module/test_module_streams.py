@@ -436,7 +436,7 @@ def test_split_checkpoint_rejected(tmp_path):
 
 
 @replace_all_device_with('cpu', force=True)
-def test_whole_checkpoint_runs_on_selected_stream(tmp_path, monkeypatch):
+def test_whole_checkpoint_is_emitted_inside_selected_stream(tmp_path, monkeypatch):
     monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
     model = ForkModel()
     ref = copy.deepcopy(model)
@@ -452,6 +452,13 @@ def test_whole_checkpoint_runs_on_selected_stream(tmp_path, monkeypatch):
         load_module=False,
     )
     cls = _load_parallel_module_class(ForkModel, gen_savedir=tmp_path, instance_name=instance, rank=0)
+    tree = ast.parse(next(tmp_path.rglob('gencode0.py')).read_text())
+    fork, = (node for node in ast.walk(tree) if isinstance(node, ast.With)
+             and isinstance(node.items[0].context_expr, ast.Call)
+             and ast.unparse(node.items[0].context_expr.func) == '_module_streams.fork')
+    assert ast.literal_eval(fork.items[0].context_expr.args[1]) == rule.stream
+    assert any(isinstance(node, ast.Call) and ast.unparse(node.func) == 'ckpt.checkpoint'
+               for node in ast.walk(fork))
     generated = new_empty(cls, device='cpu', init_params=True)
     x = torch.randn(4, 8, requires_grad=True)
     y = generated(x)
@@ -547,7 +554,7 @@ def test_recompute_only_rule_keeps_forward_on_caller(tmp_path):
         load_module=False,
     )
     code = next(tmp_path.rglob('gencode0.py')).read_text()
-    assert 'checkpoint_stream.contexts(' in code
+    assert 'checkpoint_stream.run(' in code
     assert '_module_streams.fork(' not in code
     cls = _load_parallel_module_class(ForkModel, gen_savedir=tmp_path, instance_name='recompute_only', rank=0)
     generated = new_empty(cls, device='cpu', init_params=True)
@@ -601,7 +608,7 @@ def test_recompute_stream_with_dynamic_local_kwargs(tmp_path):
         load_module=False,
     )
     code = next(tmp_path.rglob('gencode0.py')).read_text()
-    assert 'checkpoint_stream.contexts(' in code
+    assert 'checkpoint_stream.run(' in code
     # Fresh traces may fold updates into a literal; the planner tests also
     # cover retained setitem chains from existing graph checkpoints.
     cls = _load_parallel_module_class(
@@ -939,7 +946,9 @@ def test_internal_stream_operator_scheduled_lifetimes(tmp_path, workers, checkpo
         codegen_workers=workers,
         instance_name=f'internal_stream_{workers}_{checkpointed}_{matched}',
     )
-    for path in tmp_path.rglob('gencode*.py'):
+    paths = list(tmp_path.rglob('gencode*.py'))
+    assert paths
+    for path in paths:
         code = path.read_text()
         assert f'use_multi_streams = {matched}' in code
         assert f'track_stream={matched}' in code

@@ -112,8 +112,7 @@ class _Recompute:
         stack = ExitStack()
         try:
             stack.enter_context(torch.cuda.stream(stream))
-            owners = stack.enter_context(input_stream_lifetime(self.state.inputs, True))
-            hold_owners_through_backward(owners, (caller, stream))
+            self.protect_inputs(stack, self.state.dependencies, caller, stream)
             stack.enter_context(torch.autograd.graph.saved_tensors_hooks(pack, original_unpack))
         except BaseException:
             stack.close()
@@ -121,6 +120,17 @@ class _Recompute:
         if not hasattr(self.local, 'entries'):
             self.local.entries = []
         self.local.entries.append((caller, stream, stack))
+
+    @staticmethod
+    def protect_inputs(stack, inputs, caller, stream):
+        owners = stack.enter_context(input_stream_lifetime(inputs, True))
+        if owners and torch._C._current_graph_task_id() >= 0:
+            hold_owners_through_backward(owners, (caller, stream))
+
+    def protect_restored(self, inputs):
+        if entries := getattr(self.local, 'entries', None):
+            caller, stream, stack = entries[-1]
+            self.protect_inputs(stack, inputs, caller, stream)
 
     def __exit__(self, *exc):
         caller, stream, stack = self.local.entries.pop()
@@ -134,8 +144,8 @@ class _Recompute:
 
 
 class _State:
-    def __init__(self, name, inputs, device):
-        self.name, self.inputs, self.device = name, inputs, device
+    def __init__(self, name, dependencies, device):
+        self.name, self.dependencies, self.device = name, dependencies, device
         self.has_outer_hooks = _saved_tensor_hooks() is not None
         self.ready = None
         self.forward_stream = None
@@ -143,8 +153,11 @@ class _State:
         self.cleanup_tasks = set()
 
     def replayed(self, gid, done, caller):
+        if gid < 0:
+            # A debug unpack replays anew on its invoking stream. __exit__ has joined it.
+            return
         self.replays[gid] = (done, caller, {caller.cuda_stream})
-        if gid >= 0 and gid not in self.cleanup_tasks:
+        if gid not in self.cleanup_tasks:
             self.cleanup_tasks.add(gid)
 
             def cleanup():
@@ -154,6 +167,8 @@ class _State:
             queue_backward_cleanup(cleanup)
 
     def consume(self, tensor, gid):
+        if gid < 0:
+            return
         done, first, joined = self.replays[gid]
         caller = torch.cuda.current_stream(tensor.device)
         if caller.cuda_stream not in joined:
@@ -170,6 +185,10 @@ def contexts(name, inputs, *, backward_ready=None):
     if backward_ready is not None:
         raise ValueError("Checkpoint readiness on a named stream was retired. Use caller-stream "
                          "backward checkpoint prefetch and regenerate the package.")
+    return _contexts(name, inputs, inputs)
+
+
+def _contexts(name, inputs, dependencies):
     devices = {tensor.device for tensor in _tensors(inputs) if tensor.device.type == 'cuda'}
     if not devices:
         return nullcontext(), nullcontext()
@@ -179,5 +198,24 @@ def contexts(name, inputs, *, backward_ready=None):
     with torch.cuda.device(device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError('Checkpoint stream contexts do not support CUDA graph capture')
-    state = _State(name, inputs, device)
+    state = _State(name, dependencies, device)
     return _Forward(state), _Recompute(state)
+
+
+def run(function, *args, stream, parameters=(), saved_state=False):
+    """Keep weights available and protect checkpoint inputs when autograd restores them."""
+    forward, replay = _contexts(stream, (*args, *parameters), parameters)
+
+    def invoke(*restored, **kwargs):
+        if isinstance(replay, _Recompute):
+            replay.protect_restored(restored)
+        return function(*restored, **kwargs)
+
+    def context_fn():
+        return forward, replay
+
+    if saved_state:
+        from .checkpoint_tail import run as rebuild
+        return rebuild(invoke, *args, context_fn=context_fn)
+    from torch.utils.checkpoint import checkpoint
+    return checkpoint(invoke, *args, use_reentrant=False, context_fn=context_fn)
