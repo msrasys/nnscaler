@@ -203,6 +203,11 @@ def pas_hybrid(graph: IRGraph, cfg: 'ComputeConfig'):
 
     auto_multiref(graph)
     fnodes = graph.select(ntype=IRFwOperation)
+    if len(fnodes) < nstages:
+        raise ValueError(
+            f"Number of forward operations ({len(fnodes)}) is smaller than pipeline_nstages ({nstages}); "
+            f"cannot partition into {nstages} non-empty pipeline stages."
+        )
     stages = mitr.divide(nstages, fnodes)
     stages = [list(s) for s in stages]
     for idx, stage in enumerate(stages):

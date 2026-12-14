@@ -664,6 +664,26 @@
     - Changing `{'x': torch.randn(16, 8)}` under `reuse='match'` silently reused `(4, 8)` static artifacts.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #24 (`SCW-5.3`): `pas_pp` / `pas_hybrid` Crashes with `IndexError` When `nstages > len(forward_ops)`, and `ComputeConfig` Divides by `zero_ngroups=0` Before Validation
+- **SCW Domain & Violated Invariant**: `SCW-5` (*Policy & Config Validation*: invalid stage counts or `zero_ngroups <= 0` must raise clear `ValueError`s rather than `IndexError` / `ZeroDivisionError`).
+- **Affected Locations**: [nnscaler/nnscaler/policies.py](nnscaler/nnscaler/policies.py#L209), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L308)
+- **Description**:
+  1. `pas_hybrid` splits `ops` into `nstages` chunks via `divide(ops, nstages)` and indexes `s[0]` on each chunk; when `len(ops) < nstages`, trailing chunks are empty `[]`, raising `IndexError: list index out of range`.
+  2. `ComputeConfig.__post_init__` evaluates `(self.runtime_ngpus // self.plan_ngpus) % self.zero_ngroups != 0` at line 308 *before* checking `if self.zero_ngroups <= 0:` at line 318, raising `ZeroDivisionError` when `zero_ngroups=0`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  from nnscaler import ComputeConfig
+  ComputeConfig(1, 1, use_zero=1, zero_ngroups=0)
+  "
+  ```
+  and calling `parallelize` with `pas_policy='pp'` and `pipeline_nstages=4` on a 1-op `nn.Linear(8, 8, bias=False)` model.
+  - **Observed Failures**: `ZeroDivisionError: integer division or modulo by zero` and `IndexError: list index out of range`.
+- **Status**: Fixed & Verified
+
+
 
 
 
