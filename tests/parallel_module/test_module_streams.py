@@ -986,6 +986,59 @@ def test_noncontiguous_selected_operators_cannot_cross_view_mutation(tmp_path):
 
 
 @replace_all_device_with('cpu', force=True)
+def test_generated_schedule_preserves_feature_dropout_rng(tmp_path, monkeypatch):
+    class FeatureDropout(torch.nn.Module):
+        def __init__(self, p):
+            super().__init__()
+            self.p = p
+
+        def forward(self, x):
+            return torch.feature_dropout(x, self.p, True)
+
+    class Branches(torch.nn.Module):
+        def __init__(self, p):
+            super().__init__()
+            self.first = FeatureDropout(.5)
+            self.second = FeatureDropout(p)
+
+        def forward(self, x):
+            a = self.first(x)
+            marker = torch.sin(x)
+            b = self.second(x)
+            return 2 * a + b + marker
+
+    x = torch.randn(16, 12, 8)
+
+    def generate(model, anchor, instance):
+        rule = ModuleStreamRule('second', launch_before=anchor)
+        kwargs = dict(gen_savedir=tmp_path, instance_name=instance)
+        parallelize(model, {'x': x}, 'dp', ComputeConfig(1, 1, module_streams=(rule,)),
+                    load_module=False, **kwargs)
+        return new_empty(_load_parallel_module_class(Branches, rank=0, **kwargs), device='cpu')
+
+    # Reject both moving a draw and crossing one with a deterministic branch.
+    for p, message in ((.5, 'includes a mutation'), (0., 'cannot move a module across')):
+        with pytest.raises(RuntimeError, match='Code generation failed') as exc:
+            generate(Branches(p), 'torch.feature_dropout', f'blocked_{int(p * 10)}')
+        assert message in str(exc.value.__cause__)
+        assert 'torch.feature_dropout' in str(exc.value.__cause__)
+
+    monkeypatch.setattr('nnscaler.runtime.stream.ModuleStreams', SerialStreams)
+    model = Branches(0.)
+    generated = generate(model, 'torch.sin', 'after_draw')
+
+    def forward_backward(module):
+        sample = x.detach().clone().requires_grad_()
+        torch.default_generator.manual_seed(2026)
+        output = module(sample)
+        output.sum().backward()
+        return output, sample.grad, torch.get_rng_state()
+
+    with torch.random.fork_rng(devices=[]):
+        torch.testing.assert_close(forward_backward(generated), forward_backward(model), rtol=0, atol=0)
+
+
+@replace_all_device_with('cpu', force=True)
 def test_named_reader_joins_before_caller_mutates_input_alias(tmp_path):
     class Side(torch.nn.Module):
         def forward(self, x):

@@ -89,9 +89,51 @@ def test_attention_replay_requires_deterministic_dropout(dropout, allowed):
 @pytest.mark.parametrize('name', ['dropout1d', 'dropout2d', 'dropout3d', 'alpha_dropout',
                                   'feature_alpha_dropout', 'rrelu', 'gumbel_softmax'])
 def test_random_functions_cannot_be_reordered(name):
-    node = operation(f'torch.nn.functional.{name}', [], IRObject('out'))
+    node = operation(f'torch.nn.functional.{name}', [IRObject('x')], IRObject('out'))
+    if name != 'gumbel_softmax':
+        node.kwargs['training'] = True
     with pytest.raises(ValueError, match='pure operations'):
         checkpoint_stream([node], [RULE])
+
+
+@pytest.mark.parametrize('signature,args,kwargs,movable', [
+    ('torch.feature_dropout', [None, .5, True], {}, False),
+    ('torch.feature_dropout', [], dict(p=.5, train=False), True),
+    ('torch.nn.functional.dropout1d', [None, .5, False, True], {}, False),
+    ('torch.ops.aten.feature_dropout.default', [], dict(p=0., train=True), True),
+    ('torch.ops.aten.native_dropout.default', [None, 0., True], {}, False),
+    ('torch.ops.aten._standard_gamma.default', [], {}, False),
+    ('torch.ops.custom.rand', [], {}, True),
+    ('my_module.feature_dropout', [], {}, True),
+    ('nnscaler.runtime.function.randn', [], {}, False),
+    ('torch.nn.functional.multi_head_attention_forward', [None] * 10 + [.5], {}, False),
+    ('torch.nn.functional.multi_head_attention_forward', [None] * 10 + [.5, None, None, False], {}, True),
+    ('torch.nn.functional.multi_head_attention_forward', [], dict(dropout_p=0., training=IRObject('training')), True),
+    ('torch.nn.functional.multi_head_attention_forward', [], dict(dropout_p=.5, training=IRObject('training', value=False)), False),
+])
+def test_stream_rng_effects(signature, args, kwargs, movable):
+    node = operation(signature, args, IRObject('out'))
+    node.kwargs.update(kwargs)
+    if movable:
+        assert checkpoint_stream([node], [RULE]) == 'recompute'
+    else:
+        with pytest.raises(ValueError, match='pure operations'):
+            checkpoint_stream([node], [RULE])
+
+
+@pytest.mark.parametrize('name', ['fractional_max_pool2d', 'fractional_max_pool3d_with_indices'])
+def test_fractional_pooling_is_movable_only_with_explicit_samples(name):
+    out = IRObject('out')
+    samples = IRFullTensor((1, 2, 3), dtype=torch.float32)
+    node = operation(f'torch.nn.functional.{name}', [out, 2], out)
+    for unknown in (None, IRObject('optional_samples', value=None, is_constant=False)):
+        node.kwargs['_random_samples'] = unknown
+        with pytest.raises(ValueError, match='pure operations'):
+            checkpoint_stream([node], [RULE])
+    node.kwargs['_random_samples'] = samples
+    assert checkpoint_stream([node], [RULE]) == 'recompute'
+    positional = operation(node.signature, [out, 2, None, .5, False, samples], out)
+    assert checkpoint_stream([positional], [RULE]) == 'recompute'
 
 
 def test_positional_attention_dropout_and_output_writes():

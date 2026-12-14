@@ -11,7 +11,10 @@ pipeline stages, collectives and checkpoint boundaries retain their order.
 from collections import defaultdict
 from dataclasses import InitVar, dataclass, field
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from typing import Optional, Union
+
+import torch
 
 from nnscaler.graph.tracer.torch_fx_patcher import side_effectful_inplace_ops, torch_random_functions
 from nnscaler.ir.operator import IRFwOperation
@@ -28,10 +31,10 @@ from nnscaler.ir.adapter.prim import (
 )
 
 
-_RANDOM_OP_NAMES = {op.__name__ for op in torch_random_functions} | {
-    'dropout', 'dropout1d', 'dropout2d', 'dropout3d', 'alpha_dropout', 'feature_alpha_dropout',
-    'rrelu', 'gumbel_softmax',
+_DROPOUT_NAMES = {
+    'dropout', 'dropout1d', 'dropout2d', 'dropout3d', 'feature_dropout', 'alpha_dropout', 'feature_alpha_dropout',
 }
+_RANDOM_OP_NAMES = {op.__name__ for op in torch_random_functions} | {'rrelu', 'gumbel_softmax'}
 _INPLACE_OPERATOR_NAMES = {f'{op.__module__}.{op.__name__}' for op in side_effectful_inplace_ops}
 
 
@@ -54,7 +57,7 @@ class ModuleStreamRule:
     weight_backward_only: bool = False
     accumulate_weight_grads: InitVar[bool] = False  # Constructor compatibility for earlier dW rules.
     recompute_saved_state: bool = False
-    _codegen_version: int = field(default_factory=lambda: 48, init=False, repr=False)
+    _codegen_version: int = field(default_factory=lambda: 49, init=False, repr=False)
 
     def __post_init__(self, accumulate_weight_grads):
         for name in ('module', 'stream'):
@@ -183,22 +186,67 @@ class ModuleStreamRegion:
     rule: Optional[ModuleStreamRule] = None
 
 
+def _op_name(signature):
+    # Explicit ATen calls may end in an overload name, e.g. aten.dropout.default.
+    if signature.startswith('torch.ops.aten.'):
+        return signature.split('.', 4)[3]
+    return signature.rsplit('.', 1)[-1]
+
+
+@lru_cache(None)
+def _has_seeded_overload(name):
+    packet = getattr(torch.ops.aten, name, None)
+    return hasattr(packet, 'overloads') and any(
+        torch.Tag.nondeterministic_seeded in getattr(packet, overload).tags for overload in packet.overloads()
+    )
+
+
+def _argument(node, key, index, default=None):
+    return node.kwargs.get(key, node.input(index) if len(node.inputs()) > index else default)
+
+
+def _zero_probability(value):
+    return type(value) in (int, float, bool) and value == 0
+
+
 def _unsafe(node):
     if not isinstance(node, IRFwOperation):
         return True
-    name = node.signature.rsplit('.', 1)[-1]
     if _may_write(node):
         return True
+    namespace = node.signature.rpartition('.')[0]
+    if (namespace not in ('torch', 'torch.Tensor', 'torch.nn.functional', 'torch._C._nn', 'torch._C._VariableFunctions')
+            and not node.signature.startswith('torch.ops.aten.')):
+        return node.signature in ('nnscaler.runtime.function.rand', 'nnscaler.runtime.function.randn',
+                                  'nnscaler.runtime.function.nndropout')
+    name = _op_name(node.signature)
+    if name in _DROPOUT_NAMES:
+        # Functional wrappers use 'training'; torch/ATen use 'train'.
+        default_training = node.signature not in (
+            'torch.nn.functional.alpha_dropout', 'torch.nn.functional.feature_alpha_dropout',
+        )
+        training = _argument(node, 'training', 2, default_training)
+        return node.kwargs.get('train', training) is not False and not _zero_probability(_argument(node, 'p', 1))
     if name == 'scaled_dot_product_attention':
         # SDPA draws dropout masks even in eval mode. Only a known zero is pure.
-        dropout = node.kwargs.get('dropout_p', node.input(4) if len(node.inputs()) > 4 else 0.0)
-        return type(dropout) not in (int, float, bool) or dropout != 0
-    return name in _RANDOM_OP_NAMES
+        return not _zero_probability(_argument(node, 'dropout_p', 4, 0.0))
+    if node.signature == 'torch.nn.functional.multi_head_attention_forward':
+        return _argument(node, 'training', 13, True) is not False and not _zero_probability(
+            _argument(node, 'dropout_p', 10)
+        )
+    if (node.signature.startswith('torch.nn.functional.')
+            and name.lstrip('_').startswith(('fractional_max_pool2d', 'fractional_max_pool3d'))):
+        # The functional wrapper generates samples unless an actual tensor is supplied.
+        return not isinstance(_argument(node, '_random_samples', 5), (IRTensor, torch.Tensor))
+    return name in _RANDOM_OP_NAMES or _has_seeded_overload(name)
 
 
 def _may_write(node):
-    name = node.signature.rsplit('.', 1)[-1]
-    return (node.kwargs.get('inplace', False) or node.kwargs.get('out') is not None
+    name = _op_name(node.signature)
+    inplace = node.kwargs.get('inplace', False)
+    if node.signature.startswith('torch.nn.functional.') and name in _DROPOUT_NAMES:
+        inplace = _argument(node, 'inplace', 3, False)
+    return (inplace or node.kwargs.get('out') is not None
             or node.signature in _INPLACE_OPERATOR_NAMES or (name.endswith('_') and not name.startswith('__'))
             or name in ('__setitem__', 'setitem', 'batch_norm'))
 
@@ -301,8 +349,10 @@ def plan_module_streams(nodes, outputs, rules):
             original_branch = set(branch)
             if any(n in selected for n in branch):
                 raise ValueError(f'Overlapping module stream rules for {path}')
-            if any(_unsafe(n) for n in branch):
-                raise ValueError(f'Module stream rule for {path} includes a mutation or unsupported operation')
+            unsafe = next((n for n in branch if _unsafe(n)), None)
+            if unsafe is not None:
+                raise ValueError(f'Module stream rule for {path} includes a mutation or unsupported operation: '
+                                 f'{unsafe.signature}')
             # Materialization inserts local layout adapters with no module
             # stack. Include those used exclusively by this branch; otherwise
             # a reshape can move while its slice remains at the old location.
