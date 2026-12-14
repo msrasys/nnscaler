@@ -89,7 +89,7 @@ import enum
 import re
 import string
 import logging
-from itertools import dropwhile
+from itertools import chain, count, dropwhile
 
 from nnscaler.ir.cten import IRTensor, IRObject, ValueTrack
 from nnscaler.ir.operator import IRFwOperation
@@ -374,6 +374,13 @@ class ShapeAnno:
         return no_grad_reduce_ids
 
     @staticmethod
+    def default_ident_iterator():
+        return chain(
+            string.ascii_lowercase,
+            (f'{ch}{idx}' for idx in count() for ch in string.ascii_lowercase),
+        )
+
+    @staticmethod
     def create_shape_str(shape: Tuple[int], reduction: str = '', iterator: Optional[Iterable] = None) -> List[str]:
         """
         Create dimension string annotation given the shape and identity iterator
@@ -381,12 +388,14 @@ class ShapeAnno:
 
         @param shape List[int]: tensor shape
         @param reduction (str): reduction type must be in '', '+' or '^'
-        @param iterator Optional[Iterable]: identity iterators. If None, use string.ascii_lowercase
+        @param iterator Optional[Iterable]: identity iterators. If None, use unbounded lowercase identifiers
 
         @return strs List[str]: each element in strs represents a dimension
         """
         if iterator is None:
-            iterator = iter(string.ascii_lowercase)
+            iterator = ShapeAnno.default_ident_iterator()
+        else:
+            iterator = iter(iterator)
         return [next(iterator) + reduction for _ in range(len(shape))]
 
 

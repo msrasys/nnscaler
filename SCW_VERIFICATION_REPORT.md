@@ -192,6 +192,33 @@
   - **Observed Failure**: `AssertionError: broadcast of matmul (bmm) is not supported` (and `RuntimeError: the exist identifier a value 2 is not equal to the new value 1` for `scaled_dot_product_attention`).
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #7 (`SCW-1.7`): `ShapeAnno.create_shape_str` Crashes with `StopIteration` Beyond 26 Dimension Identifiers
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Annotation Generator Totality*: `ShapeAnno.create_shape_str` must generate unlimited valid Python identifiers without exhausting a 26-char iterator).
+- **Affected Location**: [nnscaler/nnscaler/graph/function/dimops.py](nnscaler/nnscaler/graph/function/dimops.py#L390)
+- **Description**: `ShapeAnno.create_shape_str` defaults to `iter(string.ascii_lowercase)` (only 26 identifiers). Ops such as `Gather` share a single iterator across `input` and `index`, crashing with `StopIteration` on 14-D tensors (`14 + 14 = 28 > 26`), and unary ops crash on >26-D tensors.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class G14(nn.Module):
+      def __init__(self): super().__init__(); self.p = nn.Parameter(torch.ones(1))
+      def forward(self, x, idx): return torch.gather(x * self.p, 0, idx)
+
+  s = (2,) * 14
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(G14(), {'x': torch.randn(*s), 'idx': torch.zeros(*s, dtype=torch.long)}, 'dp',
+                  ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `StopIteration` in `ShapeAnno.create_shape_str`.
+- **Status**: Fixed & Verified
+
+
 
 
 

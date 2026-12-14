@@ -396,7 +396,7 @@ def CubeEinSum(*operands, equation=None, signature = None):
             if any(n < 0 for n in ell_ndims):
                 raise ValueError(f"Einsum ellipsis rank mismatch for {equation_val!r} with operands {operands}")
             max_ell = max(ell_ndims, default=0)
-            gen = (ident for ident in iter(string.ascii_lowercase) if ident not in used_idents)
+            gen = (ident for ident in ShapeAnno.default_ident_iterator() if ident not in used_idents)
             ell_labels = [next(gen) for _ in range(max_ell)]
 
             ell_slots: List[Optional[Tuple[int, int]]] = []
@@ -586,7 +586,7 @@ def Matmul(input, other, *, out=None, signature=None):
     signature = 'torch.matmul'
     assert out is None
     if len(input.shape) >= 2 and len(other.shape) >= 2 and (len(input.shape) > 2 or len(other.shape) > 2):
-        gener = iter(string.ascii_lowercase)
+        gener = ShapeAnno.default_ident_iterator()
         m_id, k_id, n_id = next(gener), next(gener), next(gener)
         (b_lhs, b_rhs), b_out = _broadcast_prefix_dims(
             [input, other], [len(input.shape) - 2, len(other.shape) - 2], gener
@@ -4780,7 +4780,7 @@ def ScaledDotProductAttention(query, key, value, attn_mask=None, dropout_p=0.0,
     signature = 'torch.nn.functional.scaled_dot_product_attention'
     if not isinstance(query, IRTensor) or not isinstance(key, IRTensor) or not isinstance(value, IRTensor):
         raise ValueError(f'query: {query}, key: {key}, value: {value} should be IRTensor, something went wrong.')
-    gener = iter(string.ascii_lowercase)
+    gener = ShapeAnno.default_ident_iterator()
     enable_gqa = kwargs.get('enable_gqa', False)
     is_gqa = bool(_unwrap_value(enable_gqa)) or (isinstance(enable_gqa, IRObject) and not enable_gqa.is_constant)
     if (
@@ -5452,7 +5452,7 @@ def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, s
     for i, (dim_input, dim_index) in enumerate(zip(input.shape, index.shape)):
         if i != dim_value and dim_index > dim_input:
             raise ValueError(f"Index size {dim_index} at dimension {i} exceeds input size {dim_input} at the same dimension.")
-    gener = iter(string.ascii_lowercase)
+    gener = ShapeAnno.default_ident_iterator()
     input_anno = ShapeAnno.create_shape_str(input.shape, iterator=gener)
     index_anno = ShapeAnno.create_shape_str(index.shape, iterator=gener)
     for i, (dim_input, dim_index) in enumerate(zip(input.shape, index.shape)):
