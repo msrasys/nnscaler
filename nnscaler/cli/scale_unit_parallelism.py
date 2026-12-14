@@ -68,6 +68,7 @@ import torch
 import torch.distributed as dist
 
 import nnscaler
+from nnscaler.graph.parser.register import SymDim
 from nnscaler.runtime.adapter.collectives import all_gather, chunk
 
 
@@ -229,6 +230,8 @@ class _DpScaleUnitAllGather(torch.autograd.Function):
 
 
 def _scale_dim_shape(x, dim: int, factor: int, divide: bool):
+    if isinstance(dim, SymDim) and not dim.is_constant:
+        return None
     target = int(dim) % x.ndim
     return tuple(
         (s // factor if divide else s * factor) if i == target else s

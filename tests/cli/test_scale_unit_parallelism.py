@@ -124,3 +124,36 @@ def test_scale_unit_ops_shape_fn(tmp_path):
     assert ep_c.dim_tracks[1].sym_expr == ('floordiv', f'#{s_id}', 2)
     assert ep_g.dim_tracks[1].sym_expr == ('mul', ('floordiv', f'#{s_id}', 2), 2)
 
+    # Constant IRObject dim (constant_folding=False) is wrapped as a constant SymDim and still resolves.
+    class ConstObjDimMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, d: torch.Tensor):
+            return scale_unit_parallelism.dp_scale_unit_chunk(x, 2, 2, dim=d.size(0))
+
+    with replace_all_device_with('cpu'):
+        g_const = convert_model(
+            ConstObjDimMod(),
+            {'x': mark_dynamic(torch.randn(2, 8, 16), [1]), 'd': torch.randn(1)},
+            attr_savedir=str(tmp_path),
+            constant_folding=False,
+        )
+    out_const = g_const.outputs()[0]
+    x_const = g_const.inputs()[0]
+    assert out_const.dim_tracks[0] is x_const.dim_tracks[0] and out_const.dim_tracks[0].is_constant
+    assert out_const.dim_tracks[2] is x_const.dim_tracks[2] and out_const.dim_tracks[2].is_constant
+    assert out_const.dim_tracks[1].sym_expr == ('floordiv', f'#{x_const.dim_tracks[1].value_id}', 4)
+
+    # Dynamic dim falls back to the '? -> ?' annotation instead of failing in shape_fn.
+    class DynDimMod(torch.nn.Module):
+        def forward(self, x: torch.Tensor, dim: int):
+            return scale_unit_parallelism.dp_scale_unit_chunk(x, 2, 2, dim=dim)
+
+    with replace_all_device_with('cpu'):
+        g_dyn = convert_model(
+            DynDimMod(),
+            {'x': torch.randn(2, 8, 16), 'dim': 1},
+            attr_savedir=str(tmp_path),
+            constant_folding=False,
+        )
+    out_dyn = g_dyn.outputs()[0]
+    assert all(not dt.is_constant for dt in out_dyn.dim_tracks)
+
