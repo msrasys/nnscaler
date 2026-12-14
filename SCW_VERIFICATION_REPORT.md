@@ -449,6 +449,28 @@
   - **Observed Failures**: `IndexError: list index out of range` and `AssertionError` in `prepare_for_grad_clip`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #16 (`SCW-3.4`): `HybridOptimizer` Crashes When a Pipeline Stage Has Parameters in Only a Subset of Configured `param_groups`, and `MixedPrecisionF16OptimizerMixin` Rejects Multiple `param_groups`
+- **SCW Domain & Violated Invariant**: `SCW-3` (*Distributed Optimizer Composability*: `HybridOptimizer` and `MixedPrecisionAdam`/`AdamW` must support multi-group weight-decay/LR configurations across pipeline stages where individual stages hold subsets of parameter groups).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/hybrid_optimizer.py](nnscaler/nnscaler/runtime/hybrid_optimizer.py#L197), [nnscaler/nnscaler/runtime/f16_optimizer.py](nnscaler/nnscaler/runtime/f16_optimizer.py#L207)
+- **Description**: In `HybridOptimizer.__init__`, if a rank only has local parameters mapped to 1 of 2 configured `param_groups` of a sub-optimizer (e.g., stage 0 has `Linear` weights in group 0 and stage 1 has `Linear` weights in group 1), `len(pg_2_params) == 1` triggers `if len(sub_opt_config.param_groups) > 1: raise ValueError("Expected at most 1 param group, got 2")`. Furthermore, `MixedPrecisionF16OptimizerMixin._unfold_params` raises `ValueError("MixedPrecisionF16OptimizerMixin only supports one param group")` when passed multiple parameter groups.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch, torch.nn as nn
+  from nnscaler.runtime.hybrid_optimizer import HybridOptimizer
+  from nnscaler.runtime.f16_optimizer import MixedPrecisionAdamW
+  p0 = nn.Parameter(torch.randn(4, device='cuda', dtype=torch.float16))
+  p1 = nn.Parameter(torch.randn(4, device='cuda', dtype=torch.float16))
+  MixedPrecisionAdamW([{'params': [p0], 'weight_decay': 0.0}, {'params': [p1], 'weight_decay': 0.1}], lr=1e-2)
+  HybridOptimizer([p0], {p0: (0, 0)}, config={'optimizers': [{'type': torch.optim.AdamW, 'options': {'lr': 1e-2}, 'param_groups': [{'weight_decay': 0.0}, {'weight_decay': 0.1}]}]})
+  "
+  ```
+  - **Observed Failures**: `ValueError: MixedPrecisionF16OptimizerMixin only supports one param group` and `ValueError: Expected at most 1 param group, got 2`.
+- **Status**: Fixed & Verified
+
+
 
 
 

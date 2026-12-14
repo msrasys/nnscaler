@@ -184,24 +184,27 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
 
         for idx, opt_config in enumerate(config.optimizers):
             param_groups = opt_param_groups[idx]
-            if len(param_groups) > 1:
-                if len(param_groups) != len(opt_config.param_groups):
-                    raise ValueError(f"Expected {len(opt_config.param_groups)} param groups, got {len(param_groups)}")
-                # param group indices must be consecutive.
-                if max(param_groups.keys()) != len(opt_config.param_groups) - 1:
-                    raise ValueError(f"Param group indices must be consecutive. We have {len(opt_config.param_groups)} groups, got max group id {max(param_groups.keys())}")
-                for param_group_idx, param_group in param_groups.items():
-                    param_group.update(opt_config.param_groups[param_group_idx].options)
-            elif len(param_groups) == 1:
-                if len(opt_config.param_groups) > 1:
-                    raise ValueError(f"Expected at most 1 param group, got {len(opt_config.param_groups)}")
-                if opt_config.param_groups:
-                    param_groups[0].update(opt_config.param_groups[0].options)
+            num_cfg_groups = len(opt_config.param_groups)
+            if num_cfg_groups > 0:
+                invalid_keys = [k for k in param_groups.keys() if k < 0 or k >= num_cfg_groups]
+                if invalid_keys:
+                    raise ValueError(
+                        f"Param group indices {invalid_keys} out of range for optimizer {idx} "
+                        f"with {num_cfg_groups} configured param groups."
+                    )
+                built_groups = []
+                for pg_idx, pg_cfg in enumerate(opt_config.param_groups):
+                    group_dict = dict(param_groups.get(pg_idx, {'params': []}))
+                    group_dict.update(pg_cfg.options)
+                    built_groups.append(group_dict)
             else:
-                param_groups[0] = {'params': []}
-                if opt_config.param_groups:
-                    param_groups[0].update(opt_config.param_groups[0].options)
-            optimizer = opt_config.type(param_groups.values(), **opt_config.options)
+                if len(param_groups) > 1 or (param_groups and 0 not in param_groups):
+                    raise ValueError(
+                        f"Optimizer {idx} has no param_groups configured, so only group index 0 is allowed, "
+                        f"got {list(param_groups.keys())}"
+                    )
+                built_groups = [dict(param_groups.get(0, {'params': []}))]
+            optimizer = opt_config.type(built_groups, **opt_config.options)
             self.optimizers.append(optimizer)
 
         # map from param global index to (optimizer_idx, param_idx)

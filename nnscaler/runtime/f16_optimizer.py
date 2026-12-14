@@ -125,9 +125,6 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
             logger.warning('fp32_params not found in state_dict, will sync from fp16 params to fp32 params')
             self._sync_fp16_params_to_fp32()
 
-        if len(self.param_groups) != 1:
-            raise RuntimeError('only support one param group')
-
         super().load_state_dict(state_dict)
         self._fp32_params_loaded = True
 
@@ -199,40 +196,43 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
             self._sync_fp16_params_to_fp32()
             self._fp32_params_loaded = True
 
-    def _unfold_params(self, params) -> tuple[list[torch.nn.Parameter], dict]:
+    def _build_fp32_groups(self, params) -> tuple[list[torch.nn.Parameter], list[torch.nn.Parameter], list[dict]]:
         params = list(params)
         if not params:
             raise ValueError("optimizer got an empty parameter list")
 
         if isinstance(params[0], dict):
-            if len(params) > 1:
-                raise ValueError("MixedPrecisionF16OptimizerMixin only supports one param group")
-            unfolded_params = list(params[0]['params'])
-            unfolded_kwargs = {k: v for k, v in params[0].items() if k != 'params'}
+            f16_params: list[torch.nn.Parameter] = []
+            fp32_params: list[torch.nn.Parameter] = []
+            fp32_groups: list[dict] = []
+            for group in params:
+                group_f16 = list(group['params'])
+                group_fp32 = self.build_fp32_params(group_f16)
+                f16_params.extend(group_f16)
+                fp32_params.extend(group_fp32)
+                fp32_groups.append({
+                    **{k: v for k, v in group.items() if k != 'params'},
+                    'params': group_fp32,
+                })
+            return f16_params, fp32_params, fp32_groups
         else:
             if not all(isinstance(p, torch.nn.Parameter) for p in params):
                 raise ValueError("optimizer params should be either a list of Parameters or a dict with 'params' key")
-            unfolded_params = params
-            unfolded_kwargs = {}
-
-        return unfolded_params, unfolded_kwargs
+            f16_params = params
+            fp32_params = self.build_fp32_params(f16_params)
+            opt_groups = fp32_params if fp32_params else [{'params': []}]
+            return f16_params, fp32_params, opt_groups
 
 
 class MixedPrecisionAdam(MixedPrecisionF16OptimizerMixin, torch.optim.Adam):
     def __init__(self, params, **kwargs):
-        self.f16_params, unfolded_kwargs = self._unfold_params(params)
-        self.fp32_params = self.build_fp32_params(self.f16_params)
-        kwargs = {**unfolded_kwargs, **kwargs}
-        opt_params = self.fp32_params if self.fp32_params else [{'params': []}]
+        self.f16_params, self.fp32_params, opt_params = self._build_fp32_groups(params)
         super().__init__(opt_params, **kwargs)
 
 
 class MixedPrecisionAdamW(MixedPrecisionF16OptimizerMixin, torch.optim.AdamW):
     def __init__(self, params, **kwargs):
-        self.f16_params, unfolded_kwargs = self._unfold_params(params)
-        self.fp32_params = self.build_fp32_params(self.f16_params)
-        kwargs = {**unfolded_kwargs, **kwargs}
-        opt_params = self.fp32_params if self.fp32_params else [{'params': []}]
+        self.f16_params, self.fp32_params, opt_params = self._build_fp32_groups(params)
         super().__init__(opt_params, **kwargs)
 
 
