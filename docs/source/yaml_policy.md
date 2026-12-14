@@ -10,11 +10,22 @@ so it supports everything an `OpPlan` policy supports and needs no profiling.
 
 ## Usage
 
-Use the predefined policy `'yaml'` and give the policy file (or an inline dict) in `pas_config['spec']`:
+Pass a `.yaml` / `.yml` policy file directly as `pas_policy` (or use `pas_policy='yaml'` with `pas_config['spec']` for either a file path or an inline dict):
 
 ```python
 from nnscaler.parallel import ComputeConfig, parallelize
 
+# Direct YAML file path:
+parallelize(
+    model, dummy_inputs, 'policy.yaml',
+    ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
+        'pipeline_size': 2,
+        'pipeline_nmicros': 4,
+        'pipeline_scheduler': '1f1b_interleaved',
+    }),
+)
+
+# Or predefined 'yaml' policy with pas_config['spec'] (path or inline dict):
 parallelize(
     model, dummy_inputs, 'yaml',
     ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
@@ -26,13 +37,11 @@ parallelize(
 )
 ```
 
-The same works in a CLI trainer config — `pas_config.spec` accepts either a file path or an inline dict:
+The same works in a CLI trainer config — pass a `.yaml` / `.yml` file directly to `pas_policy` (also via `--pas_policy policy.yaml`),
+or use `pas_policy: yaml` with `pas_config.spec` for an inline dict:
 
 ```yaml
-pas_policy: yaml
-compute_config:
-  pas_config:
-    spec: policy.yaml
+pas_policy: policy.yaml
 ```
 
 ```yaml

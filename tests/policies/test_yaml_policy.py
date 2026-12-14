@@ -796,5 +796,54 @@ compute_config:
     assert ta_inline.resolved_pas_policy == 'yaml'
     assert isinstance(ta_inline.compute_config.pas_config['spec'], dict)
 
+    # Case 3: direct .yaml file path in pas_policy (resolved to 'yaml' + expanded spec in MixedModule).
+    from nnscaler.cli.mixed_module import ModuleParallelizeConfigAdapter
+
+    direct_yaml = cfg_dir / 'train_direct.yaml'
+    direct_yaml.write_text(
+        f"""
+model:
+  type: tests.policies.test_yaml_policy._SingleOpRegionModel
+optimizer:
+  type: torch.optim.SGD
+  args: {{lr: 0.01}}
+dataset:
+  type: torch.utils.data.TensorDataset
+pas_policy: {policy_file}
+max_epochs: 1
+compute_config:
+  plan_ngpus: 1
+  runtime_ngpus: 1
+  use_end2end: true
+""",
+        encoding='utf-8',
+    )
+    ta_direct = TrainerArgs.from_yaml(str(direct_yaml))
+    assert ta_direct.resolved_pas_policy == 'yaml'
+    cc = ModuleParallelizeConfigAdapter(ta_direct).resolve_compute_config()
+    assert cc.pas_config['__pas_name'] == 'yaml'
+    assert cc.pas_config['spec'] == {'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}}]}}
+
+    # Specifying both a YAML pas_policy file and pas_config['spec'] raises ValueError.
+    ta_direct.compute_config.pas_config['spec'] = str(policy_file)
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        ModuleParallelizeConfigAdapter(ta_direct).resolve_compute_config()
+
+    # Case 4: parallelize() directly accepts a .yaml path (str or Path).
+    single_policy = cfg_dir / 'single.yaml'
+    single_policy.write_text('memory:\n  rules:\n    - {match: {region: single}, mode: recompute}\n', encoding='utf-8')
+    with replace_all_device_with('cpu'):
+        parallelize(
+            _SingleOpRegionModel(),
+            {'x': torch.randn(4, 8, requires_grad=True)},
+            single_policy,
+            ComputeConfig(1, 1),
+            gen_savedir=tmp_path / 'direct_path_gen',
+            load_module=False,
+        )
+    assert first((tmp_path / 'direct_path_gen').rglob('gencode0.py')).read_text().count(
+        'nnscaler.runtime.function.checkpoint('
+    ) == 1
+
 
 
