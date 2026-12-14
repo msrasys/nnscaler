@@ -109,4 +109,33 @@
   - **Observed Failure**: `KeyError: "Cannot find var name mean in [...]. Please check whether the variable is from a function that is annotated as no-output."`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #4 (`SCW-1.4`): `EinSum` / `CubeEinSum` Rejects Standard PyTorch `torch.einsum` Equations
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Operator Annotation Soundness*: `torch.einsum` mapped in `mapping.py` must accept standard single-character PyTorch einsum subscripts, implicit output subscripts without `'->'`, and ellipsis `'...'` batch dimensions).
+- **Affected Location**: [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L339)
+- **Description**: `CubeEinSum` splits `equation` on `'->'` unconditionally and splits `lhs` on spaces (`'ij,jk->ik'` becomes single multi-char tokens `'ij'` and `'jk'` instead of per-axis identifiers `'i j, j k -> i k'`), failing on standard PyTorch equations (`'ij,jk->ik'`), implicit output equations (`'ij,jk'`), repeated diagonal subscripts (`'ii->i'`), and ellipsis equations (`'...ik,kj->...ij'`).
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class EinMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.w = nn.Parameter(torch.randn(6, 8))
+      def forward(self, a):
+          return torch.einsum('ij,jk->ik', a, self.w)
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(EinMod(), {'a': torch.randn(4, 6)}, 'dp',
+                  ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `RuntimeError: no matching anno for given annos. op: nnscaler.runtime.function.einsum inputs: ((4, 6), (6, 8)) annos: ['ij+,jk+ -> ik']`
+- **Status**: Fixed & Verified
+
+
 

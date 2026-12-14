@@ -336,17 +336,185 @@ def BMMAdd(input, batch1, batch2, *, beta=1, alpha=1, out=None, signature = None
     return IRDimops(BMMAdd, 'baddbmm', signature, [anno], [input, batch1, batch2], alpha=alpha, beta=beta)
 
 
+def _parse_einsum_subscripts(spec: str) -> List[str]:
+    tokens: List[str] = []
+    i = 0
+    s = spec.replace(' ', '')
+    while i < len(s):
+        if s[i:i+3] == '...':
+            tokens.append('...')
+            i += 3
+        elif s[i].isalpha():
+            tokens.append(s[i])
+            i += 1
+        else:
+            raise ValueError(f"Unsupported einsum subscript character {s[i]!r} in {spec!r}")
+    return tokens
+
+
 def CubeEinSum(*operands, equation=None, signature = None):
     equation_val = _unwrap_value(equation)
     assert isinstance(equation_val, str)
     signature = 'nnscaler.runtime.function.einsum'
-    lhs, rhs = equation_val.split('->')
-    assert ',' not in rhs
-    lhs_dims = set(lhs.replace(',', ' ').split(' '))
-    for dim in lhs_dims:
-        if dim not in rhs:
-            lhs = lhs.replace(dim, f'{dim}+')
-    anno = f'{lhs} -> {rhs}'
+    has_arrow = '->' in equation_val
+    if has_arrow:
+        lhs_raw, rhs_raw = equation_val.split('->')
+        assert ',' not in rhs_raw
+    else:
+        lhs_raw, rhs_raw = equation_val, None
+
+    lhs_specs = lhs_raw.split(',')
+    assert len(lhs_specs) == len(operands), (
+        f"Einsum operand count mismatch: equation {equation_val!r} expects {len(lhs_specs)}, got {len(operands)}"
+    )
+
+    is_legacy_space_ident = (
+        has_arrow
+        and '...' not in equation_val
+        and all(len(spec.split()) == len(op.shape) for spec, op in zip(lhs_specs, operands))
+        and any(len(tok) > 1 for part in (lhs_raw, rhs_raw) for spec in part.split(',') for tok in spec.split())
+    )
+    if is_legacy_space_ident:
+        in_tokens = [spec.split() for spec in lhs_specs]
+        out_tokens = rhs_raw.split()
+    else:
+        in_tokens = [_parse_einsum_subscripts(spec) for spec in lhs_specs]
+        if rhs_raw is None:
+            from collections import Counter
+            letter_counts = Counter(t for toks in in_tokens for t in toks if t != '...')
+            has_ellipsis = any('...' in toks for toks in in_tokens)
+            out_tokens = (['...'] if has_ellipsis else []) + sorted(ch for ch, cnt in letter_counts.items() if cnt == 1)
+        else:
+            out_tokens = _parse_einsum_subscripts(rhs_raw)
+
+        if any('...' in toks for toks in in_tokens) or '...' in out_tokens:
+            used_idents = {t for toks in in_tokens + [out_tokens] for t in toks if t != '...'}
+            ell_ndims = [
+                len(op.shape) - len([t for t in toks if t != '...']) if '...' in toks else 0
+                for op, toks in zip(operands, in_tokens)
+            ]
+            if any(n < 0 for n in ell_ndims):
+                raise ValueError(f"Einsum ellipsis rank mismatch for {equation_val!r} with operands {operands}")
+            max_ell = max(ell_ndims, default=0)
+            gen = (ident for ident in iter(string.ascii_lowercase) if ident not in used_idents)
+            ell_labels = [next(gen) for _ in range(max_ell)]
+
+            ell_slots: List[Optional[Tuple[int, int]]] = []
+            for toks, n_ell in zip(in_tokens, ell_ndims):
+                if '...' in toks:
+                    ell_slots.append((toks.index('...'), n_ell))
+                else:
+                    ell_slots.append(None)
+
+            per_op_ell_annos: List[List[str]] = [[] for _ in operands]
+            out_ell_anno: List[str] = []
+            for d in range(max_ell):
+                active = []
+                for idx, slot in enumerate(ell_slots):
+                    if slot is None:
+                        continue
+                    op_start, n_ell = slot
+                    ofst = max_ell - n_ell
+                    if d >= ofst:
+                        op_dim = op_start + (d - ofst)
+                        active.append((idx, op_dim, operands[idx].shape[op_dim], operands[idx].dim_tracks[op_dim]))
+                base_lbl = ell_labels[d]
+                non_ones = [ln for _, _, ln, _ in active if ln != 1]
+                if non_ones and any(ln != non_ones[0] for ln in non_ones):
+                    raise ValueError(f"Cannot broadcast einsum ellipsis dims in {equation_val!r}: {operands}")
+                all_equal = len({ln for _, _, ln, _ in active}) <= 1
+                dyn_entries = [(idx, op_dim, trk) for idx, op_dim, _, trk in active if not trk.is_constant]
+                if all_equal and (not active or active[0][2] != 1 or not dyn_entries):
+                    out_ell_anno.append(base_lbl)
+                    for idx, _, _, _ in active:
+                        per_op_ell_annos[idx].append(base_lbl)
+                elif all_equal and active[0][2] == 1 and dyn_entries:
+                    dyn_vids = {trk.value_id for _, _, trk in dyn_entries}
+                    if len(dyn_vids) == 1:
+                        out_ell_anno.append(base_lbl)
+                        dyn_idx_set = {idx for idx, _, _ in dyn_entries}
+                        for idx, _, _, _ in active:
+                            per_op_ell_annos[idx].append(base_lbl if idx in dyn_idx_set else '1')
+                    else:
+                        out_ell_anno.append('?')
+                        for idx, _, _, _ in active:
+                            per_op_ell_annos[idx].append('1')
+                else:
+                    has_dyn_one = any(ln == 1 and not trk.is_constant for _, _, ln, trk in active)
+                    b_lbl = base_lbl + '^' if has_dyn_one else base_lbl
+                    out_ell_anno.append(b_lbl)
+                    for idx, _, ln, _ in active:
+                        per_op_ell_annos[idx].append('1' if ln == 1 else b_lbl)
+
+            expanded_in: List[List[str]] = []
+            for idx, toks in enumerate(in_tokens):
+                if '...' in toks:
+                    pos = toks.index('...')
+                    expanded_in.append(toks[:pos] + per_op_ell_annos[idx] + toks[pos+1:])
+                else:
+                    expanded_in.append(toks)
+            in_tokens = expanded_in
+            if '...' in out_tokens:
+                pos = out_tokens.index('...')
+                out_tokens = out_tokens[:pos] + out_ell_anno + out_tokens[pos+1:]
+
+    repeated_in_single_op = {
+        tok.rstrip('^+')
+        for toks in in_tokens
+        for tok in toks
+        if tok not in ('1', '?') and sum(1 for t in toks if t.rstrip('^+') == tok.rstrip('+^')) > 1
+    }
+    ident_occurrences: Dict[str, List[Tuple[int, int]]] = {}
+    for op_idx, (op, toks) in enumerate(zip(operands, in_tokens)):
+        if len(toks) == len(op.shape):
+            for dim_idx, tok in enumerate(toks):
+                base = tok.rstrip('^+')
+                if base not in ('1', '?') and not base.isdecimal():
+                    ident_occurrences.setdefault(base, []).append((op_idx, dim_idx))
+
+    frozen_broadcast_idents = set(repeated_in_single_op)
+    for base, occs in ident_occurrences.items():
+        lengths = [operands[oi].shape[di] for oi, di in occs]
+        if len(set(lengths)) > 1:
+            non_ones = [ln for ln in lengths if ln != 1]
+            if len(set(non_ones)) > 1:
+                raise ValueError(f"Incompatible einsum dimension lengths for {base!r}: {lengths}")
+            has_dyn_one = any(
+                operands[oi].shape[di] == 1 and not operands[oi].dim_tracks[di].is_constant
+                for oi, di in occs
+            )
+            if has_dyn_one:
+                frozen_broadcast_idents.add(base)
+            for oi, di in occs:
+                if operands[oi].shape[di] == 1:
+                    in_tokens[oi][di] = '1'
+
+    out_base_idents = {t.rstrip('^+') for t in out_tokens}
+    final_in_annos: List[List[str]] = []
+    for toks in in_tokens:
+        cur: List[str] = []
+        for tok in toks:
+            if tok in ('1', '?') or tok.endswith(('^', '+')) or tok.isdecimal():
+                cur.append(tok)
+            elif tok in frozen_broadcast_idents:
+                cur.append(tok + '^')
+            elif tok not in out_base_idents:
+                cur.append(tok + '+')
+            else:
+                cur.append(tok)
+        final_in_annos.append(cur)
+
+    final_out_anno: List[str] = []
+    for tok in out_tokens:
+        base = tok.rstrip('^+')
+        if base in frozen_broadcast_idents and not tok.endswith('^') and tok not in ('1', '?'):
+            final_out_anno.append(base + '^')
+        else:
+            final_out_anno.append(tok)
+    if not final_out_anno:
+        final_out_anno = ['1']
+
+    anno = OpAnno.create_op_str(final_in_annos, [final_out_anno])
     return IRDimops(CubeEinSum, 'einsum', signature, [anno], operands, equation=equation)
 
 
