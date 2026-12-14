@@ -218,6 +218,29 @@
   - **Observed Failure**: `StopIteration` in `ShapeAnno.create_shape_str`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #8 (`SCW-1.8`): `RVDLayout.togrid` Raises `ZeroDivisionError` on Zero-Sized Tensor Dimensions
+- **SCW Domain & Violated Invariant**: `SCW-1` (*RVD Grid Isomorphism*: `RVDLayout.togrid(ft, RVDLayout.grid(ft, ...))` must succeed for any valid `IRFullTensor`, including zero-extent axes).
+- **Affected Location**: [nnscaler/nnscaler/graph/gener/rvd/layout.py](nnscaler/nnscaler/graph/gener/rvd/layout.py#L302)
+- **Description**: When `ftensor.shape[dim] == 0` (e.g., an empty dynamic/expert token slice), `RVDLayout.grid` produces subtensors with `snele == 0` and `start == 0`, but `RVDLayout.togrid` evaluates `fnele % snele != 0 or start % snele != 0`, raising `ZeroDivisionError`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch
+  from nnscaler.ir.tensor import IRFullTensor
+  from nnscaler.graph.gener.rvd.layout import RVDLayout
+  ft = IRFullTensor((0, 8), name='empty', dtype=torch.float32)
+  g = RVDLayout.grid(ft, r=1, v=1, dims=(1, 2))
+  subs = list(g.mat.flatten())
+  for i, s in enumerate(subs): s._device = (i,)
+  RVDLayout.togrid(ft, subs)
+  "
+  ```
+  - **Observed Failure**: `ZeroDivisionError: integer division or modulo by zero`
+- **Status**: Fixed & Verified
+
+
 
 
 

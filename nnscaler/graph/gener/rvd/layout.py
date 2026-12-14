@@ -299,6 +299,16 @@ class RVDLayout:
                 snele = subtensor.shape[dim]
                 start = subtensor.indmap[dim][0]
                 fnele = ftensor.shape[dim]
+                if fnele == 0:
+                    if snele != 0 or start != 0:
+                        raise RuntimeError(
+                            f"dimension split error:\n"
+                            f"Full Tensor: {ftensor}\n"
+                            f"full nele: {fnele}, sub nele: {snele}, start: {start}"
+                        )
+                    dchunks[dim].add(1)
+                    _tindex[oid].append(0)
+                    continue
                 if fnele % snele != 0 or start % snele != 0:
                     raise RuntimeError(
                         f"dimension split error:\n"
