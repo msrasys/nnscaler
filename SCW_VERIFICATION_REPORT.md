@@ -322,6 +322,50 @@
   - **Observed Failure**: `AssertionError: Expected IRCell, but got <class 'NoneType'>: None`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #12 (`SCW-2.4`): `PredefinedSched.sched_1f1b_plus` Raises `IndexError` on a Trailing All-Device Segment
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Schedule Totality*: `sched_1f1b_plus` must handle all-device TP/loss segments at the tail of `fsegs` without indexing out of bounds).
+- **Affected Location**: [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L403)
+- **Description**: `sched_1f1b_plus` computes `next_seg = fsegs[fsegs.index(tp_seg) + 1]` for every `tp_seg` spanning all graph devices. When a replicated/TP loss or reduction segment appears after the last pipeline stage, `fsegs.index(tp_seg) + 1 == len(fsegs)`, raising `IndexError`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn, nnscaler
+  from nnscaler import parallelize, ComputeConfig
+  from nnscaler.graph.segment import IRSegment
+  from nnscaler.graph.schedule.predefined import PredefinedSched
+  from tests.utils import replace_all_device_with
+
+  class M(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.l1 = nn.Linear(8, 8, bias=False); self.l2 = nn.Linear(8, 8, bias=False)
+      def forward(self, data): return self.l2(self.l1(data)).sum()
+
+  def pas(graph, cfg):
+      fnodes = graph.select(ntype=nnscaler.ir.IRFwOperation)
+      dl = graph.select(ntype=nnscaler.ir.IRDataOperation)[0]
+      graph.staging([fnodes[0], fnodes[1], fnodes[2]])
+      segs = [s for s in graph.select(ntype=IRSegment, flatten=False) if s.isfw()]
+      for i, d_rep in enumerate(graph.replicate(dl, 2)): graph.assign(d_rep, i)
+      for n in segs[0].nodes(): graph.assign(n, 0)
+      for n in segs[1].nodes(): graph.assign(n, 1)
+      for n in segs[2].nodes():
+          r0, r1 = graph.replicate(n, 2)
+          graph.assign(r0, 0); graph.assign(r1, 1)
+      graph.bind_schedule(PredefinedSched.sched_1f1b_plus(graph, 2, 2))
+      return graph
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(M(), {'data': torch.randn(4, 8)}, pas,
+                  ComputeConfig(2, 2, use_end2end=True, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `IndexError: list index out of range`
+- **Status**: Fixed & Verified
+
+
 
 
 

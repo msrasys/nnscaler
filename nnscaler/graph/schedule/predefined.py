@@ -397,32 +397,52 @@ class PredefinedSched:
                 if segment is None or mb_idx < 0 or mb_idx >= num_microbatches: continue
                 sched.add_segment(segment, mb_idx, step)
 
-        # insert
+        last_fb_idx = fsegs.index(fb_fsegs[-1])
+        leading_tp_fsegs = [seg for seg in reversed(tp_fsegs) if fsegs.index(seg) < last_fb_idx]
+        trailing_tp_fsegs = [seg for seg in tp_fsegs if fsegs.index(seg) > last_fb_idx]
+
         for mid in range(num_microbatches):
-            for tp_seg in tp_fsegs:
-                # TODO: not work case: tp_seg at tail fsegs
+            for tp_seg in leading_tp_fsegs:
                 next_seg = fsegs[fsegs.index(tp_seg)+1]
                 assert next_seg in fsegs
                 insert_fw, insert_bw = False, tp_seg.mirror is None
-                if tp_seg.mirror is not None:
-                    assert next_seg.mirror is not None
 
                 for step in range(sched.nsteps-1, -1, -1):
                     segments = [blk.content for blk in sched.segments(step) if blk.mid == mid]
-                    # insert forward
-                    if next_seg in segments:
-                        sched.insert_step(step, tp_seg, mid, 1)
-                        assert not insert_fw
-                        insert_fw = True
-                    # insert backward
-                    if next_seg.mirror in segments:
+                    if not insert_bw and next_seg.mirror is not None and next_seg.mirror in segments:
                         sched.insert_step(step+1, tp_seg.mirror, mid, 1)
-                        assert not insert_bw
                         insert_bw = True
+                    if not insert_fw and next_seg in segments:
+                        sched.insert_step(step, tp_seg, mid, 1)
+                        insert_fw = True
+                        if not insert_bw and next_seg.mirror is None:
+                            sched.insert_step(step+1, tp_seg.mirror, mid, 1)
+                            insert_bw = True
                     if insert_fw and insert_bw: break
 
                 assert insert_fw and insert_bw, (
                     f'find one segment cannot be inserted in schedplan: ',
+                    f'mid: {mid}, fw: {insert_fw}, bs: {insert_bw}')
+
+            for tp_seg in trailing_tp_fsegs:
+                prev_seg = fsegs[fsegs.index(tp_seg)-1]
+                insert_fw, insert_bw = False, tp_seg.mirror is None
+
+                for step in range(sched.nsteps-1, -1, -1):
+                    segments = [blk.content for blk in sched.segments(step) if blk.mid == mid]
+                    if not insert_bw and prev_seg.mirror is not None and prev_seg.mirror in segments:
+                        sched.insert_step(step, tp_seg.mirror, mid, 1)
+                        insert_bw = True
+                    if not insert_fw and prev_seg in segments:
+                        sched.insert_step(step+1, tp_seg, mid, 1)
+                        insert_fw = True
+                        if not insert_bw and prev_seg.mirror is None:
+                            sched.insert_step(step+2, tp_seg.mirror, mid, 1)
+                            insert_bw = True
+                    if insert_fw and insert_bw: break
+
+                assert insert_fw and insert_bw, (
+                    f'find trailing segment cannot be inserted in schedplan: ',
                     f'mid: {mid}, fw: {insert_fw}, bs: {insert_bw}')
 
         sched.finish()
