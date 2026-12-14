@@ -2,6 +2,7 @@
 #  Licensed under the MIT License.
 
 import builtins
+import copy
 import importlib
 import bisect
 from contextlib import contextmanager
@@ -13,7 +14,7 @@ from typing import (
 import logging
 from pathlib import Path
 import sys
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
 from dataclasses import dataclass, field
 import inspect
 import os
@@ -302,9 +303,11 @@ def _transform_recursively(data: Any, fn: Callable[[Any], Any],
             }
             changed = changed or any(c for c, _ in result.values())
             if changed:
-                return True, {
-                    keys[k][1]: v for k, (_, v) in result.items()
-                }
+                dict_cls = OrderedDict if isinstance(data, OrderedDict) else dict
+                new_dict = dict_cls((keys[k][1], v) for k, (_, v) in result.items())
+                if hasattr(data, '_metadata'):
+                    new_dict._metadata = copy.deepcopy(data._metadata)
+                return True, new_dict
             else:
                 return False, data
         if isinstance(data, _DICT_ITEMS_TYPE):

@@ -95,12 +95,12 @@ def save(obj: Any, f, *, format="safetensors") -> None:
     # TODO: Currently we only detect shared tensors that are exactly the same
     # (i.e., share the same data_ptr and shape and stride).
     # We may improve it in the future if needed.
-    # key: (tensor.data_ptr(), tensor.shape, tensor.stride()), value: _Index
-    tensor_ids: dict[tuple[int, tuple[int, ...], tuple[int, ...]], _Index] = {}
+    # key: (tensor.data_ptr(), tensor.dtype, tensor.shape, tensor.stride()), value: _Index
+    tensor_ids: dict[tuple[int, torch.dtype, tuple[int, ...], tuple[int, ...]], _Index] = {}
     def transform_fn(o: Any) -> Any:
         nonlocal index
         if isinstance(o, torch.Tensor):
-            key = (o.data_ptr(), o.shape, o.stride())
+            key = (o.data_ptr(), o.dtype, o.shape, o.stride())
             if key in tensor_ids:
                 idx = tensor_ids[key]
             else:

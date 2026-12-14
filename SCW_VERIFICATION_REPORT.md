@@ -549,6 +549,45 @@
   - **Observed Failure**: `AssertionError: Existing last/0.ckpt was deleted!`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #20 (`SCW-4.3`): Safetensors Serializer Silently Corrupts Dtype of Aliased Views Instead of Rejecting Non-Identical Shared Storage, and Strips `state_dict._metadata`
+- **SCW Domain & Violated Invariant**: `SCW-4` (*Serialization Round-Trip Fidelity*: `nnscaler.runtime.serialization.save` / `load` with `format='safetensors'` must never silently corrupt tensor `dtype` on shared storage views—raising `RuntimeError` consistently with `test_bad_shared_params`—and must preserve `OrderedDict._metadata` for PyTorch `load_state_dict(..., strict=True)`).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/serialization.py](nnscaler/nnscaler/runtime/serialization.py#L102), [nnscaler/nnscaler/utils.py](nnscaler/nnscaler/utils.py#L299)
+- **Description**:
+  1. `save(..., format='safetensors')` deduplicates tensors by `(o.data_ptr(), o.shape, o.stride())` without `o.dtype`, falsely aliasing an `int32` view of a `float32` buffer to the `float32` tensor's `_Index` and silently reloading it as `float32` instead of rejecting non-identical shared memory with `RuntimeError`.
+  2. `transform_recursively` reconstructs `OrderedDict` / `dict` without copying PyTorch's `_metadata` attribute on `state_dict`, causing `BatchNorm1d.load_state_dict(..., strict=True)` after safetensors reload to fall back to version-1 legacy behavior and silently ignore missing `num_batches_tracked`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from pathlib import Path
+  from nnscaler.runtime.serialization import save, load
+  with tempfile.TemporaryDirectory() as d:
+      x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+      save({'f': x, 'i': x.view(torch.int32)}, Path(d) / 'a.safetensors', format='safetensors')
+      out = load(Path(d) / 'a.safetensors', format='safetensors')
+      assert out['i'].dtype == torch.int32, f'Silently corrupted dtype to {out[\"i\"].dtype}'
+  "
+  ```
+  and:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch.nn as nn
+  from pathlib import Path
+  from nnscaler.runtime.serialization import save, load
+  with tempfile.TemporaryDirectory() as d:
+      sd = nn.BatchNorm1d(4).state_dict(); del sd['num_batches_tracked']
+      save(sd, Path(d) / 'bn.safetensors', format='safetensors')
+      nn.BatchNorm1d(4).load_state_dict(load(Path(d) / 'bn.safetensors', format='safetensors'), strict=True)
+  "
+  ```
+  - **Observed Failures**:
+    - `AssertionError: Silently corrupted dtype to torch.float32`
+    - `BatchNorm1d.load_state_dict(..., strict=True)` failed to raise `RuntimeError` on missing `num_batches_tracked`.
+- **Status**: Fixed & Verified
+
+
 
 
 
