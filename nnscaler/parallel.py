@@ -16,6 +16,7 @@ from dataclasses import dataclass, asdict, field, replace
 from contextlib import contextmanager
 import logging
 import copy
+import hashlib
 import os
 from collections import OrderedDict, defaultdict
 import pickle
@@ -610,12 +611,20 @@ def _add_gen_savedir_to_syspath(gen_savedir: str) -> Path:
     return gen_savedir
 
 
-def _is_any_gencode_loaded(namespace: str) -> bool:
-    """Check if a module is loaded"""
+def _is_any_gencode_loaded(namespace: str, outdir: Optional[Path] = None) -> bool:
+    """Check if a generated module from ``outdir`` (or ``namespace`` if ``outdir`` is None) is loaded."""
+    resolved_outdir = outdir.resolve() if outdir is not None else None
     for m in list(sys.modules.values()):  # list() to avoid mulitple thread confliction
-        # m.__name__ doesn't always work as some module doesn't have __name__ attribute.
-        if getattr(m, '__name__', '').startswith(namespace + '.' + _GENCODE_FILE_PREFIX):
-            return True
+        if resolved_outdir is not None:
+            m_file = getattr(m, '__file__', None)
+            if m_file:
+                p = Path(m_file).resolve()
+                if p.parent == resolved_outdir and p.name.startswith(_GENCODE_FILE_PREFIX):
+                    return True
+        else:
+            # m.__name__ doesn't always work as some module doesn't have __name__ attribute.
+            if getattr(m, '__name__', '').startswith(namespace + '.' + _GENCODE_FILE_PREFIX):
+                return True
     return False
 
 
@@ -858,7 +867,7 @@ def _prepare_and_check_reusable(
                                    f'or set reuse to ReuseType.NONE/ReuseType.OVERRIDE to regenerate the code.')
             else:
                 assert reuse == ReuseType.MOO
-                if _is_any_gencode_loaded(namespace):
+                if _is_any_gencode_loaded(namespace, outdir):
                     raise RuntimeError(f'Output directory {outdir} is already loaded. '
                                        f'You can not override a loaded module.')
                 elif is_graph_config_match and all(meta_file.exists() for meta_file in trace_meta_files):
@@ -869,7 +878,7 @@ def _prepare_and_check_reusable(
                     _clean_files(outdir)
     else:
         # check if the module is already loaded
-        if _is_any_gencode_loaded(namespace):
+        if _is_any_gencode_loaded(namespace, outdir):
             raise RuntimeError(f'Output directory {outdir} is already loaded. '
                                f'You can not override a loaded module.')
         # clear existing generated files
@@ -1306,9 +1315,28 @@ def _load_parallel_module_class(
     """
     rank = torch.distributed.get_rank() if rank is None else rank
     namespace, outdir = _prepare_namespace(gen_savedir, module_class, instance_name)
-    module_name = f'{namespace}.{Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem}'
-    if (outdir / _GENCODE_FILE_TEMPLATE.format(rank)).exists():
-        gen_imported = importlib.import_module(module_name)
+    resolved_outdir = outdir.resolve()
+    stem = Path(_GENCODE_FILE_TEMPLATE.format(rank)).stem
+    module_name = f'{namespace}.{stem}'
+    existing_mod = sys.modules.get(module_name)
+    if existing_mod is not None:
+        existing_file = getattr(existing_mod, '__file__', None)
+        if not existing_file or Path(existing_file).resolve().parent != resolved_outdir:
+            dir_hash = hashlib.sha256(str(resolved_outdir).encode('utf-8')).hexdigest()[:12]
+            module_name = f'{namespace}_{dir_hash}.{stem}'
+
+    per_rank_file = outdir / _GENCODE_FILE_TEMPLATE.format(rank)
+    if per_rank_file.exists():
+        gen_imported = sys.modules.get(module_name)
+        if gen_imported is None:
+            spec = importlib.util.spec_from_file_location(module_name, per_rank_file)
+            gen_imported = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = gen_imported
+            try:
+                spec.loader.exec_module(gen_imported)
+            except BaseException:
+                sys.modules.pop(module_name, None)
+                raise
     else:
         # The code is shared by all scale units: rank `r` runs the file of plan device
         # `r % plan_ngpus`. It is loaded under the rank's own module name so that every

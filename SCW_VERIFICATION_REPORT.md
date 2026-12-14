@@ -606,6 +606,37 @@
   - **Observed Failure**: `RuntimeError: Boolean value of Tensor with more than one value is ambiguous`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #22 (`SCW-5.1`): Critical `sys.modules` Collision Across Distinct `gen_savedir` Directories Silently Loads the Wrong ParallelModule Class
+- **SCW Domain & Violated Invariant**: `SCW-5` (*Isolation of `gen_savedir` Artifacts*: `parallelize(..., gen_savedir=dir2)` must never load generated code from a different `gen_savedir=dir1` or falsely report `dir2` as already loaded).
+- **Affected Locations**: [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L613), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L715), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L1311)
+- **Description**: `_prepare_namespace` constructs `namespace = f'_parallel_modules.{qualname}.{instance_name}'` independent of `gen_savedir`. Once `dir1` is imported under `_parallel_modules`, Python binds `_parallel_modules.__path__` and `sys.modules['_parallel_modules.<qualname>._.gencode0']` to `dir1`. A subsequent `parallelize(..., gen_savedir=dir2)` with default `reuse='match'` generates DP code into `dir2`, then calls `importlib.import_module(module_name)` (or `sys.modules.get(module_name)`), **silently returning `dir1`'s TP module class**! With `reuse='override'`, `_is_any_gencode_loaded(namespace)` falsely raises `RuntimeError: Output directory dir2/... is already loaded` even when `dir2` is completely empty!
+- **Complete Reproduction**:
+  ```python
+  # Run with: torchrun --nproc_per_node=2 --standalone
+  import tempfile, torch, torch.distributed as dist, torch.nn as nn, nnscaler
+  from pathlib import Path
+  from nnscaler import ComputeConfig, parallelize
+
+  class M(nn.Module):
+      def __init__(self): super().__init__(); self.fc = nn.Linear(8, 8, bias=False)
+      def forward(self, x): return self.fc(x)
+
+  nnscaler.init()
+  with tempfile.TemporaryDirectory() as d:
+      dist.broadcast_object_list([d], src=0)
+      pm_tp = parallelize(M(), {'x': torch.randn(4, 8)}, 'tp', ComputeConfig(2, 2),
+                          gen_savedir=Path(d) / 'tp', reuse='override' if dist.get_rank() == 0 else 'match')
+      pm_dp = parallelize(M(), {'x': torch.randn(4, 8)}, 'dp', ComputeConfig(1, 2),
+                          gen_savedir=Path(d) / 'dp', reuse='match')
+      assert [ tuple(p.shape) for p in pm_dp.parameters() ] == [(8, 8)], \
+          f'Silently loaded TP shapes {[tuple(p.shape) for p in pm_dp.parameters()]}!'
+  ```
+  - **Observed Failure**: `AssertionError: Silently loaded TP shapes [(4, 8)]!`
+- **Status**: Fixed & Verified
+
+
 
 
 
