@@ -721,6 +721,43 @@
   - **Observed Failures**: `RuntimeError: [0, 2] not in [1, 3]`, `KeyError: 'intra_3.json'`, and `recompute_modules='encoder'` failing to match `self.encoder`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #26 (`SCW-6.1`): Dummy Padding Microbatches in `ParallelModule.train_step` Mutate Stateful Module Buffers (`BatchNorm`)
+- **SCW Domain & Violated Invariant**: `SCW-6` (*Dummy Microbatch Transparency*: dummy microbatches marked with `is_dummy_batch[i] == True` exist solely to satisfy static microbatch schedule counts and must not corrupt running buffers such as `BatchNorm` `running_mean` / `running_var` / `num_batches_tracked`).
+- **Affected Location**: [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L1884)
+- **Description**: When `is_dummy_batch[idx]` is `True`, `ParallelModule.train_step` zeroes the loss for gradient accumulation (`loss * 0.0`), but executes the forward pass with persistent/non-persistent buffers unprotected, mutating `BatchNorm` `running_mean`, `running_var`, and `num_batches_tracked` on fabricated dummy inputs!
+- **Complete Reproduction**:
+  ```python
+  # Run with: torchrun --nproc_per_node=2 --standalone
+  import tempfile, torch, torch.distributed as dist, torch.nn as nn, nnscaler
+  from nnscaler import ComputeConfig, parallelize
+
+  class BNMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.fc = nn.Linear(8, 8, bias=False)
+          self.bn = nn.BatchNorm1d(8)
+      def forward(self, data):
+          return self.bn(self.fc(data)).sum()
+
+  nnscaler.init()
+  with tempfile.TemporaryDirectory() as d:
+      dist.broadcast_object_list([d], src=0)
+      pm = parallelize(BNMod(), {'data': torch.randn(4, 8)}, 'dp',
+                       ComputeConfig(1, 2, use_end2end=True, pas_config={'pipeline_nmicros': 2}),
+                       gen_savedir=d, reuse='override' if dist.get_rank() == 0 else 'match').cuda()
+      x_real = torch.ones(4, 8, device='cuda')
+      x_dummy = torch.full((4, 8), 1000.0, device='cuda')
+      pm.train_step([x_real, x_dummy], is_dummy_batch=[False, True])
+      for k, b in pm.named_buffers():
+          if 'num_batches_tracked' in k:
+              assert b.item() == 1, f'Dummy microbatch incremented {k} to {b.item()}!'
+  ```
+  - **Observed Failure**: `AssertionError: Dummy microbatch incremented bn_num_batches_tracked_... to 2!`
+- **Status**: Fixed & Verified
+
+
 
 
 

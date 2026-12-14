@@ -1935,6 +1935,7 @@ class ParallelModule(CubeModule):
             raise ValueError("The length of samples and is_dummy_batch should be the same")
 
         self._scale_loss(is_dummy_batch, scale_fn)
+        Executor.set_dummy_microbatch_mask(is_dummy_batch)
 
         # sync_grad will be done in _train_step
         # so we never need to call it manually
@@ -1943,22 +1944,25 @@ class ParallelModule(CubeModule):
         dataloader = microbatches(samples, cycle=False)
         self.set_grad_accumulation_steps(sample_count)
 
-        if self.use_scheduler:
-            valid_nmicros = self.nmicros_per_scheduler_step
-            if isinstance(valid_nmicros, int):
-                valid_nmicros = (valid_nmicros,)
-            if len(samples) not in valid_nmicros:
-                raise ValueError(f"Expected one of {valid_nmicros} samples, but got {sample_count}")
-            # only one step, so begin/end are both True
-            with self._cuda_sync_fence(), accum_mode(begin=True, end=True):
-                outputs = self._train_step(dataloader)
-        else:
-            outputs = []
-            with self._cuda_sync_fence():
-                for idx in range(sample_count):
-                    with accum_mode(begin=(idx==0), end=(idx==sample_count-1)):
-                        output = self._train_step(dataloader)
-                    outputs.append(output)
+        try:
+            if self.use_scheduler:
+                valid_nmicros = self.nmicros_per_scheduler_step
+                if isinstance(valid_nmicros, int):
+                    valid_nmicros = (valid_nmicros,)
+                if len(samples) not in valid_nmicros:
+                    raise ValueError(f"Expected one of {valid_nmicros} samples, but got {sample_count}")
+                # only one step, so begin/end are both True
+                with self._cuda_sync_fence(), accum_mode(begin=True, end=True):
+                    outputs = self._train_step(dataloader)
+            else:
+                outputs = []
+                with self._cuda_sync_fence():
+                    for idx in range(sample_count):
+                        with accum_mode(begin=(idx==0), end=(idx==sample_count-1)):
+                            output = self._train_step(dataloader)
+                        outputs.append(output)
+        finally:
+            Executor.set_dummy_microbatch_mask(None)
         Executor.check_input_grad_callbacks_fired()
         return outputs
 

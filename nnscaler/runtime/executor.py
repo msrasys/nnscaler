@@ -202,6 +202,13 @@ class Executor:
     # Weight-backward states follow the same per-segment FIFO order as `_detach`.
     _weight_backward_states: Dict[str, List[_WeightBackwardState]] = dict()
     _backward_pre_hook: Optional[Callable] = None
+    _dummy_microbatch_mask: Optional[List[bool]] = None
+    _fexecute_counts: Dict[Tuple[int, str], int] = dict()
+
+    @staticmethod
+    def set_dummy_microbatch_mask(mask: Optional[List[bool]]) -> None:
+        Executor._dummy_microbatch_mask = list(mask) if mask and any(mask) else None
+        Executor._fexecute_counts.clear()
 
     _input_grad_callbacks: Dict[int, _InputGradCallback] = dict()
     # Tensors whose callback already fired, so that a later consumer cannot
@@ -460,7 +467,34 @@ class Executor:
         saved_pairs = [(id(itensor), dtensor) for itensor, dtensor in zip(input_tensors, input_dtensors)]
         Executor._detach.setdefault(name, []).append(saved_pairs)
 
-        outputs = subgraph(*input_dtensors)
+        mask = Executor._dummy_microbatch_mask
+        owner_mod = getattr(subgraph, '__self__', None)
+        is_dummy = False
+        if mask is not None and isinstance(owner_mod, torch.nn.Module):
+            seg_key = (id(owner_mod), name)
+            mb_idx = Executor._fexecute_counts.get(seg_key, 0)
+            Executor._fexecute_counts[seg_key] = mb_idx + 1
+            if mb_idx < len(mask) and mask[mb_idx]:
+                is_dummy = True
+
+        if is_dummy:
+            # Temporarily bind cloned buffer tensors during the dummy forward so stateful ops
+            # (e.g. BatchNorm running_mean/var/num_batches_tracked) neither mutate the module's
+            # real buffers nor bump saved-tensor autograd version counters before backward runs.
+            saved_mod_buffers: List[Tuple[dict, str, torch.Tensor]] = []
+            for submod in owner_mod.modules():
+                for b_key, b_val in submod._buffers.items():
+                    if b_val is not None:
+                        saved_mod_buffers.append((submod._buffers, b_key, b_val))
+                        submod._buffers[b_key] = b_val.detach().clone()
+            try:
+                with torch.random.fork_rng(devices=[torch.cuda.current_device()] if torch.cuda.is_available() else []):
+                    outputs = subgraph(*input_dtensors)
+            finally:
+                for b_dict, b_key, orig_b in saved_mod_buffers:
+                    b_dict[b_key] = orig_b
+        else:
+            outputs = subgraph(*input_dtensors)
         return outputs
 
     @staticmethod
