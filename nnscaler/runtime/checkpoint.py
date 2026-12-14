@@ -318,7 +318,16 @@ class _ModuleStateReader:
             data = self.model_states[rank][local_name]
             shard_flat = None
             zero3 = (self.extra_states[rank].zero3_param_metadata or {}).get(local_name)
-            if zero3 is not None and tuple(data.shape) != tuple(meta.sub_shape):
+            is_z3_sharded = (
+                zero3 is not None
+                and (
+                    tuple(data.shape) != tuple(meta.sub_shape)
+                    or (len(data.shape) == 1 and data.numel() == zero3.chunk_size and self.extra_states[rank].zero > 1)
+                )
+            )
+            if is_z3_sharded:
+                if zero3.end == zero3.start:
+                    continue
                 shard_flat = (int(zero3.start), int(zero3.end))
             shards.setdefault((_track_id(meta.slicers), shard_flat), _Shard(meta.slicers, shard_flat, data))
         if not shards:

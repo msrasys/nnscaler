@@ -1203,6 +1203,8 @@ class Reducer:
             # which can help bucket building
             self._params.sort(key=lambda p: self._param_clss[p])
 
+        self._params_info: Dict[torch.nn.Parameter, ReducerParamInfo] = {}
+        self._z3_gathered_params: Set[torch.nn.Parameter] = set()
         # step 0: param split for zero3
         if self._z3:
             for param in self._params:
@@ -1464,7 +1466,7 @@ class Reducer:
             raise ValueError(f"parameter {param} not found in zero3 params info.")
 
         info = self._params_info[param]
-        if param.shape == info.shape:
+        if self._zero_size == 1 or param in self._z3_gathered_params:
             # no need to gather
             return
 
@@ -1476,6 +1478,7 @@ class Reducer:
             group=self._zero_subgroup
         )
         param.data = full_data[0:math.prod(info.shape)].view(info.shape).contiguous()
+        self._z3_gathered_params.add(param)
 
     @torch.no_grad()
     def postevict_param(self, param: torch.nn.Parameter):
@@ -1488,6 +1491,7 @@ class Reducer:
         if param not in self._params_info:
             raise ValueError(f"parameter {param} not found in zero3 params info.")
         info = self._params_info[param]
+        self._z3_gathered_params.discard(param)
         param.data = self._contiguous_params[info.param_buffer_start:info.param_buffer_end]
 
     def gather_params(self):

@@ -365,6 +365,51 @@
   - **Observed Failure**: `IndexError: list index out of range`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #13 (`SCW-3.1` / `SCW-4`): Critical ZeRO-3 Silent Data Corruption & Checkpoint Merge Failure on 1-Element (`shape == (1,)`) Parameters
+- **SCW Domain & Violated Invariant**: `SCW-3` & `SCW-4` (*ZeRO-3 Parameter Gathering Parity & Checkpoint Round-Trip*: every rank in a ZeRO-3 subgroup must gather the full parameter before forward/backward and reconstruct the owner shard during `merge_state_dicts` and `load_from_rank_state_dicts`, even when `info.shape == (1,)`).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/adapter/reducer.py](nnscaler/nnscaler/runtime/adapter/reducer.py#L1467), [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L632), [nnscaler/nnscaler/runtime/checkpoint.py](nnscaler/nnscaler/runtime/checkpoint.py#L320)
+- **Description**: Under ZeRO-3 across $Z \ge 2$ ranks, a parameter of shape `(1,)` (e.g. a learnable gate/temperature `nn.Parameter(torch.tensor([3.5]))`) has `chunk_size = 1`: rank 0 holds `tensor([3.5])` (`start=0, end=1`) and rank $r > 0$ holds zero-padded `tensor([0.0])` (`start=0, end=0`, padded to shape `(1,)`).
+  1. `Bucket.prefetch_param` checks `if param.shape == info.shape: return`, which is `True` (`(1,) == (1,)`) on all ranks! All ranks skip `all_gather_into_tensor`, so rank $r > 0$ **silently runs forward and backward with `0.0` instead of `3.5`**!
+  2. `CubeModule.merge_partial_states` checks `if dest_tensor.shape == partial_tensor.shape:` instead of checking `zero3_param_metadata`, treating rank 1's padded `[0.0]` shard as a full replica and crashing `merge_state_dicts` with `ValueError: Conflict in merging gate from rank 1`!
+  3. `_ModuleStateReader._read_model_region` checks `if zero3 is not None and tuple(data.shape) != tuple(meta.sub_shape):`, likewise misclassifying the padded ZeRO-3 shard as an unsharded full tensor in `load_from_rank_state_dicts`!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/pytest -q tests/test_scw_verification.py -k test_scw_4gpu_zero3_odd_shapes_and_reshard
+  ```
+  (Or standalone 2-GPU inline script via `torchrun --nproc_per_node=2`:)
+  ```python
+  import tempfile, torch, torch.distributed as dist, torch.nn as nn, nnscaler
+  from nnscaler import ComputeConfig, build_optimizer, merge_state_dicts, parallelize
+
+  class GateMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.gate = nn.Parameter(torch.tensor([3.5]))
+          self.fc = nn.Linear(4, 4, bias=False)
+      def forward(self, data):
+          return (self.fc(data) * self.gate).sum()
+
+  nnscaler.init()
+  with tempfile.TemporaryDirectory() as d:
+      dist.broadcast_object_list([d], src=0)
+      pm = parallelize(GateMod(), {'data': torch.randn(2, 4)}, 'dp',
+                       ComputeConfig(1, 2, use_end2end=True, use_zero=3),
+                       gen_savedir=d, reuse='override' if dist.get_rank() == 0 else 'match').cuda()
+      opt = build_optimizer(pm, torch.optim.AdamW, lr=1e-2)
+      x = torch.ones(2, 4, device='cuda')
+      loss = pm.train_step([x])[0]  # Rank 1 computes 0.0 on unpatched main!
+      opt.step()
+      msds = [None, None]; dist.all_gather_object(msds, pm.state_dict())
+      merge_state_dicts(msds)       # Raises ValueError: Conflict in merging gate from rank 1!
+  ```
+  - **Observed Failures**:
+    - Forward/Backward: `AssertionError: Rank 1 ZeRO-3 loss 0.0 != expected -30.299579620361328`
+    - Checkpoint Merge: `ValueError: Conflict in merging gate from rank 1`
+- **Status**: Fixed & Verified
+
+
 
 
 

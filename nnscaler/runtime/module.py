@@ -629,22 +629,30 @@ class CubeModule(torch.nn.Module):
 
                 state_dict_merge_track_id = tuple((i.start, i.step, i.stop) for i in meta.slicers)
                 dest_tensor = full_model_state_dict[meta.orig_name][meta.slicers]
-                if dest_tensor.shape == partial_tensor.shape and state_dict_merge_track_id in state_dict_merge_track[meta.orig_name]:
+                is_z3_sharded = (
+                    zero3_param_metadata is not None
+                    and local_name in zero3_param_metadata
+                    and len(partial_tensor.shape) == 1
+                    and partial_tensor.numel() == zero3_param_metadata[local_name].chunk_size
+                )
+                if not is_z3_sharded and dest_tensor.shape == partial_tensor.shape and state_dict_merge_track_id in state_dict_merge_track[meta.orig_name]:
                     if not cls._safe_tensor_equal(dest_tensor, partial_tensor):
                             raise ValueError(f"Conflict in merging {meta.orig_name} from rank {rank}")
                     _logger.debug(f'rank {rank}: skip merging duplicated model state for param {meta.orig_name} with slicers {meta.slicers}')
                 else:
                     state_dict_merge_track[meta.orig_name].add(state_dict_merge_track_id)
-                    if dest_tensor.shape == partial_tensor.shape:
+                    if not is_z3_sharded and dest_tensor.shape == partial_tensor.shape:
                         dest_tensor.copy_(partial_tensor)
                     else:
-                        # we assume zero3 is on when dest_tensor.shape != partial_tensor.shape
+                        # ZeRO-3 sharded parameter (including shape == (1,) where partial_tensor.shape == dest_tensor.shape)
                         if len(partial_tensor.shape) != 1:
                             raise ValueError("Invalid tensor as a ZeRO3 parameter, expected a 1D tensor.")
                         curr_filled = zero3_current_filled.setdefault(meta.orig_name, {}).setdefault(state_dict_merge_track_id, [])
                         curr_z3_info = zero3_param_metadata[local_name]
                         curr_start, curr_end = curr_z3_info.start, curr_z3_info.end
                         fill_len = curr_end - curr_start
+                        if fill_len == 0:
+                            continue
                         if (curr_start, curr_end) in curr_filled:
                             # already filled, let's check consistency
                             if not cls._safe_tensor_equal(dest_tensor.view(-1)[curr_start: curr_end], partial_tensor[0:fill_len]):

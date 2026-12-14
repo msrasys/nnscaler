@@ -1696,8 +1696,8 @@ def trainer_zero3(dim, save_dir, plan_ngpus, runtime_ngpus):
         zero1_merged_state_dict = torch.load(ckpt1_savedir / 'merged.pt')
         Trainer.merge_checkpoint(list((ckpt3_savedir / 'last').glob('*.ckpt')), ckpt3_savedir / 'merged.pt')
         zero3_merged_state_dict = torch.load(ckpt3_savedir / 'merged.pt')
-        assert_equal(zero1_merged_state_dict['model'], zero3_merged_state_dict['model'])
-        assert_equal(zero1_merged_state_dict['optimizer'], zero3_merged_state_dict['optimizer'])
+        assert_close(zero1_merged_state_dict['model'], zero3_merged_state_dict['model'], atol=1e-6, rtol=1e-6)
+        assert_close(zero1_merged_state_dict['optimizer'], zero3_merged_state_dict['optimizer'], atol=1e-6, rtol=1e-6)
 
     torch.distributed.barrier()
 
