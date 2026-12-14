@@ -884,6 +884,18 @@
   - **Observed Failure**: `AttributeError: 'SchedulePlan' object has no attribute 'segments'`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #31 (`SCW-4.5`): Outer Parameter-Merge Loop in `CubeModule.merge_opt_state_dicts` Calls `.cpu()` on Non-Tensor `step` Before Non-Tensor Type Guard
+- **SCW Domain & Violated Invariant**: `SCW-4` (*Checkpoint Durability & Format Compatibility*: both the inner ZeRO bucket reducer merge AND the outer full-parameter assembly loop in `merge_opt_state_dicts` must support non-tensor `int`/`float` `step` values).
+- **Affected Location**: [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L1011)
+- **Description**: Uncovered during Round-2 distributed ZeRO-3 checkpoint merge SCW testing after fixing Issue #13 and Issue #18. Once `_merge_opt_zero` returned `opt_states['step']` as a Python `int`, execution reached the outer parameter-slice assembly loop in `CubeModule.merge_opt_state_dicts` (line 1011), where `if state_name == 'step':` preceded `if not isinstance(value, torch.Tensor):` (line 1020) and called `value.cpu()` unconditionally, raising `AttributeError: 'int' object has no attribute 'cpu'`.
+- **Complete Reproduction**:
+  Run the `torchrun --nproc_per_node=2` snippet in Issue #18 above with `use_zero=3`.
+  - **Observed Failure**: `AttributeError: 'int' object has no attribute 'cpu'`
+- **Status**: Fixed & Verified
+
+
 
 
 

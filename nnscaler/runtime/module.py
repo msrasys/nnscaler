@@ -1008,13 +1008,13 @@ class CubeModule(torch.nn.Module):
                 full_states.setdefault(full_index, {})
                 for state_name in states.keys():
                     value = states[state_name]
-                    # special handle for step: scalar tensor type
-                    if state_name == 'step':
+                    # special handle for step when stored as a scalar tensor
+                    if state_name == 'step' and isinstance(value, torch.Tensor):
                         if state_name in full_states[full_index]:
                             if not cls._safe_tensor_equal(full_states[full_index][state_name], value):
                                 raise ValueError(f"Conflict in merging {param_name}.{state_name} from rank {work_idx}")
                         else:
-                            full_states[full_index][state_name] = value.cpu()
+                            full_states[full_index][state_name] = value.cpu().clone()
                         continue
 
                     # for non-tensor states
