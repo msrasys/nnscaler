@@ -474,12 +474,32 @@ class ComputeConfig:
         return rank_list, DeviceGroup().get_group(rank_list)
 
     @classmethod
-    def safe_dump_to_file(cls, cfg: 'ComputeConfig', file: Union[str, Path]) -> None:
+    def safe_dump_to_file(
+        cls,
+        cfg: 'ComputeConfig',
+        file: Union[str, Path],
+        *,
+        extra_meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """
         torch.save(cfg) is not safe when we change the fields of ComputeConfig.
         So we should use this method to save the config.
         """
-        torch.save(asdict(cfg), file)
+        payload = asdict(cfg)
+        if extra_meta:
+            payload.update(extra_meta)
+        torch.save(payload, file)
+
+    @classmethod
+    def safe_load_extra_meta(cls, file: Union[str, Path]) -> Dict[str, Any]:
+        if Path(file).exists():
+            try:
+                raw = torch.load(file, weights_only=False)
+                if isinstance(raw, dict):
+                    return {k: v for k, v in raw.items() if k.startswith('_compile_')}
+            except Exception:
+                pass
+        return {}
 
     @classmethod
     def safe_load_from_file(cls, file: Union[str, Path], return_none_on_error=True) -> Optional['ComputeConfig']:
@@ -493,6 +513,7 @@ class ComputeConfig:
             try:
                 cfg = torch.load(file, weights_only=False)
                 if isinstance(cfg, dict): # in old version, we save the object directly (not save as dict)
+                    cfg = {k: v for k, v in cfg.items() if not k.startswith('_compile_')}
                     # this can raise if cfg has extra keys.
                     # which means some fields of ComputeConfig has been removed(we should avoid this).
                     # in this case, we just return None.
@@ -628,6 +649,49 @@ def _is_any_gencode_loaded(namespace: str, outdir: Optional[Path] = None) -> boo
     return False
 
 
+def _policy_cache_signature(raw_policy: Any) -> Any:
+    if isinstance(raw_policy, str):
+        return ('str', raw_policy)
+    if isinstance(raw_policy, partial):
+        return (
+            'partial',
+            _policy_cache_signature(raw_policy.func),
+            tuple(_input_cache_signature(a) for a in raw_policy.args),
+            tuple(sorted((k, _input_cache_signature(v)) for k, v in (raw_policy.keywords or {}).items())),
+        )
+    code = getattr(raw_policy, '__code__', None)
+    if code is not None:
+        code_digest = hashlib.sha256(
+            code.co_code + repr(tuple(
+                c.co_code if isinstance(c, types.CodeType) else c for c in code.co_consts
+            )).encode('utf-8')
+        ).hexdigest()
+        return (
+            'fn',
+            getattr(raw_policy, '__module__', None),
+            getattr(raw_policy, '__qualname__', None),
+            code_digest,
+        )
+    return ('callable', type(raw_policy).__module__, type(raw_policy).__qualname__)
+
+
+def _input_cache_signature(val: Any) -> Any:
+    if isinstance(val, torch.Tensor):
+        from nnscaler.utils import get_dynamic
+        dyn = get_dynamic(val)
+        shape_sig = tuple('dyn' if i in dyn else int(s) for i, s in enumerate(val.shape))
+        return ('tensor', shape_sig, str(val.dtype))
+    if isinstance(val, dict):
+        return ('dict', tuple((k, _input_cache_signature(v)) for k, v in val.items()))
+    if isinstance(val, tuple):
+        return ('tuple', tuple(_input_cache_signature(v) for v in val))
+    if isinstance(val, list):
+        return ('list', tuple(_input_cache_signature(v) for v in val))
+    if isinstance(val, (int, float, bool, str, type(None))):
+        return ('prim', type(val).__name__, val)
+    return ('obj', type(val).__module__, type(val).__qualname__)
+
+
 def _get_arg_default_values(fn) -> Dict[str, Any]:
     args = inspect.signature(inspect.unwrap(fn))
     return {k: v.default for k, v in args.parameters.items()}
@@ -740,6 +804,9 @@ def _prepare_and_check_reusable(
         compute_config: ComputeConfig,
         instance_name: Optional[str] = None,
         reuse: ReuseType = ReuseType.MATCH,
+        *,
+        policy_sig: Any = None,
+        input_sig: Any = None,
     ) -> Tuple[str, bool]:
     """
     Prepare the output directory for code generation, and also check if the existing code is reusable.
@@ -785,8 +852,23 @@ def _prepare_and_check_reusable(
     reusable = False
     config_file = outdir / ParallelModule.COMPUTE_CONFIG_FILE
     old_config: Optional[ComputeConfig] = ComputeConfig.safe_load_from_file(config_file)
-    is_config_match = ComputeConfig.safe_equals(old_config, compute_config)
-    is_graph_config_match = old_config is not None and old_config.graph_config == compute_config.graph_config
+    old_extra_meta = ComputeConfig.safe_load_extra_meta(config_file)
+    is_policy_match = (
+        policy_sig is None
+        or '_compile_policy_sig' not in old_extra_meta
+        or old_extra_meta['_compile_policy_sig'] == policy_sig
+    )
+    is_input_match = (
+        input_sig is None
+        or '_compile_input_sig' not in old_extra_meta
+        or old_extra_meta['_compile_input_sig'] == input_sig
+    )
+    is_config_match = ComputeConfig.safe_equals(old_config, compute_config) and is_policy_match and is_input_match
+    is_graph_config_match = (
+        old_config is not None
+        and old_config.graph_config == compute_config.graph_config
+        and is_input_match
+    )
     trace_meta_files = [outdir / FxModuleParser.ATTR_MAP_FILE]
     if compute_config.param_init_strategy == ParamInitStrategy.FILE:
         trace_meta_files.append(outdir / FxModuleParser.ATTR_CONTENT_FILE_0)
@@ -1527,6 +1609,10 @@ def parallelize(
     if max_workers < 1:
         raise ValueError(f"max_workers must be >= 1, but got {max_workers}")
 
+    raw_pas_policy = pas_policy
+    policy_sig = _policy_cache_signature(raw_pas_policy)
+    input_sig = _input_cache_signature(dummy_forward_args)
+
     if isinstance(pas_policy, str):
         if not pas_policy in _PREDEFINED_POLICIES:
             raise ValueError(f"Invalid pas_policy: {pas_policy}")
@@ -1568,10 +1654,20 @@ def parallelize(
         # generate code only in node0
         # if it is not in a torchrun environment, just generate.
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            outdir, reusable = _prepare_and_check_reusable(gen_savedir, module_class, compute_config, instance_name, reuse)
+            outdir, reusable = _prepare_and_check_reusable(
+                gen_savedir, module_class, compute_config, instance_name, reuse,
+                policy_sig=policy_sig, input_sig=input_sig,
+            )
             if not reusable:
                 config_file = outdir / ParallelModule.COMPUTE_CONFIG_FILE
-                ComputeConfig.safe_dump_to_file(compute_config, config_file)  # always refresh compute config
+                ComputeConfig.safe_dump_to_file(
+                    compute_config,
+                    config_file,
+                    extra_meta={
+                        '_compile_policy_sig': policy_sig,
+                        '_compile_input_sig': input_sig,
+                    },
+                )  # always refresh compute config
                 # Deep copy the compute config to avoid modifying the original one during code generation.
                 gencode_compute_config = copy.deepcopy(compute_config)
                 with _compile_flags(gencode_compute_config):

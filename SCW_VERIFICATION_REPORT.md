@@ -636,6 +636,35 @@
   - **Observed Failure**: `AssertionError: Silently loaded TP shapes [(4, 8)]!`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #23 (`SCW-5.2`): `parallelize(reuse='match' / 'moo')` Ignores Changes to `pas_policy` and `dummy_forward_args`
+- **SCW Domain & Violated Invariant**: `SCW-5` (*Cache Soundness*: cached code reuse must invalidate or reject on policy or traced input-signature/shape/dynamic-dim changes).
+- **Affected Locations**: [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L779), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L1502)
+- **Description**: `_prepare_and_check_reusable` checks `ComputeConfig.safe_equals(old_config, compute_config)` without recording or comparing `pas_policy` or the normalized metadata (`shape`, `dtype`, `dynamic_dims`, structure) of `dummy_forward_args`. Calling `parallelize(..., 'tp', cfg, gen_savedir=d)` followed by `parallelize(..., 'dp', cfg, gen_savedir=d, reuse='match')` silently reuses the TP-sharded module instead of raising/regenerating; changing input shapes under `reuse='match'` similarly reuses stale static shapes.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import ComputeConfig, parallelize
+  from tests.utils import replace_all_device_with
+
+  class M(nn.Module):
+      def __init__(self): super().__init__(); self.fc = nn.Linear(8, 8, bias=False)
+      def forward(self, x): return self.fc(x)
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      cfg = ComputeConfig(2, 2, trace_strategy='cpu')
+      parallelize(M(), {'x': torch.randn(4, 8)}, 'tp', cfg, gen_savedir=d, load_module=False)
+      parallelize(M(), {'x': torch.randn(4, 8)}, 'dp', cfg, gen_savedir=d, reuse='match', load_module=False)
+  "
+  ```
+  - **Observed Failures**:
+    - `parallelize(..., 'dp', ..., reuse='match')` silently returned without raising `RuntimeError` despite cached `'tp'` artifacts.
+    - Changing `{'x': torch.randn(16, 8)}` under `reuse='match'` silently reused `(4, 8)` static artifacts.
+- **Status**: Fixed & Verified
+
+
 
 
 

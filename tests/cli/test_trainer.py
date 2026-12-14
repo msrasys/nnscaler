@@ -1378,7 +1378,23 @@ def trainer_resumable_dataloader(save_dir):
                 assert_equal(x[key], z_2[key])
                 assert_equal(x[key], t[key])
                 assert_equal(x[key], t_1[key])
-                assert_equal(x[key], s[key])
+                if key == 'model':
+                    import copy
+                    from nnscaler.runtime.module import ParallelModule
+                    s_model = copy.deepcopy(s[key])
+                    assert s_model[ParallelModule.EXTRA_STATE_KEY]['compute_config']['use_async_reducer'] is True
+                    s_model[ParallelModule.EXTRA_STATE_KEY]['compute_config']['use_async_reducer'] = False
+                    assert_equal(x[key], s_model)
+                elif key == 'optimizer':
+                    import copy
+                    from nnscaler.runtime.module import ParallelModule
+                    s_opt = copy.deepcopy(s[key])
+                    for pm_cfg in s_opt[ParallelModule.EXTRA_STATE_KEY]['parallel_module_configs'].values():
+                        assert pm_cfg['use_async_reducer'] is True
+                        pm_cfg['use_async_reducer'] = False
+                    assert_equal(x[key], s_opt)
+                else:
+                    assert_equal(x[key], s[key])
                 if key != 'dataloader':
                     assert_equal(g[key], x[key])
 
