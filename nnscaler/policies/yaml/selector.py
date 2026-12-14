@@ -39,7 +39,7 @@ MODULE_TARGET_KEYS = frozenset({'module_type', 'module_path'})
 REGION_TARGET_KEYS = MODULE_TARGET_KEYS | {'region'}
 MODULE_SELECTOR_KEYS = MODULE_TARGET_KEYS | {'exclude'}
 REGION_SELECTOR_KEYS = MODULE_SELECTOR_KEYS | {'region', 'runs', 'stages'}
-SELECTOR_KEYS = REGION_SELECTOR_KEYS | {'signature', 'param'}
+SELECTOR_KEYS = REGION_SELECTOR_KEYS | {'signature', 'param', 'comment'}
 # kind -> (allowed keys, keys of which one is required)
 _SELECTOR_KINDS = {
     'module': (MODULE_SELECTOR_KEYS, MODULE_TARGET_KEYS),
@@ -178,6 +178,7 @@ class Selector:
         region: Globs over names of the ``nnscaler.region`` blocks the op runs inside (at any level).
         signature: Globs over the op signature.
         param: Globs over names of parameters the op consumes.
+        comment: Globs over the op comment (typically its source location and code line).
         runs: Indices of the runs to keep (see ``_resolve_indices``):
             the calls of each module instance selected by ``module_type`` / ``module_path``, or the runs of each ``region``,
             counted per instance in forward order,
@@ -191,6 +192,7 @@ class Selector:
     region: Optional[re.Pattern] = None
     signature: Optional[re.Pattern] = None
     param: Optional[re.Pattern] = None
+    comment: Optional[re.Pattern] = None
     runs: IndexSpec = None
     stages: IndexSpec = None
     exclude: Tuple['Selector', ...] = ()
@@ -217,6 +219,7 @@ class Selector:
             region=_compile_globs(as_list(data.get('region')), f'{ctx}.region'),
             signature=_compile_globs(as_list(data.get('signature')), f'{ctx}.signature'),
             param=_compile_globs(as_list(data.get('param')), f'{ctx}.param'),
+            comment=_compile_globs(as_list(data.get('comment')), f'{ctx}.comment'),
             runs=data.get('runs'),
             stages=data.get('stages'),
             exclude=tuple(cls.from_dict(sub, f'{ctx}.exclude') for sub in as_list(data.get('exclude'))),
@@ -261,7 +264,7 @@ class Selector:
         return CallKey(fqn=fqn, region=None, call_id=(node.module_call_stack or {}).get(fqn))
 
     def _match_node(self, node: IRFwOperation) -> bool:
-        """Evaluate per-operator criteria (``module_type``, ``module_path``, ``region``, ``signature``, ``param``).
+        """Evaluate per-operator criteria (``module_type``, ``module_path``, ``region``, ``signature``, ``param``, ``comment``).
 
         Graph-wide filters (``runs``, ``stages``, ``exclude``) are applied later in ``select``.
         """
@@ -275,6 +278,8 @@ class Selector:
             isinstance(t, IRSubTensor) and t.is_param() and self.param.match(t.name or '')
             for t in node.iobjs()
         ):
+            return False
+        if self.comment is not None and (not node.comment or not self.comment.match(node.comment)):
             return False
         return True
 

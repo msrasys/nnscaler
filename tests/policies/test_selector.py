@@ -103,6 +103,11 @@ def test_module_matching(ops):
     nested = {'module_path': 'blocks.0', 'exclude': {'signature': '*relu'}}
     assert _select(ops, module_type='ReusedBlock', exclude=nested) == block_ops[1:4:2] + block_ops[4:]
 
+    # `comment` globs match the traced source comment; ops without a comment do not match.
+    assert _select(ops, module_type='ReusedBlock', signature='*relu', comment='*torch.relu*') == block_ops[1::2]
+    assert _select(ops, comment=['*x.sum()*', '*missing*']) == [ops[-1]]
+    assert _select([kw_op], comment='*') == []
+
 
 def test_calls_separate_repeated_module_calls(ops):
     selector = Selector.from_dict({'module_type': 'ReusedBlock'})

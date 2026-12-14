@@ -165,6 +165,7 @@ exclude: <region selector>       # region selector(s) whose regions are removed
 # <selector>: selects operators; the region selector keys, plus these
 signature: "*linear*"            # glob(s) over operator signatures
 param: "*.weight"                # glob(s) over names of consumed parameters
+comment: "*out = h + r*"         # glob(s) over operator comments (source location / code line)
 exclude: <selector>              # selector(s) whose operators are removed
 ```
 
@@ -180,7 +181,7 @@ There are three kinds of selectors, each a subset of the next:
 | --- | --- | --- | --- |
 | module selector | module calls | `module_type`, `module_path`, `exclude`; one of `module_type` / `module_path` is required | `pipeline.unit` |
 | region selector | regions: module calls, or runs of `nnscaler.region` blocks (see Marking Regions) | the module selector keys, plus `region`, `runs`, `stages`; one of `module_type` / `module_path` / `region` is required | the `match` of a memory rule or a `propagate` entry |
-| selector | operators | the region selector keys, plus `signature`, `param` | the `match` of a partition/hook rule, the `seed` of a `propagate` entry |
+| selector | operators | the region selector keys, plus `signature`, `param`, `comment` | the `match` of a partition/hook rule, the `seed` of a `propagate` entry |
 
 A module selector and a region selector always take whole module calls or region runs,
 so a pipeline unit or a recompute group never splits a call;
@@ -203,6 +204,7 @@ A key is available from the kind given in the table below, and in every larger k
 | `region` | glob, or a list | region selector | inside a run of an `nnscaler.region` block of this name (see Marking Regions), at any depth. |
 | `signature` | glob, or a list | selector | whose signature matches, e.g. `torch.nn.functional.linear` or `"*attn_func*"`. |
 | `param` | glob, or a list | selector | that consume a parameter whose name matches, e.g. `"*.down_proj.weight"`. |
+| `comment` | glob, or a list | selector | whose IR `comment` (typically its traced source location and code line) matches, e.g. `"*out = h + r*"`. |
 | `runs` | index or slice, or a list | region selector | in these runs of each module instance selected by `module_type` / `module_path` (a run is a call), or of each region (see below); a list takes the union. |
 | `stages` | index or slice, or a list | region selector | assigned to these pipeline stages (see below); a list takes the union. |
 | `exclude` | selector, or a list | module selector | not matched by any of these selectors. |
