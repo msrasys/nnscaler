@@ -908,6 +908,42 @@
   - **Observed Failure**: `ValueError: Conflict in merging optimizer state for param with shape (1,)`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #33 (`SCW-3.6`): `build_optimizer` Crashes and Causes Distributed Deadlocks on Active Pipeline Stages With Zero Local Trainable Parameters (e.g., Tied Output Stages or Frozen Prefix Stages)
+- **SCW Domain & Violated Invariant**: `SCW-3` (*Distributed Optimizer Totality*: `build_optimizer` must succeed symmetrically across all ranks of a valid parallelized model, including active pipeline stages whose parameters are owned by another stage via `multiref` weight tying or whose local layers are frozen).
+- **Affected Location**: [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L2234)
+- **Description**: Uncovered during Round-3 4-GPU `zero_bubble` SCW testing on a 4-stage model where stage 0 and stage 3 share a tied linear weight (`self.shared`). `auto_multiref` places `shared.weight` on stage 0 (rank 0) and forwards it to stage 3 (rank 3), leaving rank 3 active in forward/backward with zero local `nn.Parameter`s (`offset == 0`). Calling `build_optimizer(pm, torch.optim.AdamW, lr=1e-2)` raises `RuntimeError: No trainable parameter found for optimizer on rank 3` on rank 3 while ranks 0–2 succeed and block forever in P2P pipeline communication! The same failure occurs on frozen-prefix pipeline stages (stage 0 has `requires_grad=False`). Passing `[{'params': []}]` (for standard PyTorch / `MixedPrecision` optimizers) or `[]` (for `HybridOptimizer`) when `local_params` is empty constructs a valid zero-parameter optimizer group that cleanly participates in `zero_grad()`, `clip_gnorm()`, `step()`, `state_dict()`, `merge_state_dicts()`, and `load_from_rank_state_dicts()`.
+- **Complete Reproduction**:
+  ```python
+  # Run with: torchrun --nproc_per_node=4 --standalone
+  import tempfile, torch, torch.distributed as dist, torch.nn as nn, nnscaler
+  from nnscaler import ComputeConfig, build_optimizer, parallelize
+
+  class TiedFourStageMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.shared = nn.Linear(8, 8, bias=False)
+          self.mid1 = nn.Linear(8, 8, bias=False)
+          self.mid2 = nn.Linear(8, 8, bias=False)
+      def forward(self, data):
+          return self.shared(torch.relu(self.mid2(torch.relu(self.mid1(self.shared(data)))))).sum()
+
+  nnscaler.init()
+  with tempfile.TemporaryDirectory() as d:
+      dist.broadcast_object_list([d], src=0)
+      pm = parallelize(TiedFourStageMod(), {'data': torch.randn(4, 8)}, 'pp',
+                       ComputeConfig(4, 4, use_end2end=True,
+                                     pas_config={'pipeline_nmicros': 4, 'pipeline_nstages': 4, 'pipeline_scheduler': 'zero_bubble'}),
+                       gen_savedir=d, reuse='override' if dist.get_rank() == 0 else 'match').cuda()
+      opt = build_optimizer(pm, torch.optim.AdamW, lr=1e-2)
+      pm.train_step([torch.randn(4, 8, device='cuda') for _ in range(4)])
+      opt.step()
+  ```
+  - **Observed Failure**: `RuntimeError: No trainable parameter found for optimizer on rank 3` on rank 3 + distributed deadlock on ranks 0–2.
+- **Status**: Fixed & Verified
+
+
 
 
 

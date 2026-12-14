@@ -2228,22 +2228,16 @@ def build_optimizer(
             opt_module_configs[_NON_PARALLEL_MODULE_ATTR_NAME] = non_parallel_module_reducer_config
             offset += len(npp_params)
 
-        # A rank where every ParallelModule is inactive and no other parameter is trainable
-        # would otherwise fail inside the optimizer with an opaque empty-parameter-list error.
-        if offset == 0:
-            raise RuntimeError(
-                f"No trainable parameter found for optimizer on rank {torch.distributed.get_rank()}. "
-                "Please make sure the module contains parameters that require grad on every rank; "
-                "a rank where all ParallelModules are inactive needs at least one other trainable parameter."
-            )
-
+    local_params = list(_local_parameters(module))
     if is_hybrid:
-        optimizer = optimizer_fn(_local_parameters(module),
+        optimizer = optimizer_fn(
+            local_params,
             param_clss,
             **kwargs
         )
     else:
-        optimizer: torch.optim.Optimizer = optimizer_fn(_local_parameters(module), **kwargs)
+        opt_params_arg = local_params if local_params else [{'params': []}]
+        optimizer: torch.optim.Optimizer = optimizer_fn(opt_params_arg, **kwargs)
     if not isinstance(module, ParallelModule):
         object.__setattr__(module, _SYNC_GRAD_REQUIRED_ATTR, False)
         module.register_forward_hook(_mark_sync_grad_required)
