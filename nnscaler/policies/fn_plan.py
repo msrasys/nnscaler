@@ -6,7 +6,8 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 import logging
-from typing import Any, Callable, Iterable, List, Literal, Optional, TYPE_CHECKING, Union
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, TYPE_CHECKING, Union
+import os
 
 import torch
 
@@ -893,6 +894,9 @@ def fn(
         policy: Union[
             Callable[[IRGraph, 'ComputeConfig'], IRGraph],
             Callable[[IRGraph, 'ComputeConfig'], Iterable[OpPlan]],
+            Dict[str, Any],
+            os.PathLike,
+            str,
         ]
 ) -> IRGraph:
     """
@@ -943,6 +947,10 @@ def fn(
     Returns:
         the distributed IRGraph
     """
+    if not callable(policy):
+        from nnscaler.policies.yaml import from_yaml
+        policy = from_yaml(policy)
+
     result = policy(graph, cfg)
     if isinstance(result, IRGraph):  # traditional policy
         return result

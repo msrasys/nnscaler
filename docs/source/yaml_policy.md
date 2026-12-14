@@ -10,7 +10,7 @@ so it supports everything an `OpPlan` policy supports and needs no profiling.
 
 ## Usage
 
-Use the predefined policy `'yaml'` and give the policy file in `pas_config['spec']`:
+Use the predefined policy `'yaml'` and give the policy file (or an inline dict) in `pas_config['spec']`:
 
 ```python
 from nnscaler.parallel import ComputeConfig, parallelize
@@ -18,7 +18,7 @@ from nnscaler.parallel import ComputeConfig, parallelize
 parallelize(
     model, dummy_inputs, 'yaml',
     ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
-        'spec': 'policy.yaml',
+        'spec': 'policy.yaml',   # or an inline dict
         'pipeline_size': 2,
         'pipeline_nmicros': 4,
         'pipeline_scheduler': '1f1b_interleaved',
@@ -26,7 +26,7 @@ parallelize(
 )
 ```
 
-The same works in a trainer config:
+The same works in a CLI trainer config — `pas_config.spec` accepts either a file path or an inline dict:
 
 ```yaml
 pas_policy: yaml
@@ -35,10 +35,22 @@ compute_config:
     spec: policy.yaml
 ```
 
-`pas_config['spec']` may also be a dict with the policy itself.
+```yaml
+pas_policy: yaml
+compute_config:
+  pas_config:
+    spec:
+      pipeline:
+        unit: {module_type: TransformerLayer}
+        counts: [4, 4]
+      partition:
+        propagate:
+          - {name: seq, seed: {module_type: torch.nn.Embedding}, output: 0, dim: 1}
+```
 
 To build a policy in code, e.g. to extend a policy file with values computed at run time,
-call `from_yaml` with a file path, YAML text or a dict, and use the result as a policy function:
+call `from_yaml` with a file path, YAML text or a dict, and use the result as a policy function
+(`policies.fn(graph, cfg, spec)` also accepts a dict or YAML file path directly):
 
 ```python
 from nnscaler.policies import from_yaml
@@ -48,8 +60,13 @@ def my_policy(graph, cfg):
     return from_yaml({'extends': '/path/to/policy.yaml', 'pipeline': {'counts': counts}})(graph, cfg)
 ```
 
-**Note:** with `reuse='match'`, editing a policy file does not invalidate previously generated code.
-Use `reuse='override'` (or a new `gen_savedir`) while iterating on a policy file.
+In the CLI (`Trainer` / `MixedModule`), `resolve_compute_config` expands `pas_config['spec']`
+(including all `extends` bases) into a plain dict before checking cache reuse,
+so editing the policy file or any of its bases invalidates cached code automatically
+(`reuse='moo'` / `'graph'` regenerates code without re-tracing, and `reuse='match'` raises a mismatch error).
+When calling `parallelize` directly with a file path in `pas_config['spec']`,
+pass `load_spec('policy.yaml')` if you want edits to the file to invalidate `reuse='match'`,
+or use `reuse='override'` while iterating.
 
 ## Example
 

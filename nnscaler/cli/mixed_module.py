@@ -203,6 +203,8 @@ class ModuleParallelizeConfigAdapter(PrecisionMixin, PolicyMixin):
             self.pas_policy \
             if not callable(self.pas_policy) \
             else f'{self.pas_policy.__module__}.{self.pas_policy.__qualname__}'
+        if self.pas_policy == 'yaml' and compute_config.pas_config.get('spec') is not None:
+            compute_config.pas_config['spec'] = nnscaler.policies.load_spec(compute_config.pas_config['spec'])
         # autodist configs
         compute_config.pas_config['update_freq'] = self.trainer_args.update_freq
         compute_config.pas_config['use_bf16'] = self.param_dtype == torch.bfloat16

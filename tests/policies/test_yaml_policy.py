@@ -622,3 +622,179 @@ def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
     assert f'call_hook({__name__}._yaml_test_post_hook, self, \'m\'' in code
 
 
+class _TwoLayerRegionModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj1 = nn.Linear(8, 8, bias=False)
+        self.proj2 = nn.Linear(8, 8, bias=False)
+
+    def forward(self, x):
+        import nnscaler
+        h = self.proj1(x)
+        with nnscaler.region('single'):
+            y = self.proj2(h)
+        return y.sum()
+
+
+@replace_all_device_with('cpu')
+def test_fn_dict_and_mixed_module_yaml_cache_invalidation(tmp_path):
+    """policies.fn accepts a dict directly, and MixedModule expands pas_config['spec'] so YAML edits invalidate reuse."""
+    from nnscaler.cli.mixed_module import ModuleParallelizeConfigAdapter
+    from nnscaler.cli.trainer_args import TrainerArgs
+    from nnscaler.policies import fn
+
+    # 1. policies.fn directly accepts a dict spec.
+    graph = _trace(tmp_path / 'fn_ir', nlayers=2)
+    dist_graph = fn(graph, ComputeConfig(1, 1), {'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}}]}})
+    assert dist_graph is not None
+
+    # 2. MixedModule.resolve_compute_config expands spec + extends into a plain dict,
+    #    so editing a base YAML file invalidates reuse='match' and triggers regeneration on reuse='moo'.
+    cfg_dir = tmp_path / 'exp'
+    cfg_dir.mkdir()
+    base_file = cfg_dir / 'base.yaml'
+    child_file = cfg_dir / 'child.yaml'
+    base_file.write_text('memory:\n  rules: []\n', encoding='utf-8')
+    child_file.write_text('extends: base.yaml\n', encoding='utf-8')
+
+    trainer_yaml = cfg_dir / 'train.yaml'
+    trainer_yaml.write_text(
+        f"""
+model:
+  type: tests.policies.test_yaml_policy._TwoLayerRegionModel
+optimizer:
+  type: torch.optim.SGD
+  args: {{lr: 0.01}}
+dataset:
+  type: torch.utils.data.TensorDataset
+pas_policy: yaml
+gen_savedir: {tmp_path / 'file_gen'}
+gen_reuse: moo
+max_epochs: 1
+compute_config:
+  plan_ngpus: 1
+  runtime_ngpus: 1
+  use_end2end: true
+  pas_config:
+    spec: {child_file}
+""",
+        encoding='utf-8',
+    )
+    ta = TrainerArgs.from_yaml(str(trainer_yaml))
+    mm = ModuleParallelizeConfigAdapter(ta)
+    resolved_cc_1 = mm.resolve_compute_config()
+    assert resolved_cc_1.pas_config['spec'] == {'memory': {'rules': []}}
+    # Caller's original compute_config keeps the file path string unchanged.
+    assert ta.compute_config.pas_config['spec'] == str(child_file)
+
+    gen_dir = tmp_path / 'file_gen'
+    parallelize(
+        _TwoLayerRegionModel(),
+        {'x': torch.randn(4, 8, requires_grad=True)},
+        mm.resolved_pas_policy,
+        resolved_cc_1,
+        gen_savedir=gen_dir,
+        reuse='moo',
+        load_module=False,
+    )
+    assert 'nnscaler.runtime.function.checkpoint(' not in first(gen_dir.rglob('gencode0.py')).read_text()
+
+    # Edit the extended base file: resolve_compute_config reflects the change and invalidates reuse.
+    base_file.write_text(
+        'memory:\n  rules:\n    - {match: {region: single}, mode: recompute}\n',
+        encoding='utf-8',
+    )
+    resolved_cc_2 = mm.resolve_compute_config()
+    assert resolved_cc_2.pas_config['spec'] == {
+        'memory': {'rules': [{'match': {'region': 'single'}, 'mode': 'recompute'}]},
+    }
+    with pytest.raises(RuntimeError):
+        parallelize(
+            _TwoLayerRegionModel(),
+            {'x': torch.randn(4, 8, requires_grad=True)},
+            mm.resolved_pas_policy,
+            resolved_cc_2,
+            gen_savedir=gen_dir,
+            reuse='match',
+            load_module=False,
+        )
+    parallelize(
+        _TwoLayerRegionModel(),
+        {'x': torch.randn(4, 8, requires_grad=True)},
+        mm.resolved_pas_policy,
+        resolved_cc_2,
+        gen_savedir=gen_dir,
+        reuse='moo',
+        load_module=False,
+    )
+    assert first(gen_dir.rglob('gencode0.py')).read_text().count(
+        'nnscaler.runtime.function.checkpoint('
+    ) == 1
+
+
+def test_cli_trainer_args_yaml_policy_path_and_inline_dict(tmp_path):
+    """TrainerArgs.from_yaml accepts a YAML path or an inline dict in pas_config['spec']."""
+    from nnscaler.cli.trainer_args import TrainerArgs
+
+    cfg_dir = tmp_path / 'exp'
+    cfg_dir.mkdir()
+    policy_file = cfg_dir / 'my_policy.yaml'
+    policy_file.write_text('memory:\n  rules:\n    - {match: {module_type: TinyBlock}}\n', encoding='utf-8')
+
+    # Case 1: file path in pas_config.spec.
+    trainer_yaml = cfg_dir / 'train.yaml'
+    trainer_yaml.write_text(
+        f"""
+model:
+  type: tests.policies.test_yaml_policy._SingleOpRegionModel
+optimizer:
+  type: torch.optim.SGD
+  args: {{lr: 0.01}}
+dataset:
+  type: torch.utils.data.TensorDataset
+pas_policy: yaml
+max_epochs: 1
+compute_config:
+  plan_ngpus: 1
+  runtime_ngpus: 1
+  use_end2end: true
+  pas_config:
+    spec: {policy_file}
+""",
+        encoding='utf-8',
+    )
+    ta = TrainerArgs.from_yaml(str(trainer_yaml))
+    assert ta.resolved_pas_policy == 'yaml'
+    assert ta.compute_config.pas_config['spec'] == str(policy_file)
+
+    # Case 2: inline dict in pas_config.spec.
+    inline_yaml = cfg_dir / 'train_inline.yaml'
+    inline_yaml.write_text(
+        """
+model:
+  type: tests.policies.test_yaml_policy._SingleOpRegionModel
+optimizer:
+  type: torch.optim.SGD
+  args: {lr: 0.01}
+dataset:
+  type: torch.utils.data.TensorDataset
+pas_policy: yaml
+max_epochs: 1
+compute_config:
+  plan_ngpus: 1
+  runtime_ngpus: 1
+  use_end2end: true
+  pas_config:
+    spec:
+      memory:
+        rules:
+          - {match: {region: single}, mode: recompute}
+""",
+        encoding='utf-8',
+    )
+    ta_inline = TrainerArgs.from_yaml(str(inline_yaml))
+    assert ta_inline.resolved_pas_policy == 'yaml'
+    assert isinstance(ta_inline.compute_config.pas_config['spec'], dict)
+
+
+
