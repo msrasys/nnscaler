@@ -164,6 +164,35 @@
   - **Observed Failure**: `Gather` emits `chunk(idx, dim=0, ranks=[0, 1])` paired with `split_allgather(mul, dim=0, ranks=[0, 1])` on independent dynamic dimensions.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #6 (`SCW-1.6`): `Matmul` and `ScaledDotProductAttention` Reject Valid PyTorch Broadcasted Batch/Head Dimensions
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Operator Annotation Completeness*: standard broadcastable batch dimensions in `torch.matmul` and `F.scaled_dot_product_attention` must trace, parse, and partition cleanly).
+- **Affected Locations**: [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L374), [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L4535)
+- **Description**: `Matmul` asserts `tuple(input.shape[:-2]) == tuple(other.shape[:-2])`, rejecting valid broadcasted batched matmuls such as `(2, 1, 3, 4) @ (1, 5, 4, 6) -> (2, 5, 3, 6)`. `ScaledDotProductAttention` reuses `value`'s batch/head identifiers for `query` and `key`, failing alignment when singleton dimensions broadcast (e.g. `q=(2, 3, 4, 8), k=(1, 3, 6, 8), v=(1, 3, 6, 5)`).
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn, torch.nn.functional as F
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class BMat(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.w = nn.Parameter(torch.randn(1, 5, 4, 6))
+      def forward(self, x):
+          return torch.matmul(x, self.w)
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(BMat(), {'x': torch.randn(2, 1, 3, 4)}, 'dp',
+                  ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `AssertionError: broadcast of matmul (bmm) is not supported` (and `RuntimeError: the exist identifier a value 2 is not equal to the new value 1` for `scaled_dot_product_attention`).
+- **Status**: Fixed & Verified
+
+
 
 
 

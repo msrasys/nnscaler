@@ -522,6 +522,62 @@ def EinSum(equation: str, *operands, signature = None):
     return CubeEinSum(*operands, equation=equation, signature=signature)
 
 
+def _broadcast_prefix_dims(
+    tensors: List[IRTensor],
+    prefix_ndims: List[int],
+    iterator: Iterable[str],
+) -> Tuple[List[List[str]], List[str]]:
+    """Annotate broadcasted leading batch dimensions across `tensors` using `iterator`."""
+    max_ndim = max(prefix_ndims, default=0)
+    if max_ndim == 0:
+        return [[] for _ in tensors], []
+    base_labels = [next(iterator) for _ in range(max_ndim)]
+    ins_ofst = [max_ndim - nd for nd in prefix_ndims]
+    ins_anno = [base_labels[-nd:] if nd > 0 else [] for nd in prefix_ndims]
+    ins_shape = [[1] * ins_ofst[idx] + list(t.shape[:nd]) for idx, (t, nd) in enumerate(zip(tensors, prefix_ndims))]
+    out_anno: List[str] = []
+    for dim in range(max_ndim):
+        dim_annos = [None if dim - ins_ofst[idx] < 0 else anno[dim - ins_ofst[idx]] for idx, anno in enumerate(ins_anno)]
+        base_lbl = base_labels[dim]
+        dyn_idxs = [
+            idx for idx, anno in enumerate(dim_annos)
+            if anno is not None and not tensors[idx].dim_tracks[dim - ins_ofst[idx]].is_constant
+        ]
+        dyn_vids = {tensors[idx].dim_tracks[dim - ins_ofst[idx]].value_id for idx in dyn_idxs}
+        all_same = all(s[dim] == ins_shape[0][dim] for s in ins_shape)
+        if all_same and ins_shape[0][dim] == 1 and dyn_idxs:
+            for idx, anno in enumerate(dim_annos):
+                if anno is not None and idx not in dyn_idxs:
+                    ins_anno[idx][dim - ins_ofst[idx]] = '1'
+            if len(dyn_vids) == 1:
+                out_anno.append(base_lbl)
+            else:
+                for idx in dyn_idxs:
+                    ins_anno[idx][dim - ins_ofst[idx]] = '1'
+                out_anno.append('?')
+        elif all_same:
+            out_anno.append(base_lbl)
+        else:
+            not_one_shape = [s[dim] for s in ins_shape if s[dim] != 1]
+            if len(not_one_shape) > 0 and not all(s == not_one_shape[0] for s in not_one_shape):
+                raise ValueError(f"cannot broadcast batch dimensions for tensors: {tensors}")
+            has_dyn_one = any(
+                anno is not None and ins_shape[idx][dim] == 1
+                and not tensors[idx].dim_tracks[dim - ins_ofst[idx]].is_constant
+                for idx, anno in enumerate(dim_annos)
+            )
+            b_lbl = base_lbl + '^' if has_dyn_one else base_lbl
+            out_anno.append(b_lbl)
+            for idx, anno in enumerate(dim_annos):
+                if anno is None:
+                    continue
+                if ins_shape[idx][dim] == 1:
+                    ins_anno[idx][dim - ins_ofst[idx]] = '1'
+                elif has_dyn_one:
+                    ins_anno[idx][dim - ins_ofst[idx]] = b_lbl
+    return ins_anno, out_anno
+
+
 def Matmul(input, other, *, out=None, signature=None):
     """
     torch.matmul
@@ -529,17 +585,28 @@ def Matmul(input, other, *, out=None, signature=None):
     """
     signature = 'torch.matmul'
     assert out is None
+    if len(input.shape) >= 2 and len(other.shape) >= 2 and (len(input.shape) > 2 or len(other.shape) > 2):
+        gener = iter(string.ascii_lowercase)
+        m_id, k_id, n_id = next(gener), next(gener), next(gener)
+        (b_lhs, b_rhs), b_out = _broadcast_prefix_dims(
+            [input, other], [len(input.shape) - 2, len(other.shape) - 2], gener
+        )
+        anno = OpAnno.create_op_str(
+            [b_lhs + [m_id, f'{k_id}+'], b_rhs + [f'{k_id}+', n_id]],
+            [b_out + [m_id, n_id]],
+        )
+        return IRDimops(Matmul, 'matmul', signature, [anno], [input, other])
     annos = [
         'k+, k+ -> 1',
         'm k+, k+ n -> m n',
         'k+, k+ n -> n',
         'm k+, k+ -> m',
+        'k+, * k+ n -> * n',
+        '* m k+, k+ -> * m',
         '* m k+, k+ n -> * m n',
         'm k+, * k+ n -> * m n',
-        '* m k+, * k+ n -> * m n'  # TODO: broadcast
+        '* m k+, * k+ n -> * m n',
     ]
-    if len(input.shape) > 2 and len(other.shape) > 2:
-        assert tuple(input.shape[:-2]) == tuple(other.shape[:-2]), "broadcast of matmul (bmm) is not supported"
     return IRDimops(Matmul, 'matmul', signature, annos, [input, other])
 
 
@@ -4714,34 +4781,73 @@ def ScaledDotProductAttention(query, key, value, attn_mask=None, dropout_p=0.0,
     if not isinstance(query, IRTensor) or not isinstance(key, IRTensor) or not isinstance(value, IRTensor):
         raise ValueError(f'query: {query}, key: {key}, value: {value} should be IRTensor, something went wrong.')
     gener = iter(string.ascii_lowercase)
-    value_anno = ShapeAnno.create_shape_str(value.shape, iterator=gener)
-    value_anno[-2] += '^'
-    key_anno = copy.copy(value_anno)
-    key_anno[-1] = next(gener) + '^'
-    query_anno = copy.copy(key_anno)
-    query_anno[-2] = next(gener)
-    # A dynamic is_causal (e.g. a graph input) can be True at runtime, even if it is False when tracing.
+    enable_gqa = kwargs.get('enable_gqa', False)
+    is_gqa = bool(_unwrap_value(enable_gqa)) or (isinstance(enable_gqa, IRObject) and not enable_gqa.is_constant)
+    if (
+        is_gqa
+        and len(query.shape) >= 3 and len(key.shape) >= 3 and len(value.shape) >= 3
+        and query.shape[-3] != key.shape[-3] and key.shape[-3] != 1
+    ):
+        if query.shape[:-3] == key.shape[:-3] == value.shape[:-3]:
+            b_shared = [next(gener) for _ in range(len(value.shape) - 3)]
+            b_q, b_k, b_v, b_out = list(b_shared), list(b_shared), list(b_shared), list(b_shared)
+        else:
+            (b_q, b_k, b_v), b_out = _broadcast_prefix_dims(
+                [query, key, value],
+                [len(query.shape) - 3, len(key.shape) - 3, len(value.shape) - 3],
+                gener,
+            )
+        qh_id = next(gener) + '^'
+        kvh_id = next(gener) + '^'
+        q_prefix = b_q + [qh_id]
+        k_prefix = b_k + [kvh_id]
+        v_prefix = b_v + [kvh_id]
+        out_prefix = b_out + [qh_id]
+    elif query.shape[:-2] == key.shape[:-2] == value.shape[:-2]:
+        b_shared = [next(gener) for _ in range(len(value.shape) - 2)]
+        q_prefix, k_prefix, v_prefix, out_prefix = (
+            list(b_shared), list(b_shared), list(b_shared), list(b_shared)
+        )
+    else:
+        (q_prefix, k_prefix, v_prefix), out_prefix = _broadcast_prefix_dims(
+            [query, key, value],
+            [len(query.shape) - 2, len(key.shape) - 2, len(value.shape) - 2],
+            gener,
+        )
+    kv_seq_id = next(gener) + '^'
+    v_dim_id = next(gener)
+    qk_dim_id = next(gener) + '^'
+    q_seq_id = next(gener)
     is_causal_maybe = _unwrap_value(is_causal) or (isinstance(is_causal, IRObject) and not is_causal.is_constant)
     if is_causal_maybe or attn_mask is not None:
-        query_anno[-2] += '^'
-    out_anno = copy.copy(query_anno)
-    out_anno[-1] = value_anno[-1]
+        q_seq_id += '^'
+    value_anno = v_prefix + [kv_seq_id, v_dim_id]
+    key_anno = k_prefix + [kv_seq_id, qk_dim_id]
+    query_anno = q_prefix + [q_seq_id, qk_dim_id]
+    out_anno = out_prefix + [q_seq_id, v_dim_id]
     if attn_mask is not None:
         if not isinstance(attn_mask, IRTensor):
             raise ValueError(f'attn_mask: {attn_mask} should be IRTensor, something went wrong.')
-        if len(attn_mask.shape) < 2 or len(attn_mask.shape) > len(query.shape):
-            raise ValueError(f'attn_mask shape {attn_mask.shape} is not supported, while query shape is {query.shape}')
+        if len(attn_mask.shape) < 2 or len(attn_mask.shape) > len(out_anno):
+            raise ValueError(f'attn_mask shape {attn_mask.shape} is not supported, while query/output shape has rank {len(out_anno)}')
         attn_mask_anno = []
-        # Query identifiers that cannot be partitioned while the mask stays whole (see `_broadcast_dim`).
-        # They are frozen in all annotations sharing them (query, key, value and output).
         frozen_identifiers = []
-        # the anno of attn_mask will conbine query and attn_mask shape except last dimension,
-        # the last dimension of the attn_mask anno will be the same as key penultimate dimension
         for index in range(len(attn_mask.shape) - 1):
-            share, freeze = _broadcast_dim(attn_mask, -2-index, query, -2-index)
-            attn_mask_anno.insert(0, query_anno[-2-index] if share else '1')
-            if freeze and not query_anno[-2-index].endswith('^'):
-                frozen_identifiers.append(query_anno[-2-index])
+            target_dim = -2 - index
+            if index == 0:
+                share, freeze = _broadcast_dim(attn_mask, target_dim, query, -2)
+                ref_ident = query_anno[-2]
+            else:
+                owners = [
+                    (t, target_dim) for t in (query, key, value)
+                    if len(t.shape) >= -target_dim and t.shape[target_dim] != 1
+                ]
+                owner_t, owner_d = owners[0] if owners else (query, target_dim if len(query.shape) >= -target_dim else -2)
+                share, freeze = _broadcast_dim(attn_mask, target_dim, owner_t, owner_d)
+                ref_ident = out_anno[target_dim]
+            attn_mask_anno.insert(0, ref_ident if share else '1')
+            if freeze and not ref_ident.endswith('^') and ref_ident not in ('1', '?'):
+                frozen_identifiers.append(ref_ident)
         if frozen_identifiers:
             def _freeze(annos):
                 return [a + '^' if a in frozen_identifiers else a for a in annos]
