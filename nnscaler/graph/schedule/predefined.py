@@ -207,7 +207,7 @@ class PredefinedSched:
                 segment = fsegs[sid] if (step - ofst) % 2 == 0 else fsegs[sid].mirror
                 mb_idx = fw_idx if (step - ofst) % 2 == 0 else fw_idx - bw_ofst[sid]
                 # append for execution
-                if mb_idx < 0 or mb_idx >= num_microbatches: continue
+                if segment is None or mb_idx < 0 or mb_idx >= num_microbatches: continue
                 sched.add_segment(segment, mb_idx, step)
         sched.finish()
         return sched
@@ -353,6 +353,7 @@ class PredefinedSched:
                 seg = fsegs[op.stage_index]
                 if str(op.computation_type) == 'B':
                     seg = seg.mirror
+                if seg is None: continue
                 sched.add_segment(seg, op.microbatch_index, step)
 
         sched.finish()
@@ -393,7 +394,7 @@ class PredefinedSched:
                 segment = fb_fsegs[sid] if (step - ofst) % 2 == 0 else fb_fsegs[sid].mirror
                 mb_idx = fw_idx if (step - ofst) % 2 == 0 else fw_idx - bw_ofst[sid]
                 # append for execution
-                if mb_idx < 0 or mb_idx >= num_microbatches: continue
+                if segment is None or mb_idx < 0 or mb_idx >= num_microbatches: continue
                 sched.add_segment(segment, mb_idx, step)
 
         # insert
@@ -458,7 +459,7 @@ class PredefinedSched:
             for sid in range(num_stages):
                 segment = fsegs[sid] if step < middle_step else fsegs[sid].mirror
                 mb_idx = step - fwait_steps[sid] if step < middle_step else step - middle_step - bwait_steps[sid]
-                if mb_idx < 0 or mb_idx >= num_microbatches: continue
+                if segment is None or mb_idx < 0 or mb_idx >= num_microbatches: continue
                 sched.add_segment(segment, mb_idx, step)
         sched.finish()
         return sched
@@ -496,19 +497,17 @@ class PredefinedSched:
             sched.add_segment(fsegs[1], micro_batch_id=mid, step=max(1, 1+ofst-3))  # tight compact
             sched.add_segment(fsegs[2], micro_batch_id=mid, step=2+ofst)
             sched.add_segment(fsegs[3], micro_batch_id=mid, step=3+ofst)
-            sched.add_segment(fsegs[3].mirror, micro_batch_id=mid, step=4+ofst, span=2)
-            sched.add_segment(fsegs[2].mirror, micro_batch_id=mid, step=6+ofst, span=2)
-            sched.add_segment(fsegs[1].mirror, micro_batch_id=mid, step=8+ofst, span=2)
-            sched.add_segment(fsegs[0].mirror, micro_batch_id=mid, step=10+ofst, span=2)
+            for idx, bstep in ((3, 4+ofst), (2, 6+ofst), (1, 8+ofst), (0, 10+ofst)):
+                if fsegs[idx].mirror is not None:
+                    sched.add_segment(fsegs[idx].mirror, micro_batch_id=mid, step=bstep, span=2)
             # second micro-batch
             sched.add_segment(fsegs[0], micro_batch_id=mid+1, step=2+ofst)
             sched.add_segment(fsegs[1], micro_batch_id=mid+1, step=3+ofst)
             sched.add_segment(fsegs[2], micro_batch_id=mid+1, step=4+ofst)
             sched.add_segment(fsegs[3], micro_batch_id=mid+1, step=6+ofst)
-            sched.add_segment(fsegs[3].mirror, micro_batch_id=mid+1, step=8+ofst, span=2)
-            sched.add_segment(fsegs[2].mirror, micro_batch_id=mid+1, step=10+ofst, span=2)
-            sched.add_segment(fsegs[1].mirror, micro_batch_id=mid+1, step=12+ofst, span=2)
-            sched.add_segment(fsegs[0].mirror, micro_batch_id=mid+1, step=14+ofst, span=2)
+            for idx, bstep in ((3, 8+ofst), (2, 10+ofst), (1, 12+ofst), (0, 14+ofst)):
+                if fsegs[idx].mirror is not None:
+                    sched.add_segment(fsegs[idx].mirror, micro_batch_id=mid+1, step=bstep, span=2)
             # update
             mid += 2
         sched.finish()

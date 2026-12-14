@@ -290,6 +290,39 @@
   - **Observed Failure**: `RuntimeError: Attribute '_input_metadata' is invalid for this instance of _C._FunctionBase.`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #11 (`SCW-2.3`): Pipeline Schedulers (`1f1b`, `gpipe`, `1f1b_interleaved`, `1f1b_plus`, `chimera_direct`) Crash When a Prefix Stage Has No Backward Mirror
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Schedule Totality*: pipeline schedulers must support stages with `fseg.mirror is None`, e.g., frozen vision/audio encoders or preprocessing stages, just as `zero_bubble` does).
+- **Affected Locations**: [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L207), [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L235), [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L393), [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L459), [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L499)
+- **Description**: When an early pipeline stage has no trainable parameters and no grad-requiring inputs (`fseg.mirror is None`), `sched_1f1b`, `sched_1f1b_interleaved`, `sched_1f1b_plus`, `sched_gpipe`, and `sched_chimera_direct` unconditionally pass `fseg.mirror` (`None`) into `sched.add_segment(...)`, crashing in `Block.__init__` with `AssertionError: Expected IRCell, but got <class 'NoneType'>: None`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class FrozenPrefixPP(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.f1 = nn.Linear(4, 4, bias=False); self.f1.weight.requires_grad = False
+          self.f2 = nn.Linear(4, 4, bias=False); self.f2.weight.requires_grad = False
+          self.head = nn.Linear(4, 4, bias=False)
+      def forward(self, data):
+          return self.head(torch.relu(self.f2(self.f1(data)))).sum()
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(FrozenPrefixPP(), {'data': torch.randn(2, 4)}, 'pp',
+                  ComputeConfig(2, 2, use_end2end=True, trace_strategy='cpu',
+                                pas_config={'pipeline_nmicros': 2, 'pipeline_nstages': 2, 'pipeline_scheduler': '1f1b'}),
+                  gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Expected IRCell, but got <class 'NoneType'>: None`
+- **Status**: Fixed & Verified
+
+
 
 
 
