@@ -801,6 +801,45 @@
   - **Observed Failure**: `ValueError: Default process group has not been initialized, please make sure to call init_process_group.`
 - **Status**: Fixed & Verified
 
+---
+
+### Round 2 — Deep Unblocked SCW Audit
+
+---
+
+### Issue #29 (`SCW-2.5`): `PlanBase._place_dataloader` Captures Stale Loop Variable `block.span`, Crashing Multi-Span Schedules (`chimera_direct`) or Misordering DataLoaders
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Schedule Topological & Span Safety*: `DataLoader` blocks must be placed at `step` prior to their consumer block's start step and within `[0, self.nsteps - 1]` for non-consumer ranks, independent of unrelated block spans).
+- **Affected Location**: [nnscaler/nnscaler/graph/schedule/schedplan.py](nnscaler/nnscaler/graph/schedule/schedplan.py#L482)
+- **Description**: Uncovered during Round-2 SCW testing of `chimera_direct` end-to-end pipelines after fixing Issue #11. Inside `PlanBase._place_dataloader`, nested helper `insert_block(dl, mid, step)` accidentally indexes `self._step_blocks[step + block.span - 1]` using the leaked loop variable `block` from the outer `for block in blocks:` loop!
+  1. On stages that do not directly consume `dl` (e.g. stages 1–3 in pipeline parallelism), line 504 calls `insert_block(dl, mid, self.nsteps - 1)` *outside* the `block` loop. In schedules whose last visited block has `span > 1` (such as `chimera_direct`, where backward blocks have `span = 2`), `step + block.span - 1 == self.nsteps`, crashing with `IndexError: list index out of range`!
+  2. Even on consumer stages, if the first consumer block has `block.span > 1`, `step + block.span - 1 > step`, placing `dl_block` *after* `block`'s start step in `topo_sort()` so the segment executes before `next(dataloader)`!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class FourLinearPP(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.layers = nn.ModuleList([nn.Linear(8, 8, bias=False) for _ in range(4)])
+      def forward(self, data):
+          x = data
+          for l in self.layers: x = l(x)
+          return x.sum()
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(FourLinearPP(), {'data': torch.randn(4, 8)}, 'pp',
+                  ComputeConfig(4, 4, use_end2end=True, trace_strategy='cpu',
+                                pas_config={'pipeline_nmicros': 2, 'pipeline_nstages': 4, 'pipeline_scheduler': 'chimera_direct'}),
+                  gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `IndexError: list index out of range` in `PlanBase._place_dataloader -> insert_block`.
+- **Status**: Fixed & Verified
+
+
 
 
 

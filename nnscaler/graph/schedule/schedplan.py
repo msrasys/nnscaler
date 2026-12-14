@@ -477,10 +477,9 @@ class PlanBase:
         """
         def insert_block(dl, mid, step):
             dl_block = Block(dl, mid, 1, self._stream_config.dataloader)
-            # print(f'inserting microbatch {mid} at step {step} before {segment.name}{segment.cid}')
             self._blocks.append(dl_block)
-            self._step_blocks[step+block.span-1].insert(0, dl_block)
-            self._block_start_step[dl_block] = step+block.span-1
+            self._step_blocks[step].insert(0, dl_block)
+            self._block_start_step[dl_block] = step
 
         # insert dataloaders to its devices before the first required segment
         for dl in self._dependency.dataloaders:
