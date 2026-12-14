@@ -418,6 +418,115 @@ def test_transform_rule():
         assert sub3.kwargs['z'] == 10
 
 
+class _DynViewRuntimeModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(10, 10)
+
+    def forward(self, x: torch.Tensor, h: int):
+        x = self.fc(x)
+        return mock_view_with_obj(x, h=h) + mock_view_with_rule(x, h=h)
+
+
+class _DynCreatorRuntimeModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(4))
+
+    def forward(self, sz: tuple):
+        return torch.ones(sz, device='cuda') * self.w
+
+
+def _pas_dynamic_kwarg_runtime(graph, cfg):
+    from nnscaler.policies import OpPlan, OpPartition, get_pas_ops
+
+    for op in get_pas_ops(graph):
+        if op.name in ('mock_view_with_obj', 'mock_view_with_rule', 'ones'):
+            yield OpPlan(op, partition=OpPartition(input=0, dim=0))
+
+
+def _worker_dynamic_kwarg_runtime(gen_dir: str):
+    from nnscaler.parallel import ComputeConfig, parallelize
+
+    nnscaler.init()
+    torch.manual_seed(42)
+    m1 = _DynViewRuntimeModel()
+    ref1 = _DynViewRuntimeModel()
+    ref1.load_state_dict(m1.state_dict())
+    ref1.cuda()
+
+    pm1 = parallelize(
+        m1,
+        {'x': torch.randn(40, 10), 'h': 4},
+        _pas_dynamic_kwarg_runtime,
+        ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+        gen_savedir=f'{gen_dir}/view',
+        load_module=True,
+    )
+    pm1.cuda()
+
+    # Run with a different h (4 -> 8) and compare outputs, input grad, and parameter grads against eager.
+    torch.manual_seed(123)
+    x = torch.randn(40, 10, device='cuda', requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    out = pm1(x, 8)
+    out_ref = ref1(x_ref, 8)
+    assert out.shape == out_ref.shape == (8, 50)
+    assert torch.allclose(out, out_ref, atol=1e-5, rtol=1e-5)
+
+    out.sum().backward()
+    out_ref.sum().backward()
+    pm1.sync_grad()
+    assert torch.allclose(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    for (n, p), (_, pr) in zip(pm1.named_parameters(), ref1.named_parameters()):
+        assert torch.allclose(p.grad, pr.grad, atol=1e-5, rtol=1e-5), n
+
+    # Non-divisible h must be rejected by exact_div at runtime.
+    with pytest.raises(ValueError, match='not divisible'):
+        pm1(x.detach(), 5)
+
+    # Creator op with whole-container dynamic size tuple (`partition_size`).
+    torch.manual_seed(42)
+    m2 = _DynCreatorRuntimeModel()
+    ref2 = _DynCreatorRuntimeModel()
+    ref2.load_state_dict(m2.state_dict())
+    ref2.cuda()
+
+    pm2 = parallelize(
+        m2,
+        {'sz': (8, 4)},
+        _pas_dynamic_kwarg_runtime,
+        ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+        gen_savedir=f'{gen_dir}/creator',
+        load_module=True,
+    )
+    pm2.cuda()
+
+    out2 = pm2((12, 4))
+    out2_ref = ref2((12, 4))
+    assert out2.shape == out2_ref.shape == (12, 4)
+    assert torch.allclose(out2, out2_ref, atol=1e-5, rtol=1e-5)
+
+    out2.sum().backward()
+    out2_ref.sum().backward()
+    pm2.sync_grad()
+    pm2_w = next(pm2.parameters())
+    assert torch.allclose(pm2_w.grad, ref2.w.grad, atol=1e-5, rtol=1e-5)
+
+    # Non-divisible size dim must be rejected by partition_size at runtime.
+    with pytest.raises(ValueError, match='not divisible'):
+        pm2((5, 4))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason='requires >= 2 GPUs')
+def test_register_partition_dynamic_kwarg_runtime_2gpu():
+    from ...launch_torchrun import launch_torchrun
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        launch_torchrun(2, _worker_dynamic_kwarg_runtime, tempdir)
+
+
+
 def mock_select(x: torch.Tensor, selected_rows: torch.Tensor):
     return x[selected_rows, :]
 
