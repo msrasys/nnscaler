@@ -240,6 +240,29 @@
   - **Observed Failure**: `ZeroDivisionError: integer division or modulo by zero`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #9 (`SCW-2.1`): Split Backward (`backward_input` + `backward_weight`) Silently Drops Gradients for Stage Parameters Disconnected from Stage Inputs
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Split-Backward Equivalence*: `backward_input` followed by `backward_weight` must produce identical input AND parameter gradients to `torch.autograd.backward` for all differentiable stage outputs).
+- **Affected Location**: [nnscaler/nnscaler/runtime/_patch_torch_pipelining_backend.py](nnscaler/nnscaler/runtime/_patch_torch_pipelining_backend.py#L119)
+- **Description**: `get_param_groups` only creates parameter backward groups for nodes intersecting paths between `outputs` and `inputs` (`stage_inputs`). When a stage output (or additive/auxiliary loss term) depends on a trainable `nn.Parameter` without passing through a grad-requiring stage activation input, that parameter is omitted from `param_groups`, leaving `p.grad = None` after `backward_weight`!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch, torch.nn as nn
+  from nnscaler.runtime.executor import Executor
+  p = nn.Parameter(torch.tensor([2.0]))
+  x = torch.tensor([1.5], requires_grad=True)
+  o1, o2 = Executor.fexecute('seg', lambda t: (2.0 * t, 3.0 * p), x, requires_grad=True)
+  dx = Executor.backward_input('seg', (x,), (o1, o2), (torch.ones_like(o1), torch.ones_like(o2)), (p,))
+  Executor.backward_weight('seg', (p,))
+  assert p.grad is not None and torch.allclose(p.grad, torch.tensor([3.0])), f'Got p.grad={p.grad}'
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Got p.grad=None`
+- **Status**: Fixed & Verified
+
+
 
 
 

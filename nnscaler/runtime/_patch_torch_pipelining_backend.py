@@ -184,6 +184,26 @@ def _autograd_grad_for_inputs(
     return tuple(result)
 
 
+def _collect_reachable_targets(
+    roots: list[Node], targets: set[Node]
+) -> set[Node]:
+    """Walk forward along ``next_functions`` from ``roots`` to find reachable ``targets``."""
+    seen: set[Node] = set()
+    found_targets: set[Node] = set()
+    q: collections.deque[Node] = collections.deque(r for r in roots if r is not None)
+    while q:
+        fn = q.popleft()
+        if fn in seen:
+            continue
+        seen.add(fn)
+        if fn in targets:
+            found_targets.add(fn)
+        for next_fn, _ in fn.next_functions:
+            if next_fn is not None and next_fn not in seen:
+                q.append(next_fn)
+    return found_targets
+
+
 def stage_backward_input(
     stage_outputs_or_loss: list[torch.Tensor],
     output_grads: list[torch.Tensor] | None,
@@ -228,9 +248,23 @@ def stage_backward_input(
     )
 
     reverse_edges_dict = construct_reverse_graph(stage_output_grad_fns)
+    inputs_closure, _ = reverse_closure(stage_input_grad_fns, set(), reverse_edges_dict)
     param_groups = get_param_groups(
         stage_input_grad_fns, weight_grad_fns, reverse_edges_dict
     )
+
+    # Handle stage outputs that depend on trainable weights without passing through stage inputs
+    # (these nodes are outside `inputs_closure`, so `_autograd_grad_for_inputs` does not visit them).
+    weight_grad_fns_set = set(weight_grad_fns)
+    direct_weight_outputs: list[tuple[Node, int, torch.Tensor, set[Node], torch.Tensor]] = []
+    for out_t, out_g in zip(valid_outputs, valid_output_grads):
+        out_fn = _get_grad_fn_or_grad_acc(out_t)
+        if out_fn is None or out_fn in inputs_closure or out_g is None:
+            continue
+        reached_weights = _collect_reachable_targets([out_fn], weight_grad_fns_set)
+        if reached_weights:
+            out_nr = out_t.output_nr if out_t.grad_fn is not None else 0
+            direct_weight_outputs.append((out_fn, out_nr, out_g, reached_weights, out_t))
 
     handles = []
     try:
@@ -269,6 +303,17 @@ def stage_backward_input(
                     inp.grad = dinput
                 else:
                     inp.grad += dinput
+
+        for out_fn, out_nr, out_g, reached_weights, out_t in direct_weight_outputs:
+            grads_slot = (None,) * out_nr + (out_g,)
+            param_groups.append(
+                {
+                    "params": reached_weights,
+                    "intermediates": [out_fn],
+                    "grads": [grads_slot],
+                    "_keep_alive": [out_t.view_as(out_t)],
+                }
+            )
 
         # drop output side graph state we no longer need. Views cannot be detached
         # in place; their graph is dropped when the caller releases the tensor.
@@ -339,6 +384,7 @@ def stage_backward_weight(
                     weights_edges,
                     grad_outputs=valid_grad_outputs,
                     retain_graph=retain_graph,
+                    allow_unused=True,
                 )
 
                 del param_group["grads"]
@@ -351,6 +397,8 @@ def stage_backward_weight(
                 # reducer hooks fire. `weight` is a leaf, so this only accumulates
                 # into its grad and does not recompute input gradients.
                 for grad_acc, dweight in zip(param_group["params"], dweights):
+                    if dweight is None:
+                        continue
                     weight, _ = grad_acc_to_weight[grad_acc]
                     torch.autograd.backward([weight], grad_tensors=[dweight])
                 # for grad_acc, dw in zip(param_group["params"], dweights):
@@ -360,6 +408,7 @@ def stage_backward_weight(
                 #     else:
                 #         weight.grad += dw
         finally:
+            param_group.pop("_keep_alive", None)
             for handle in handles:
                 handle.remove()
     return tuple(weight_grads)
