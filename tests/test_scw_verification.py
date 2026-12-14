@@ -14,6 +14,7 @@ from nnscaler import ComputeConfig, mark_dynamic, parallelize
 from nnscaler.graph.gener.rvd.layout import RVDLayout
 from nnscaler.graph.tracer import concrete_trace
 from nnscaler.ir.tensor import IRFullTensor
+from nnscaler.runtime.executor import Executor
 from nnscaler.utils import get_dynamic
 
 from .utils import replace_all_device_with
@@ -124,5 +125,45 @@ def test_scw1_einsum_bmatmul_sdpa_gather_and_rvd_zero(tmp_path):
     for i, st in enumerate(subs):
         st._device = (i,)
     assert RVDLayout.togrid(ft, subs).D == (1, 2)
+
+
+def test_scw2_split_backward_direct_weight_and_pynode():
+    class CustomLinearFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, w):
+            ctx.save_for_backward(x, w)
+            return x @ w.t()
+
+        @staticmethod
+        def backward(ctx, go):
+            x, w = ctx.saved_tensors
+            return (go @ w if ctx.needs_input_grad[0] else None), (go.t() @ x if ctx.needs_input_grad[1] else None)
+
+    w1 = nn.Parameter(torch.randn(3, 4))
+    w2 = nn.Parameter(torch.randn(3, 3))
+    p_direct = nn.Parameter(torch.tensor([2.5, -1.5]))
+    x = torch.randn(2, 4, requires_grad=True)
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    w1_ref = nn.Parameter(w1.detach().clone())
+    w2_ref = nn.Parameter(w2.detach().clone())
+    p_ref = nn.Parameter(p_direct.detach().clone())
+    o1_ref = CustomLinearFn.apply(CustomLinearFn.apply(x_ref, w1_ref) * 1.5, w2_ref)
+    o2_ref = 3.0 * p_ref
+    torch.autograd.backward([o1_ref, o2_ref], [torch.ones_like(o1_ref), torch.ones_like(o2_ref)])
+
+    o1, o2 = Executor.fexecute(
+        'scw_seg',
+        lambda t: (CustomLinearFn.apply(CustomLinearFn.apply(t, w1) * 1.5, w2), 3.0 * p_direct),
+        x,
+        requires_grad=True,
+    )
+    dx = Executor.backward_input('scw_seg', (x,), (o1, o2), (torch.ones_like(o1), torch.ones_like(o2)), (w1, w2, p_direct))
+    Executor.backward_weight('scw_seg', (w1, w2, p_direct))
+    assert torch.allclose(dx, x_ref.grad, atol=1e-5)
+    assert torch.allclose(w1.grad, w1_ref.grad, atol=1e-5)
+    assert torch.allclose(w2.grad, w2_ref.grad, atol=1e-5)
+    assert torch.allclose(p_direct.grad, p_ref.grad, atol=1e-5)
+
 
 

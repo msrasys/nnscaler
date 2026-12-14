@@ -262,6 +262,35 @@
   - **Observed Failure**: `AssertionError: Got p.grad=None`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #10 (`SCW-2.2`): Split Backward (`stage_backward_weight`) Crashes on Custom Python `torch.autograd.Function` (`PyNode`) Boundaries
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Split-Backward Equivalence*: stages containing custom `torch.autograd.Function` ops, including differentiable adapters and custom kernels, must not crash during `backward_weight`).
+- **Affected Location**: [nnscaler/nnscaler/runtime/_patch_torch_pipelining_backend.py](nnscaler/nnscaler/runtime/_patch_torch_pipelining_backend.py#L334)
+- **Description**: During `stage_backward_weight`, constructing `GradientEdge(grad_fn, 0)` or passing a `PyNode` (`torch.autograd.function.BackwardCFunction`) to `torch.autograd.backward` / `Variable._execution_engine.run_backward` accesses `_input_metadata` or re-runs `PyNode` improperly on PyTorch 2.10, raising `RuntimeError: Attribute '_input_metadata' is invalid for this instance of _C._FunctionBase`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch, torch.nn as nn
+  from nnscaler.runtime.executor import Executor
+  class CustomLinear(torch.autograd.Function):
+      @staticmethod
+      def forward(ctx, x, w): ctx.save_for_backward(x, w); return x @ w.t()
+      @staticmethod
+      def backward(ctx, go):
+          x, w = ctx.saved_tensors
+          return (go @ w if ctx.needs_input_grad[0] else None), (go.t() @ x if ctx.needs_input_grad[1] else None)
+  w = nn.Parameter(torch.randn(3, 4))
+  x = torch.randn(2, 4, requires_grad=True)
+  out = Executor.fexecute('seg', lambda t: CustomLinear.apply(t, w), x, requires_grad=True)
+  Executor.backward_input('seg', (x,), (out,), (torch.ones_like(out),), (w,))
+  Executor.backward_weight('seg', (w,))
+  "
+  ```
+  - **Observed Failure**: `RuntimeError: Attribute '_input_metadata' is invalid for this instance of _C._FunctionBase.`
+- **Status**: Fixed & Verified
+
+
 
 
 

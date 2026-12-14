@@ -186,22 +186,26 @@ def _autograd_grad_for_inputs(
 
 def _collect_reachable_targets(
     roots: list[Node], targets: set[Node]
-) -> set[Node]:
-    """Walk forward along ``next_functions`` from ``roots`` to find reachable ``targets``."""
+) -> tuple[set[Node], bool]:
+    """Walk forward along ``next_functions`` from ``roots`` to find reachable ``targets`` and any Python autograd Function."""
     seen: set[Node] = set()
     found_targets: set[Node] = set()
+    has_pynode = False
+    pynode_cls = getattr(torch.autograd.function, "BackwardCFunction", ())
     q: collections.deque[Node] = collections.deque(r for r in roots if r is not None)
     while q:
         fn = q.popleft()
         if fn in seen:
             continue
         seen.add(fn)
+        if pynode_cls and isinstance(fn, pynode_cls):
+            has_pynode = True
         if fn in targets:
             found_targets.add(fn)
         for next_fn, _ in fn.next_functions:
             if next_fn is not None and next_fn not in seen:
                 q.append(next_fn)
-    return found_targets
+    return found_targets, has_pynode
 
 
 def stage_backward_input(
@@ -252,6 +256,9 @@ def stage_backward_input(
     param_groups = get_param_groups(
         stage_input_grad_fns, weight_grad_fns, reverse_edges_dict
     )
+    _, graph_has_pynode = _collect_reachable_targets(
+        stage_output_grad_fns, set(weight_grad_fns)
+    )
 
     # Handle stage outputs that depend on trainable weights without passing through stage inputs
     # (these nodes are outside `inputs_closure`, so `_autograd_grad_for_inputs` does not visit them).
@@ -261,7 +268,7 @@ def stage_backward_input(
         out_fn = _get_grad_fn_or_grad_acc(out_t)
         if out_fn is None or out_fn in inputs_closure or out_g is None:
             continue
-        reached_weights = _collect_reachable_targets([out_fn], weight_grad_fns_set)
+        reached_weights, _ = _collect_reachable_targets([out_fn], weight_grad_fns_set)
         if reached_weights:
             out_nr = out_t.output_nr if out_t.grad_fn is not None else 0
             direct_weight_outputs.append((out_fn, out_nr, out_g, reached_weights, out_t))
@@ -314,6 +321,12 @@ def stage_backward_input(
                     "_keep_alive": [out_t.view_as(out_t)],
                 }
             )
+
+        # Python autograd.Function (`BackwardCFunction`) wrappers hold a weak_ptr to their C++ PyNode;
+        # detaching all stage outputs before `stage_backward_weight` would expire that weak_ptr.
+        if graph_has_pynode and param_groups:
+            keep_views = [t.view_as(t) for t in valid_outputs]
+            param_groups[-1].setdefault("_keep_alive", []).extend(keep_views)
 
         # drop output side graph state we no longer need. Views cannot be detached
         # in place; their graph is dropped when the caller releases the tensor.
