@@ -882,6 +882,8 @@ class Trainer:
         logger.info(f"Saving checkpoint to {str(ckpt_file.parent)}")
         ckpt_file.parent.mkdir(parents=True, exist_ok=True)
         self.checkpointer.save(state_dict, ckpt_file)
+        if checkpoint_config.save_last or (checkpoint_config.save_best and loss <= self.train_status.best_loss):
+            self.checkpointer.flush()
 
         # save last
         if checkpoint_config.save_last:

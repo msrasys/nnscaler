@@ -525,6 +525,31 @@
   - **Observed Failure**: `AttributeError: 'int' object has no attribute 'cpu'` (and distributed hang in `load_deduped_state_dict`).
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #19 (`SCW-4.2`): `Checkpointer.copy_for_rank` Destroys Existing `last`/`best` Checkpoints Before Validating Source, and `Trainer._save_checkpoint` Races Async Serialization Runners
+- **SCW Domain & Violated Invariant**: `SCW-4` (*Crash-Safe Checkpoint Publication*: publishing `last`/`best` must never delete an existing valid checkpoint before verifying the new source checkpoint exists on disk and async serialization writes are flushed).
+- **Affected Locations**: [nnscaler/nnscaler/cli/serialization.py](nnscaler/nnscaler/cli/serialization.py#L329), [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L884)
+- **Description**: `Checkpointer.copy_for_rank` calls `self.remove_for_rank(dst, rank)` *before* checking `if not src_f.exists(): raise FileNotFoundError(...)` or `if symlink and src.parent != dst.parent: raise ValueError(...)`. Furthermore, `Trainer._save_checkpoint` invokes `copy_for_rank` for `last` and `best` immediately after `self.checkpointer.save(...)` without waiting for async `SerializationRunner` writes to complete.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch
+  from pathlib import Path
+  from nnscaler.cli.serialization import Checkpointer
+  with tempfile.TemporaryDirectory() as d:
+      ckpt = Checkpointer(format='pt')
+      last = Path(d) / 'last'; last.mkdir()
+      torch.save({'ok': 1}, last / '0.ckpt')
+      try: ckpt.copy_for_rank(Path(d) / 'missing', last, rank=0)
+      except FileNotFoundError: pass
+      assert (last / '0.ckpt').exists(), 'Existing last/0.ckpt was deleted!'
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Existing last/0.ckpt was deleted!`
+- **Status**: Fixed & Verified
+
+
 
 
 

@@ -325,11 +325,8 @@ class Checkpointer:
             symlink (`bool`, *optional*, defaults to `False`):
                 Whether to create a symbolic link instead of copying the file.
         """
-        self.remove_for_rank(dst, rank)
-
         src = Path(src).resolve()
         dst = Path(dst).resolve()
-        dst.mkdir(parents=True, exist_ok=True)
 
         src_f = Path(src) / f"{rank}{self.suffix}"
         dst_f = Path(dst) / f"{rank}{self.suffix}"
@@ -342,6 +339,9 @@ class Checkpointer:
             # so we can create relative symlink safely
             if src.parent != dst.parent:
                 raise ValueError("Cannot create symlink when source and destination are not in the same directory.")
+
+        dst.mkdir(parents=True, exist_ok=True)
+        self.remove_for_rank(dst, rank)
 
         if symlink:
             self._create_symlink_with_retry(Path('..') / src.name / src_f.name, dst_f)
