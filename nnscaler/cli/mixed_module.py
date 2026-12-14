@@ -417,13 +417,16 @@ def parallelize_model(
     # Setting it to object.__new__ will be wrong
     # Deleting the __new__ method will also be wrong
     # See more https://github.com/python/cpython/issues/105888
+    orig_custom_new = {m: m.__dict__.get('__new__') for m in parallel_sub_modules}
+
     def _patch_new():
         for m in parallel_sub_modules:
             m.__new__ = __parallel__new__
 
     def _restore_new():
         for m in parallel_sub_modules:
-            m.__new__ = _default_new
+            saved_new = orig_custom_new.get(m)
+            m.__new__ = saved_new if saved_new is not None else _default_new
 
     # parallelize modules hook
     def __parallel__new__(cls, *args, **kwargs):
@@ -431,8 +434,9 @@ def parallelize_model(
             _restore_new()
             # it can go here when a subclass module of a parallelized module is instantiated
             if cls not in parallel_sub_modules:
-                # TODO: pass *args and **kwargs?
-                return cls.__new__(cls)
+                if cls.__new__ is object.__new__:
+                    return object.__new__(cls)
+                return cls.__new__(cls, *args, **kwargs)
             else:
                 if cls in paralleled_sub_modules:
                     logger.warning(

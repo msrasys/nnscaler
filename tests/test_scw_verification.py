@@ -6,16 +6,28 @@ Self-Checking Workload (SCW) regression and invariant suite (arXiv:2612.15270v1)
 Covers SCW-1 through SCW-6 end-to-end correctness properties and issues #1-#34.
 """
 
+from dataclasses import asdict
+
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from nnscaler import ComputeConfig, mark_dynamic, parallelize
+from nnscaler.cli.loggers.tensorboard import TensorBoardLogger
+from nnscaler.cli.serialization import Checkpointer
+from nnscaler.cli.train_hook import AggregatedTrainHook
+from nnscaler.cli.trainer import TrainStatus, Trainer
 from nnscaler.graph.gener.rvd.layout import RVDLayout
 from nnscaler.graph.tracer import concrete_trace
+from nnscaler.integration.lightning.pytorch.strategy import NnScalerStrategy
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.runtime.executor import Executor
-from nnscaler.utils import get_dynamic
+from nnscaler.runtime.f16_optimizer import MixedPrecisionAdamW
+from nnscaler.runtime.gnorm import calcuate_gnorm
+from nnscaler.runtime.hybrid_optimizer import HybridLRScheduler, HybridOptimizer
+from nnscaler.runtime.serialization import load as ns_load, save as ns_save
+from nnscaler.utils import get_dynamic, nested_state_equal
 
 from .utils import replace_all_device_with
 
@@ -164,6 +176,90 @@ def test_scw2_split_backward_direct_weight_and_pynode():
     assert torch.allclose(w1.grad, w1_ref.grad, atol=1e-5)
     assert torch.allclose(w2.grad, w2_ref.grad, atol=1e-5)
     assert torch.allclose(p_direct.grad, p_ref.grad, atol=1e-5)
+
+
+def test_scw3_4_5_6_helpers(tmp_path):
+    norm, grads = calcuate_gnorm([], device=None)
+    assert norm.item() == 0.0 and grads == []
+
+    if torch.cuda.is_available():
+        p1 = nn.Parameter(torch.tensor([2.0], dtype=torch.float16, device='cuda'))
+        p2 = nn.Parameter(torch.tensor([5.0], dtype=torch.float16, device='cuda'))
+        opt = MixedPrecisionAdamW(
+            [{'params': [p1], 'weight_decay': 0.1}, {'params': [p2], 'weight_decay': 0.2}],
+            lr=0.1,
+        )
+        p1.grad = torch.tensor([0.5], dtype=torch.float16, device='cuda')
+        p2.grad = None
+        opt.step()
+        assert p2.item() == 5.0
+        opt.load_state_dict(opt.state_dict())
+
+    p_sgd = nn.Parameter(torch.tensor([1.0]))
+    s_opt = torch.optim.SGD([{'params': [p_sgd], 'initial_lr': 0.1}], lr=0.1)
+    ho = object.__new__(HybridOptimizer)
+    ho.optimizers = [s_opt]
+    ho.param_groups = s_opt.param_groups
+    hs = HybridLRScheduler(
+        ho,
+        {'schedulers': [{'type': torch.optim.lr_scheduler.StepLR, 'options': {'step_size': 2, 'gamma': 0.5}}]},
+        last_epoch=4,
+    )
+    assert hs.schedulers[0].last_epoch == 5
+
+    # Checkpointer.copy_for_rank destination safety
+    ckpt = Checkpointer(format='pt')
+    last_dir = tmp_path / 'last'
+    last_dir.mkdir()
+    torch.save({'ok': 1}, last_dir / '0.ckpt')
+    with pytest.raises(FileNotFoundError):
+        ckpt.copy_for_rank(tmp_path / 'missing', last_dir, rank=0)
+    assert (last_dir / '0.ckpt').exists()
+
+    # Safetensors aliased cross-dtype view rejection (no silent dtype corruption) & OrderedDict._metadata preservation
+    x = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    f_alias = tmp_path / 'alias.safetensors'
+    with pytest.raises(RuntimeError):
+        ns_save({'f': x, 'i': x.view(torch.int32)}, f_alias, format='safetensors')
+
+    bn_sd = nn.BatchNorm1d(4).state_dict()
+    del bn_sd['num_batches_tracked']
+    f_bn = tmp_path / 'bn.safetensors'
+    ns_save(bn_sd, f_bn, format='safetensors')
+    with pytest.raises(RuntimeError):
+        nn.BatchNorm1d(4).load_state_dict(ns_load(f_bn, format='safetensors'), strict=True)
+
+    assert nested_state_equal({'rng': torch.arange(8)}, {'rng': torch.arange(8)})
+    with pytest.raises(ValueError):
+        ComputeConfig(1, 1, use_zero=1, zero_ngroups=0)
+
+    # TrainStatus.best_loss, TensorBoardLogger isolation, _expire_checkpoints, NnScalerStrategy pre-init
+    assert asdict(TrainStatus(best_loss=0.5, finished_train_steps=3)) == {'best_loss': 0.5, 'finished_train_steps': 3}
+
+    d1, d2 = tmp_path / 'tb1', tmp_path / 'tb2'
+    tb1 = TensorBoardLogger('exp', str(d1)); tb1.setup({}); tb1.log_metrics({'loss': 1.0}, step=0, tag='train'); tb1.finalize()
+    tb2 = TensorBoardLogger('exp', str(d2)); tb2.setup({}); tb2.log_metrics({'loss': 2.0}, step=0, tag='train'); tb2.finalize()
+    assert len(list(d2.rglob('*tfevents*'))) > 0
+
+    ck_root = tmp_path / 'prune'
+    (ck_root / '0000-0001').mkdir(parents=True); (ck_root / '0000-0001' / '0.ckpt').write_bytes(b'1')
+    (ck_root / '0000-0002').mkdir(parents=True); (ck_root / '0000-0002' / '0.ckpt').write_bytes(b'2')
+    (ck_root / 'notes').mkdir()
+    (ck_root / 'notes-0000').mkdir(); (ck_root / 'notes-0000' / 'keep.txt').write_text('ok')
+    dummy_tr = object.__new__(Trainer)
+    dummy_tr.checkpointer = Checkpointer()
+    dummy_tr.hook = AggregatedTrainHook([])
+    dummy_tr.train_args = type('A', (), {'checkpoint': type('C', (), {'save_dir': ck_root, 'keep_last_n_checkpoints': 1})()})()
+    Trainer._expire_checkpoints(dummy_tr)
+    assert not (ck_root / '0000-0001').exists()
+    assert (ck_root / '0000-0002').exists()
+    assert (ck_root / 'notes').exists()
+    assert (ck_root / 'notes-0000' / 'keep.txt').exists()
+
+    strat = NnScalerStrategy(compute_config=ComputeConfig(1, 1, use_end2end=True), pas_policy='dp')
+    assert strat.broadcast('x') == 'x'
+    assert torch.equal(strat.reduce(torch.tensor([1.0])), torch.tensor([1.0]))
+
 
 
 

@@ -779,6 +779,29 @@
     - `Trainer.log_metrics(..., step=0) logged step=10 instead of 0!`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #28 (`SCW-6.3`): `NnScalerStrategy.broadcast` / `reduce` Crash Before Process-Group Init and `mixed_module.py` Clobbers Custom `__new__`
+- **SCW Domain & Violated Invariant**: `SCW-6` (*Lightning & MixedModule Lifecycle Safety*: uninitialized process-group fallbacks in `NnScalerStrategy` must return inputs without raising, and `parallelize_model` in `mixed_module.py` must restore original `__new__` methods on target classes).
+- **Affected Locations**: [nnscaler/nnscaler/integration/lightning/pytorch/strategy.py](nnscaler/nnscaler/integration/lightning/pytorch/strategy.py#L394), [nnscaler/nnscaler/integration/lightning/pytorch/strategy.py](nnscaler/nnscaler/integration/lightning/pytorch/strategy.py#L422), [nnscaler/nnscaler/cli/mixed_module.py](nnscaler/nnscaler/cli/mixed_module.py#L424)
+- **Description**:
+  1. Unlike `NnScalerStrategy.barrier()`, `broadcast()` and `reduce()` execute `assert torch.distributed.get_backend() == "nccl"` *before* `if not _distributed_is_initialized(): return ...`, raising `ValueError: Default process group has not been initialized` when called pre-init.
+  2. `mixed_module.py` overwrites `m.__new__ = _default_new` in `_restore_new()` without saving any custom `__new__` originally defined on `m.__dict__`, permanently breaking subsequent instantiations of custom-`__new__` `nn.Module` subclasses.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch
+  from nnscaler import ComputeConfig
+  from nnscaler.integration.lightning.pytorch.strategy import NnScalerStrategy
+  s = NnScalerStrategy(compute_config=ComputeConfig(1, 1, use_end2end=True), pas_policy='dp')
+  s.broadcast('hello')
+  s.reduce(torch.tensor([1.0]))
+  "
+  ```
+  - **Observed Failure**: `ValueError: Default process group has not been initialized, please make sure to call init_process_group.`
+- **Status**: Fixed & Verified
+
+
 
 
 

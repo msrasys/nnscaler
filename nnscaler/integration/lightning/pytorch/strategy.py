@@ -391,10 +391,10 @@ class NnScalerStrategy(ParallelStrategy):
 
     @override
     def broadcast(self, obj: TBroadcast, src: int = 0) -> TBroadcast:
-        assert torch.distributed.get_backend() == "nccl", "nnscaler only supports nccl backend"
-
         if not _distributed_is_initialized():
             return obj
+
+        assert torch.distributed.get_backend() == "nccl", "nnscaler only supports nccl backend"
 
         obj = [obj]
         torch.distributed.broadcast_object_list(obj, src, group=_group.WORLD)
@@ -419,10 +419,10 @@ class NnScalerStrategy(ParallelStrategy):
             reduced value, except when the input was not a tensor the output remains is unchanged
 
         """
-        assert torch.distributed.get_backend() == "nccl", "nnscaler only supports nccl backend"
-
         if not _distributed_is_initialized() or not isinstance(tensor, Tensor):
             return tensor
+
+        assert torch.distributed.get_backend() == "nccl", "nnscaler only supports nccl backend"
 
         op: Optional[ReduceOp]
         if isinstance(reduce_op, str):
