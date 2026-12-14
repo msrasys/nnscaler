@@ -552,14 +552,14 @@ class ModelGraph:
         return self._ir_cell2idx[op.ir_cell]
 
     def reconstruct_scope_tree(self):
-        fw_cube_nodes = self.ir_graph.select(ntype=IRFwOperation)
+        fw_cube_nodes = [
+            node for node in self.ir_graph.select(ntype=IRFwOperation)
+            if not isinstance(node, IRGraphAnchor)
+        ]
         root = ScopeNode('root', None)
         db = self.cost_database.db
 
         for i, node in enumerate(fw_cube_nodes):
-            # filter out the anchor nodes, since they don't have module stack
-            if isinstance(node, IRGraphAnchor):
-                continue
             if isinstance(node, IRDimops):
                 if not self.cost_database.exist(node):
                     fw_span = 0
@@ -696,20 +696,26 @@ class ModelGraph:
         if len(recompute_modules) == 0:
             return 0, []
 
-        def fetch_module(scope_node: ScopeNode, prefix: List[str]):
+        def fetch_module(scope_node: ScopeNode, type_prefix: List[str], attr_prefix: List[str]):
             if scope_node.node is not None:
                 return []
             if scope_node.is_root:
-                next_prefix = copy.deepcopy(prefix)
+                next_type_prefix = copy.deepcopy(type_prefix)
+                next_attr_prefix = copy.deepcopy(attr_prefix)
             else:
-                next_prefix = prefix + [scope_node.module_type.__name__]
-            cur_name = '.'.join(next_prefix)
+                next_type_prefix = type_prefix + [scope_node.module_type.__name__]
+                next_attr_prefix = attr_prefix + [scope_node.name]
+            cur_type_name = '.'.join(next_type_prefix)
+            cur_attr_name = '.'.join(next_attr_prefix)
             for module in recompute_modules:
-                if module in cur_name:
+                if (
+                    (cur_attr_name and (cur_attr_name == module or cur_attr_name.endswith('.' + module)))
+                    or (cur_type_name and module in cur_type_name)
+                ):
                     return [scope_node]
             ret = []
             for child in scope_node.children:
-                ret += fetch_module(child, next_prefix)
+                ret += fetch_module(child, next_type_prefix, next_attr_prefix)
             return ret
 
         # the root module's name is not tracked in the tracer, to enable recomputing the
@@ -717,7 +723,7 @@ class ModelGraph:
         if 'ROOT' in recompute_modules:
             modules = [self.scope_tree_root]
         else:
-            modules = fetch_module(self.scope_tree_root, [])
+            modules = fetch_module(self.scope_tree_root, [], [])
             if len(recompute_modules) == 1 and self.autodist_config.recompute_ratio < 1.0:
                 boundary = max(1, int(len(modules) * self.autodist_config.recompute_ratio))
                 modules = modules[:boundary]

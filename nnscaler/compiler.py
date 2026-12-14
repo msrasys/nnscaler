@@ -131,8 +131,7 @@ def compile(model: Union[torch.nn.Module, SemanticModel], *args,
             compile_ranks = list(range(0, ndevices, local_ndevs))
             compile_group = DeviceGroup().get_group(compile_ranks)
 
-        if DeviceGroup().local_rank == 0:
-
+        def _run_local_rank0_compile():
             compile_start = time.time()
             resource = nnscaler.runtime.resource.EnvResource()
 
@@ -246,17 +245,12 @@ def compile(model: Union[torch.nn.Module, SemanticModel], *args,
             span = time.time() - start
             _logger.info('finish planpass on diff-fusion operations: {:.2f} s'.format(span))
 
-            # execplan.visualize(outfile='plan.png')
-
             # plan pass for computation grouping
             if not graph.sched:
                 start = time.time()
                 execplan = Grouping.apply(execplan)
                 span = time.time() - start
                 _logger.info('finish planpass on grouping operations: {:.2f} s'.format(span))
-
-            # execplan.graph.reset_dependency()
-            # execplan.analyze(outfile='execplan.png')
 
             start = time.time()
             local_world_size = DeviceGroup().local_world_size
@@ -284,11 +278,31 @@ def compile(model: Union[torch.nn.Module, SemanticModel], *args,
             compile_time = compile_end - compile_start
             _logger.info('compile time: {:.2f} seconds'.format(compile_time))
 
+        compile_exc: Optional[BaseException] = None
+        if DeviceGroup().local_rank == 0:
+            try:
+                _run_local_rank0_compile()
+            except Exception as e:
+                _logger.exception(f"Error during @compile on rank {DeviceGroup().rank}: {e}")
+                compile_exc = e
+
         if torch.distributed.is_initialized():
             if DeviceGroup().local_rank != 0 and CompileFlag.worker_sleep > 0:
                 _logger.info(f'rank [{DeviceGroup().rank}] starts sleeping {CompileFlag.worker_sleep} seconds...')
                 time.sleep(CompileFlag.worker_sleep)
+            err_msgs = [None] * DeviceGroup().world_size
+            torch.distributed.all_gather_object(
+                err_msgs,
+                f'{type(compile_exc).__name__}: {compile_exc}' if compile_exc is not None else None,
+            )
+            first_err = next((m for m in err_msgs if m is not None), None)
+            if first_err is not None:
+                if compile_exc is not None:
+                    raise compile_exc
+                raise RuntimeError(f"Compilation failed on compiling rank: {first_err}")
             torch.distributed.barrier()
+        elif compile_exc is not None:
+            raise compile_exc
 
         # load module
         filename = filename.format(myrank)

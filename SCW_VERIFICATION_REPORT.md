@@ -683,6 +683,45 @@
   - **Observed Failures**: `ZeroDivisionError: integer division or modulo by zero` and `IndexError: list index out of range`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #25 (`SCW-5.4`): AutoDist & `@compile` Defects (Graph Anchors, `recompute_modules` Attribute Paths, Non-Power-of-Two Cost Lookup, Mixed Frozen/Trainable Op Weights, `mem_constraint` Double-Scaling, and `@compile` Rank Stranding)
+- **SCW Domain & Violated Invariant**: `SCW-5` (*AutoDist & Compiler Soundness*: `pas_autodist` and `@compile` must handle graph anchors, module attribute paths in `recompute_modules`, arbitrary device counts, mixed-grad ops, accurate byte bounds, and distributed compile failure propagation).
+- **Affected Locations**:
+  1. [nnscaler/nnscaler/autodist/model_graph.py](nnscaler/nnscaler/autodist/model_graph.py#L559) (`reconstruct_scope_tree` skips `IRGraphAnchor` while advancing `idx`, desynchronizing scope intervals from `operator_list` indices and raising `RuntimeError: [0, 2] not in [1, 3]`).
+  2. [nnscaler/nnscaler/autodist/model_graph.py](nnscaler/nnscaler/autodist/model_graph.py#L705) (`init_recompute_nodes` builds scope names from `module_type.__name__` instead of qualified module attribute paths, so `recompute_modules='encoder'` fails to match `self.encoder`).
+  3. [nnscaler/nnscaler/autodist/cost_database.py](nnscaler/nnscaler/autodist/cost_database.py#L405) (`query_comm_time` looks up `intra_{dev_num}.json`, raising `KeyError: 'intra_3.json'` when `dev_num` is not a bundled power of two, and `profile_ops` blocks indefinitely on `results.get()` if a profiling worker exits early).
+  4. [nnscaler/nnscaler/autodist/spmd_solver.py](nnscaler/nnscaler/autodist/spmd_solver.py#L658) (`calc_partition_cost` asserts all parameter inputs of an op have identical `requires_grad` instead of charging weight-update communication only to trainable weights).
+  5. [nnscaler/nnscaler/autodist/apis.py](nnscaler/nnscaler/autodist/apis.py#L84) (`parallelize_graph` multiplies `autodist_config.memory_constraint`—already in bytes—by `1024 * 1024 * 1024` a second time).
+  6. [nnscaler/nnscaler/compiler.py](nnscaler/nnscaler/compiler.py#L199) (`@compile` runs tracing/policy only on local rank 0 without broadcasting compile failure status before peer ranks enter `gather`/`barrier`).
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn, nnscaler
+  from nnscaler import ComputeConfig, parallelize
+  from tests.utils import replace_all_device_with
+
+  class AnchorMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.encoder = nn.Linear(8, 8, bias=False)
+          self.head = nn.Linear(8, 8, bias=False)
+      def forward(self, data):
+          x = self.encoder(data)
+          nnscaler.graph.parser.register.anchor('mid')
+          return self.head(x).sum()
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(AnchorMod(), {'data': torch.randn(4, 8)}, 'autodist',
+                  ComputeConfig(2, 2, use_end2end=True, trace_strategy='cpu',
+                                pas_config={'mem_constraint': 4, 'recompute_modules': 'encoder'}),
+                  gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failures**: `RuntimeError: [0, 2] not in [1, 3]`, `KeyError: 'intra_3.json'`, and `recompute_modules='encoder'` failing to match `self.encoder`.
+- **Status**: Fixed & Verified
+
+
 
 
 

@@ -650,19 +650,28 @@ class SPMDSolver:
         is_train = self.autodist_config.is_train
         tgt_p = self._op_partitions[op_idx][partition_idx]
         if is_train:
-            # only calculate the communication cost for the weight that requires gradient
-            weights_require_grad = []
-            for in_tensor in tgt_p.operator.ir_cell.inputs():
-                if isinstance(in_tensor, IRTensor) and in_tensor.is_param():
-                    weights_require_grad.append(in_tensor.requires_grad)
-            # currently not support the case that there are two weights, one requires grad, the other not
-            # TODO: support this case when we encounter it.
-            assert all(weights_require_grad) or not any(
-                weights_require_grad
-            ), f'expect all weights require grad or not, got {weights_require_grad}'
+            # only calculate the communication cost for weights that require gradient
+            weights_require_grad = [
+                in_tensor.requires_grad
+                for in_tensor in tgt_p.operator.ir_cell.inputs()
+                if isinstance(in_tensor, IRTensor) and in_tensor.is_param()
+            ]
             if isinstance(tgt_p, OpPartition) and any(weights_require_grad):
                 weight_comm_time = self.cost_database.calc_weight_update_time(
                     cur_partition=tgt_p)
+                if not all(weights_require_grad):
+                    total_param_bytes = sum(
+                        t.nelement() * t.dtype.itemsize
+                        for t in tgt_p.operator.ir_cell.inputs()
+                        if isinstance(t, IRTensor) and t.is_param()
+                    )
+                    trainable_param_bytes = sum(
+                        t.nelement() * t.dtype.itemsize
+                        for t in tgt_p.operator.ir_cell.inputs()
+                        if isinstance(t, IRTensor) and t.is_param() and t.requires_grad
+                    )
+                    if total_param_bytes > 0:
+                        weight_comm_time *= trainable_param_bytes / total_param_bytes
             else:
                 weight_comm_time = 0
         else:

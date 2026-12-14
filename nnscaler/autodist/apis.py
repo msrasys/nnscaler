@@ -81,9 +81,9 @@ def pre_estimate_mem(graph: ModelGraph):
     _logger.info(
         f'estimated minimum memory per device {to_mb(min_single_dev_mem)} MB')
     mem_constraint = graph.autodist_config.memory_constraint
-    if min_single_dev_mem > mem_constraint * 1024 * 1024 * 1024:
+    if min_single_dev_mem > mem_constraint:
         raise RuntimeError(
-            f'est min mem: {to_gb(min_single_dev_mem)} GB vs mem constraint: {mem_constraint} GB, '
+            f'est min mem: {to_gb(min_single_dev_mem)} GB vs mem constraint: {to_gb(mem_constraint)} GB, '
             + 'model is too large for current resources, try to ' +
             'reduce batch size, add more devices or increase zero group size')
 

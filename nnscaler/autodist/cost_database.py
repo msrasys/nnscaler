@@ -124,7 +124,10 @@ def _load_comm_data(profile_dir: Path, plan_ngpus: int) -> Dict[str, Dict[str, L
         info = {}
         dev = 2
         prev_info = None
-        while dev <= plan_ngpus:
+        bound = 2
+        while bound < plan_ngpus:
+            bound *= 2
+        while dev <= max(plan_ngpus, bound):
             fname = f'intra_{dev}.json'
             if not (path / fname).exists():
                 if strict or prev_info is None:
@@ -191,10 +194,26 @@ class CostDatabase:
                 processes.append(p)
                 p.start()
 
-            # put queue.get() before join to avoid deadlock
-            for p in processes:
-                ret = results.get()
-                insert_profile_info(ret)
+            # Poll queue with short timeout so worker crashes raise instead of hanging forever
+            import queue as _pyqueue
+            collected = 0
+            while collected < len(processes):
+                try:
+                    ret = results.get(timeout=1.0)
+                    insert_profile_info(ret)
+                    collected += 1
+                except _pyqueue.Empty:
+                    failed_procs = [p for p in processes if not p.is_alive() and p.exitcode not in (None, 0)]
+                    if failed_procs:
+                        for p in processes:
+                            if p.is_alive():
+                                p.terminate()
+                            p.join()
+                        results.close()
+                        raise RuntimeError(
+                            f"AutoDist parallel profiling worker failed with exit code(s): "
+                            f"{[p.exitcode for p in failed_procs]}"
+                        )
             results.close()
 
             for p in processes:
@@ -399,10 +418,18 @@ class CostDatabase:
             return (profiled_metrics.fw_span + profiled_metrics.bw_span) / 1000
 
     def primitive_to_cost(self, dev_num: int, byte_size: int, primitive: str):
-        if byte_size == 0:
+        if byte_size == 0 or dev_num <= 1:
             return 0
         size_mb = byte_size / 1024 / 1024
         device_setting = f'intra_{dev_num}.json'
+        if device_setting not in self.comm_info:
+            avail = sorted(
+                (int(k[len('intra_'):-len('.json')]), k)
+                for k in self.comm_info.keys()
+                if k.startswith('intra_') and k.endswith('.json')
+            )
+            ge = [k for n, k in avail if n >= dev_num]
+            device_setting = ge[0] if ge else avail[-1][1]
         sizes_in_mb, times_in_s = self.comm_info[device_setting][primitive]
         est_time = _piecewise_estimator(sizes_in_mb, times_in_s, size_mb)
         assert est_time >= 0, f'{primitive} {dev_num} comm size: {size_mb} MB, est time: {est_time} s'
