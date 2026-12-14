@@ -6,19 +6,42 @@ Self-Checking Workload (SCW) regression and invariant suite (arXiv:2612.15270v1)
 Covers SCW-1 through SCW-6 end-to-end correctness properties and issues #1-#34.
 """
 
+import copy
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import Dataset
 
 import nnscaler
-from nnscaler import ComputeConfig, mark_dynamic, parallelize
+from nnscaler import (
+    ComputeConfig,
+    build_optimizer,
+    deduped_state_dict,
+    load_deduped_state_dict,
+    load_from_rank_state_dicts,
+    load_merged_state_dict,
+    mark_dynamic,
+    merge_state_dicts,
+    parallelize,
+)
 from nnscaler.cli.loggers.tensorboard import TensorBoardLogger
 from nnscaler.cli.serialization import Checkpointer
 from nnscaler.cli.train_hook import AggregatedTrainHook
 from nnscaler.cli.trainer import TrainStatus, Trainer
+from nnscaler.cli.trainer_args import (
+    CheckpointConfig,
+    DataloaderConfig,
+    DatasetConfig,
+    LRSchedulerConfig,
+    ModelConfig,
+    OptimizerConfig,
+    TrainerArgs,
+)
 from nnscaler.graph.gener.rvd.layout import RVDLayout
 from nnscaler.graph.schedule.predefined import PredefinedSched
 from nnscaler.graph.segment import IRSegment
@@ -33,6 +56,7 @@ from nnscaler.runtime.hybrid_optimizer import HybridLRScheduler, HybridOptimizer
 from nnscaler.runtime.serialization import load as ns_load, save as ns_save
 from nnscaler.utils import get_dynamic, nested_state_equal
 
+from .launch_torchrun import launch_torchrun
 from .utils import replace_all_device_with
 
 
@@ -341,5 +365,90 @@ def test_scw3_4_5_6_helpers(tmp_path):
     assert torch.equal(strat.reduce(torch.tensor([1.0])), torch.tensor([1.0]))
 
 
+def _scw_4gpu_zero3_and_tied_zb_worker(tmp_path):
+    nnscaler.init()
+    torch.manual_seed(2026)
+
+    class OddShapesMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.s1 = nn.Parameter(torch.tensor([2.5]))
+            self.s2 = nn.Parameter(torch.tensor([1.2, -0.8]))
+            self.s3 = nn.Parameter(torch.tensor([0.5, -1.5, 2.0]))
+            self.s5 = nn.Parameter(torch.randn(5))
+            self.fc = nn.Linear(8, 8, bias=True)
+
+        def forward(self, data):
+            h = self.fc(data) * self.s1
+            return h.sum() + h[:, :2].sum() * self.s2.sum() + h[:, :3].sum() * self.s3.sum() + h[:, :5].sum() * self.s5.sum()
+
+    fresh = OddShapesMod().cuda()
+    for p in fresh.parameters():
+        dist.broadcast(p.data, src=0)
+    init_sd = {k: v.cpu().clone() for k, v in fresh.state_dict().items()}
+
+    x1 = torch.randn(4, 8, device='cuda')
+    x2 = torch.randn(4, 8, device='cuda')
+    dist.broadcast(x1, src=0)
+    dist.broadcast(x2, src=0)
+
+    opt_ref = torch.optim.AdamW(fresh.parameters(), lr=1e-2)
+    opt_ref.zero_grad()
+    loss_r1 = fresh(x1)
+    loss_r1.backward()
+    gn_r1 = torch.nn.utils.clip_grad_norm_(fresh.parameters(), 10.0)
+    opt_ref.step()
+
+    pm_z3 = parallelize(
+        OddShapesMod(),
+        {'data': x1.cpu()},
+        'dp',
+        ComputeConfig(1, 4, use_end2end=True, use_zero=3),
+        gen_savedir=tmp_path / 'z3_4',
+        reuse='override' if dist.get_rank() == 0 else 'match',
+    )
+    pm_z3.cuda()
+    load_merged_state_dict(pm_z3, init_sd)
+    opt_z3 = build_optimizer(pm_z3, torch.optim.AdamW, lr=1e-2)
+
+    loss_z1 = pm_z3.train_step([x1], scale_fn=lambda l: l * 0.25)[0]
+    pm_z3.sync_grad()
+    gn_z1 = pm_z3.clip_gnorm(10.0)[0]
+    opt_z3.step()
+
+    assert torch.allclose(loss_z1.cuda(), loss_r1, atol=1e-4)
+    assert torch.allclose(gn_z1.cpu(), gn_r1.cpu(), atol=1e-4)
+
+    msds, osds = [None] * 4, [None] * 4
+    dist.all_gather_object(msds, pm_z3.state_dict())
+    dist.all_gather_object(osds, opt_z3.state_dict())
+    merged_m, _ = merge_state_dicts(msds, osds)
+    for k, v in fresh.state_dict().items():
+        assert torch.allclose(merged_m[k].cuda(), v, atol=1e-4)
+
+    # Direct resharding to TP=2 x DP=2 ZeRO-1
+    pm_td = parallelize(
+        OddShapesMod(),
+        {'data': x1.cpu()},
+        'tp',
+        ComputeConfig(2, 4, use_end2end=True, use_zero=1),
+        gen_savedir=tmp_path / 'td_4',
+        reuse='override' if dist.get_rank() == 0 else 'match',
+    )
+    pm_td.cuda()
+    opt_td = build_optimizer(pm_td, torch.optim.AdamW, lr=1e-2)
+    load_from_rank_state_dicts(pm_td, msds, opt_td, osds)
+
+    opt_ref.zero_grad()
+    loss_r2 = fresh(x2)
+    loss_r2.backward()
+    opt_ref.step()
+
+    loss_td2 = pm_td.train_step([x2])[0]
+    opt_td.step()
+    assert torch.allclose(loss_td2.cuda(), loss_r2, atol=1e-4)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4, reason='requires 4 GPUs')
+def test_scw_4gpu_zero3_odd_shapes_and_reshard(tmp_path):
+    launch_torchrun(4, _scw_4gpu_zero3_and_tied_zb_worker, tmp_path)

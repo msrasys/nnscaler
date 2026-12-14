@@ -326,7 +326,7 @@ class _ModuleStateReader:
                 )
             )
             if is_z3_sharded:
-                if zero3.end == zero3.start:
+                if zero3.end <= zero3.start:
                     continue
                 shard_flat = (int(zero3.start), int(zero3.end))
             shards.setdefault((_track_id(meta.slicers), shard_flat), _Shard(meta.slicers, shard_flat, data))

@@ -943,34 +943,35 @@
   - **Observed Failure**: `RuntimeError: No trainable parameter found for optimizer on rank 3` on rank 3 + distributed deadlock on ranks 0–2.
 - **Status**: Fixed & Verified
 
+---
 
+### Issue #34 (`SCW-3.7` / `SCW-4.7`): ZeRO-3 Shard Offset Computation Produces `start > end` (`end - start < 0`) on Higher Ranks When `z3_rank * chunk_size > param.numel()`, Corrupting Shard Sizes Across Runtime and Checkpointing
+- **SCW Domain & Violated Invariant**: `SCW-3` & `SCW-4` (*ZeRO-3 Equal-Chunk Partition Invariant*: for every rank $r \in [0, Z)$ in a ZeRO-3 subgroup of size $Z$, $0 \le \text{start}_r \le \text{end}_r \le N$ and the padded shard length equals $\text{chunk\_size} = \lceil N / Z \rceil$).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/adapter/reducer.py](nnscaler/nnscaler/runtime/adapter/reducer.py#L1212), [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L661), [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L2281), [nnscaler/nnscaler/runtime/checkpoint.py](nnscaler/nnscaler/runtime/checkpoint.py#L329)
+- **Description**: Uncovered during Round-3 4-GPU ZeRO-3 adversarial SCW testing with parameter sizes $N \in \{1, 2, 3, 5\}$ across $Z = 4$ GPUs. In `Reducer.build_buckets`, `chunk_size = ceil(N / Z)`, `start = self._z3_rank * chunk_size`, and `end = min(start + chunk_size, N)` — **without clamping `start` to `min(..., N)`**!
+  - For $N = 1, Z = 4$ (`chunk_size = 1`): rank 2 gets `start = 2, end = 1` (`end - start = -1`), and rank 3 gets `start = 3, end = 1` (`end - start = -2`).
+  - For $N = 5, Z = 4$ (`chunk_size = 2`): rank 3 gets `start = 6, end = 5` (`end - start = -1`).
+  - Consequently, `padding = chunk_size - (end - start)` evaluates to `chunk_size + (start - end) > chunk_size` (e.g., padding a 0-element slice to length `2` or `3` instead of `chunk_size = 1`, or to length `3` instead of `chunk_size = 2`), allocating mismatched per-rank parameter shard sizes in `Reducer` AND causing `ParallelModule.load_merged_state_dict` / `trim_merged_state_dict` to crash with `RuntimeError: The size of tensor a (2) must match the size of tensor b (3) at non-singleton dimension 0`!
+- **Complete Reproduction**:
+  ```bash
+  LD_LIBRARY_PATH="/home/yomia/src/nnscaler/.venv/lib/python3.10/site-packages/nvidia/cublas/lib:${LD_LIBRARY_PATH:-}" \
+    PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/pytest -q \
+    tests/test_scw_verification.py -k test_scw_4gpu_zero3_odd_shapes_and_reshard
+  ```
+  - **Observed Failure**: `RuntimeError: The size of tensor a (2) must match the size of tensor b (3) at non-singleton dimension 0` on rank 2 and `size of tensor a (3) must match size of tensor b (5)` on rank 3.
+- **Status**: Fixed & Verified
 
+---
 
+## 3. Final Verification & Resolution Summary
 
+All **34 issues** (`#1`–`#34`) across all six Self-Checking Workload domains (`SCW-1` through `SCW-6`) have been documented with standalone reproductions, fixed at their root causes, and verified to pass with **0 remaining SCW or regression failures**:
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+| SCW Domain | Issues Resolved | End-to-End Verification & Regression Coverage |
+| :--- | :--- | :--- |
+| **`SCW-1` Frontend, IR, Dimops & RVD** | `#1`–`#8` | `tests/test_scw_verification.py` + `tests/ir`, `tests/graph` (542 tests passed, 0 failed) |
+| **`SCW-2` Pipeline Schedulers, ExecPlan & Split-Backward** | `#9`–`#12`, `#29`, `#30` | `1f1b`, `gpipe`, `1f1b_plus`, `1f1b_interleaved`, `chimera_direct`, `zero_bubble` (1-GPU, 2-GPU, 4-GPU) + `tests/execplan`, `tests/codegen` (0 failed) |
+| **`SCW-3` Reducer, ZeRO-1/3, Gnorm & Optimizers** | `#13`–`#17`, `#33`, `#34` | 2-GPU & 4-GPU ZeRO-1/ZeRO-3 odd-shape parity, `MixedPrecisionAdamW`, `HybridOptimizer`, `HybridLRScheduler`, active 0-param stages + `tests/runtime` (795 tests passed, 0 failed) |
+| **`SCW-4` Checkpoint Save, Merge, Dedup & Direct Reshard** | `#18`–`#21`, `#31`, `#32` | Sharded/deduped/merged/trimmed-broadcast/direct-reshard (`ZeRO-3 4-GPU -> TP=2xDP=2 ZeRO-1`) + `tests/parallel_module/test_checkpoint*.py`, `test_rank_checkpoint.py` (0 failed) |
+| **`SCW-5` `parallelize()` Cache, Policies, AutoDist & `@compile`** | `#22`–`#25` | `gen_savedir` isolation, `reuse='match'/'moo'` policy & input signatures, `pas_autodist`, `@compile` error propagation + `tests/autodist`, `tests/compiler`, `tests/parallel_module/test_override.py` (0 failed) |
+| **`SCW-6` CLI `Trainer`, `MixedModule`, Loggers & Lightning** | `#26`–`#28` | Dummy microbatch buffer isolation, `Trainer` epoch LR/RNG/`best_loss`/pruning, `TensorBoardLogger`, `NnScalerStrategy` + `tests/cli`, `tests/integration` (0 failed) |

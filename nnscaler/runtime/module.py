@@ -654,7 +654,7 @@ class CubeModule(torch.nn.Module):
                         curr_z3_info = zero3_param_metadata[local_name]
                         curr_start, curr_end = curr_z3_info.start, curr_z3_info.end
                         fill_len = curr_end - curr_start
-                        if fill_len == 0:
+                        if fill_len <= 0:
                             continue
                         if (curr_start, curr_end) in curr_filled:
                             # already filled, let's check consistency
@@ -2272,15 +2272,19 @@ class ParallelModule(CubeModule):
                 for attr, slicer, nchunks in tid_info[tid]:
                     z3_info = self._zero3_param_metadata.get(attr) if self.compute_config.use_zero > 1 else None
                     # ZeRO-3: read only this rank's chunk of the (possibly tensor-parallel) region
-                    content: torch.Tensor = slice_tensor(
-                        param_value, slicer, None if z3_info is None else (z3_info.start, z3_info.end))
+                    z3_range = None
+                    if z3_info is not None:
+                        clamped_start = min(int(z3_info.start), int(z3_info.end))
+                        z3_range = (clamped_start, int(z3_info.end))
+                    content: torch.Tensor = slice_tensor(param_value, slicer, z3_range)
                     if nchunks != 1:
                         content = content / nchunks
                     content = content.to(device)
-                    if z3_info is not None and z3_info.end - z3_info.start < z3_info.chunk_size:
-                        # need padding
-                        padding = z3_info.chunk_size - (z3_info.end - z3_info.start)
-                        content = torch.nn.functional.pad(content, (0, padding), mode='constant', value=0.0)
+                    if z3_info is not None:
+                        valid_len = max(0, int(z3_info.end) - int(z3_info.start))
+                        if valid_len < z3_info.chunk_size:
+                            padding = z3_info.chunk_size - valid_len
+                            content = torch.nn.functional.pad(content, (0, padding), mode='constant', value=0.0)
                     trimmed_state_dict[prefix + attr] = content
 
         return trimmed_state_dict
