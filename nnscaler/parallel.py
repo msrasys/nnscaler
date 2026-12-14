@@ -1442,11 +1442,12 @@ def parallelize(
     Args:
         module_or_module_class (Union[torch.nn.Module, Type[torch.nn.Module]]): the module or module class to be compiled
         dummy_forward_args (Dict[str, Any]): the dummy input for the module forward
-        pas_policy (Union[str,
+        pas_policy (Union[str, os.PathLike,
             Callable[[IRGraph, ComputeConfig], IRGraph],
             Callable[[IRGraph, ComputeConfig], Iterable[policies.OpPlan]]
         ]): the pas policy,
-            it can be a name of builtin policies, or a custom policy function.
+            it can be a name of builtin policies, a ``.yaml``/``.yml`` policy file path (or ``os.PathLike``),
+            or a custom policy function.
         compute_config (ComputeConfig): the environment resource
         reuse (ReuseType): specify which part can be reused.
         gen_savedir (Union[str, Path]): the directory to save generated code

@@ -159,8 +159,8 @@ def check_selector_kind(
     unknown = set(data) - keys
     if unknown:
         raise ValueError(f"{ctx} is a {kind} selector and only takes {sorted(keys)}, got {sorted(unknown)}")
-    if not required & set(data):
-        raise ValueError(f"{ctx} is a {kind} selector and requires one of {sorted(required)}")
+    if not any(as_list(data.get(k)) for k in required):
+        raise ValueError(f"{ctx} is a {kind} selector and requires a non-empty {sorted(required)}")
     for sub in as_list(data.get('exclude')):
         check_selector_kind(sub, kind, f'{ctx}.exclude')
 
@@ -209,7 +209,7 @@ class Selector:
             raise ValueError(f"Unknown keys in {ctx}: {sorted(unknown)}")
         _resolve_indices(data.get('runs'), 0, f'{ctx}.runs')
         _resolve_indices(data.get('stages'), 0, f'{ctx}.stages')
-        if 'runs' in data and not REGION_TARGET_KEYS & set(data):
+        if data.get('runs') is not None and not any(as_list(data.get(k)) for k in REGION_TARGET_KEYS):
             raise ValueError(f"{ctx}.runs counts the runs of the modules or regions given by module_type, module_path or region")
         return cls(
             module_type=tuple(_resolve_class(m, f'{ctx}.module_type') for m in as_list(data.get('module_type'))),
@@ -273,7 +273,7 @@ class Selector:
             return False
         if self.param is not None and not any(
             isinstance(t, IRSubTensor) and t.is_param() and self.param.match(t.name or '')
-            for t in node.inputs()
+            for t in node.iobjs()
         ):
             return False
         return True

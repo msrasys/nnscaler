@@ -10,12 +10,27 @@ so it supports everything an `OpPlan` policy supports and needs no profiling.
 
 ## Usage
 
-Pass a `.yaml` / `.yml` policy file directly as `pas_policy` (or use `pas_policy='yaml'` with `pas_config['spec']` for either a file path or an inline dict):
+Use the predefined `'yaml'` policy with `pas_config['spec']` (a file path or an inline dict),
+or pass a `.yaml` / `.yml` policy file directly as `pas_policy`:
 
 ```python
 from nnscaler.parallel import ComputeConfig, parallelize
 
-# Direct YAML file path:
+# Predefined 'yaml' policy with pas_config['spec'] (path or inline dict):
+parallelize(
+    model, dummy_inputs, 'yaml',
+    ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
+        'spec': 'policy.yaml',   # or load_spec('policy.yaml') / an inline dict
+        'pipeline_size': 2,
+        'pipeline_nmicros': 4,
+        'pipeline_scheduler': '1f1b_interleaved',
+    }),
+)
+
+# Direct YAML file path (or PathLike):
+# Note: when calling parallelize() directly with a file path, editing the file does not
+# automatically invalidate reuse='match'; pass load_spec('policy.yaml') in pas_config['spec']
+# or use reuse='override' while iterating.
 parallelize(
     model, dummy_inputs, 'policy.yaml',
     ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
@@ -24,21 +39,10 @@ parallelize(
         'pipeline_scheduler': '1f1b_interleaved',
     }),
 )
-
-# Or predefined 'yaml' policy with pas_config['spec'] (path or inline dict):
-parallelize(
-    model, dummy_inputs, 'yaml',
-    ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
-        'spec': 'policy.yaml',   # or an inline dict
-        'pipeline_size': 2,
-        'pipeline_nmicros': 4,
-        'pipeline_scheduler': '1f1b_interleaved',
-    }),
-)
 ```
 
 The same works in a CLI trainer config — pass a `.yaml` / `.yml` file directly to `pas_policy` (also via `--pas_policy policy.yaml`),
-or use `pas_policy: yaml` with `pas_config.spec` for an inline dict:
+or use `pas_policy: yaml` with `pas_config.spec` for an inline dict (relative paths are resolved against the current working directory):
 
 ```yaml
 pas_policy: policy.yaml
@@ -58,7 +62,7 @@ compute_config:
 ```
 
 To build a policy in code, e.g. to extend a policy file with values computed at run time,
-call `from_yaml` with a file path, YAML text or a dict, and use the result as a policy function
+call `from_yaml` with a file path or a dict, and use the result as a policy function
 (`policies.fn(graph, cfg, spec)` also accepts a dict or YAML file path directly):
 
 ```python
@@ -218,8 +222,8 @@ Rules are often easier to read than nested `exclude`, since the first matching r
 Globs use `fnmatch` syntax, so `*` also matches dots.
 
 `runs` and `stages` take an index, a slice string `"start:stop[:step]"` or a list of them.
-They work as Python indexes and slices: negative indices count from the end (`-1` is the last run or stage),
-and indices out of range select nothing.
+They work as Python indexes and slices: negative indices count from the end (`-1` is the last run or stage).
+Out-of-range integer indices raise an error for `stages`, while slices in `stages` and out-of-range indices/slices in `runs` select nothing.
 
 A run is one call of the outermost module matched by `module_type` / `module_path`,
 or one run of a region block matched by `region`.
@@ -425,7 +429,8 @@ The `pre_hook`, `post_hook` and `hook_meta` that a wrapping policy sets on an op
 and operators with hooks are recomputed like any other:
 hooks run under `torch.no_grad()` and are skipped during the backward replay of a recompute group,
 so each hook runs once per forward pass without altering autograd saved tensors.
-Hooks must therefore only observe the operator, e.g. record statistics, and not change its inputs or outputs.
+Hooks must therefore only observe the operator, e.g. record statistics,
+without mutating its inputs/outputs or advancing global RNG state (as replay does not fork RNG around hooks).
 
 ## Hook
 
@@ -443,7 +448,7 @@ hook:
 Each rule selects its operators with `match` (an operator selector) and sets at least one of `pre` or `post`
 (and optionally `meta` and `when`).
 First matching rule wins.
-A hook value can be a dotted callable path (imported via `load_type`), a Python callable (when passing a dict to `from_yaml`), or `null`.
+A hook value must be a module-level function given as a dotted callable path (imported via `load_type`), a Python callable (when passing a dict to `from_yaml`), or `null`; class methods, lambdas, local functions, and `functools.partial` are rejected.
 A winning rule replaces `(pre_hook, post_hook, hook_meta)` as a whole (omitted fields default to `None`, logging a warning if the operator already had a hook configured).
 Operators not matched by any hook rule keep whatever hook or metadata was already attached to them.
 All hooks run under `torch.no_grad()` and are skipped during backward recompute replay.
@@ -461,7 +466,7 @@ With a boolean value, a missing key counts as `false`.
 ## Composing Policies
 
 `extends` names base policy files, relative to the extending file
-(to the working directory for a policy given as a dict or YAML text):
+(to the working directory for a policy given as a dict):
 
 ```yaml
 extends: base.yaml

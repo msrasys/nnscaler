@@ -182,9 +182,12 @@ class PolicyMixin:
     def resolved_pas_policy(self):
         if self.pas_policy in _PREDEFINED_POLICIES:
             return self.pas_policy
-        if isinstance(self.pas_policy, str) and self.pas_policy.endswith(('.yaml', '.yml')):
-            return 'yaml'
-        return load_type(self.pas_policy)
+        try:
+            return load_type(self.pas_policy)
+        except Exception:
+            if isinstance(self.pas_policy, str) and self.pas_policy.endswith(('.yaml', '.yml')):
+                return 'yaml'
+            raise
 
 
 @dataclass

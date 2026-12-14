@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import copy
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -93,25 +94,23 @@ def _merge(base: Dict[str, Any], child: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_spec(source: PolicySource, _seen: Tuple[Path, ...] = ()) -> Dict[str, Any]:
-    """Load a policy from a YAML file path, YAML text or mapping, with ``extends`` resolved.
+    """Load a policy from a YAML file path or mapping, with ``extends`` resolved.
 
-    ``extends`` names base files relative to the extending file (or the working directory for text and mappings).
+    ``extends`` names base files relative to the extending file (or the working directory for mappings).
     Later bases take precedence over earlier ones, and the extending policy over all bases.
     """
     base_dir = Path.cwd()
     if isinstance(source, dict):
         data = copy.deepcopy(source)
-    elif isinstance(source, os.PathLike) or (isinstance(source, str) and os.path.isfile(source)):
+    elif isinstance(source, (str, os.PathLike)):
         path = Path(source).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"YAML policy file not found: {source}")
         if path in _seen:
             raise ValueError(f"Cyclic YAML policy extends: {' -> '.join(map(str, _seen + (path,)))}")
         _seen += (path,)
         base_dir = path.parent
         data = yaml.safe_load(path.read_text(encoding='utf-8'))
-    elif isinstance(source, str):
-        if '\n' not in source:  # a quick check.
-            raise FileNotFoundError(f"YAML policy file not found: {source}")
-        data = yaml.safe_load(source)
     else:
         raise TypeError(f"Unsupported YAML policy source: {type(source).__name__}")
     data = {} if data is None else data
@@ -171,20 +170,27 @@ class _HookAction(NamedTuple):
 
 
 def _resolve_hook(value: object, ctx: str) -> HookFn:
-    """Resolve a hook entry to a callable or ``None`` (from ``None``, a callable, or a dotted path)."""
+    """Resolve a hook entry to a module-level callable or ``None`` (from ``None``, a callable, or a dotted path)."""
     if value is None:
         return None
     if callable(value):
-        return value
-    if not isinstance(value, str) or '.' not in value:
+        fn = value
+    elif isinstance(value, str) and '.' in value:
+        try:
+            fn = load_type(value)
+        except Exception as e:
+            raise ValueError(f"{ctx}: cannot import hook {value!r}") from e
+        if not callable(fn):
+            raise ValueError(f"{ctx}: {value!r} is not callable")
+    else:
         raise ValueError(f"{ctx} must be a dotted callable path, a callable, or null, got {value!r}")
-    try:
-        loaded = load_type(value)
-    except Exception as e:
-        raise ValueError(f"{ctx}: cannot import hook {value!r}") from e
-    if not callable(loaded):
-        raise ValueError(f"{ctx}: {value!r} is not callable")
-    return loaded
+
+    # Codegen emits hooks as `{module.__name__}.{fn.__name__}`, so only module-level functions work.
+    mod = inspect.getmodule(fn)
+    fn_name = getattr(fn, '__name__', None)
+    if mod is None or not fn_name or getattr(mod, fn_name, None) is not fn:
+        raise ValueError(f"{ctx}: hook {value!r} must be a module-level function so codegen can emit it")
+    return fn
 
 
 class _Rule(NamedTuple):
@@ -383,6 +389,8 @@ class _Pipeline:
         # policies.fn reads the pipeline size from pas_config (default: one rank per stage),
         # so the rows only map to passes over the ranks when it is set to the row length.
         pp_size = cfg.pas_config.get('pipeline_size', nstages)
+        if type(pp_size) is not int or pp_size < 1:
+            raise ValueError(f"pas_config['pipeline_size'] must be a positive integer, got {pp_size!r}")
         if len(self.counts) > 1 and pp_size != len(self.counts[0]):
             raise ValueError(
                 f"pipeline.counts has {len(self.counts[0])} counts per row (one per pipeline rank), "
@@ -434,7 +442,7 @@ class _PartitionResult(NamedTuple):
     partitions: Dict[IRFwOperation, PartitionSpec]
     # rule ctx or propagation label -> number of ops it covered
     hits: Dict[str, int]
-    # propagation label -> number of distinct seed dimension  value_idscollected
+    # propagation label -> number of distinct seed dimension value_ids collected
     seed_dims: Dict[str, int]
     # signature -> count of ops consuming a propagated dim (in scope) that were not split along it
     unsplit: Dict[str, int]
@@ -543,7 +551,9 @@ class _Partition:
             raise ValueError(
                 f"{rule.ctx}: {node} ({node.signature}) cannot be split with {part} over {tp_size} devices"
             )
-        return part
+        # Normalize negative dim so DimSplitEinops.infer matches custom TransformRule dims (which are non-negative).
+        dim = part.dim if part.dim >= 0 else part.dim + len(tensor.shape)
+        return OpPartition(input=part.input, dim=dim)
 
     @staticmethod
     def _has_propagated_dim(node: IRFwOperation, dims: PropagatedDims) -> bool:
@@ -784,7 +794,7 @@ class YamlPolicy:
             # A seed that selects too many ops pulls in unrelated dims.
             *_section('dims per propagation seed', list(seed_dims.items())),
             *_section('partitions', sorted(decided.items())),
-            # Where a propagated dim stops (a rule, or no splittable annotation),
+            # Where a propagated dim stops (e.g. no splittable annotation or indivisible dim),
             # a rule or another propagation may be needed.
             *_section('not split despite a propagated dim', sorted(unsplit.items(), key=lambda kv: -kv[1])),
             f"  recompute: {len(set(recompute_ids.values()))} groups ({len(recompute_ids)} ops); "
@@ -794,7 +804,7 @@ class YamlPolicy:
 
 
 def from_yaml(source: PolicySource, *, explain: Optional[bool] = None) -> YamlPolicy:
-    """Create a ``policies.fn`` policy from a YAML file path, YAML text or mapping."""
+    """Create a ``policies.fn`` policy from a YAML file path or mapping."""
     return YamlPolicy(source, explain=explain)
 
 

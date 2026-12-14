@@ -103,7 +103,7 @@ class OpPlan:
     *   These operators with the same `stage_id` should be consecutive in the graph.
 *   **`pre_hook` / `post_hook`**:
     *   Attach custom Python functions to observe an operator before or after it executes (see `OpPlan` for signatures).
-    *   Hooks run under `torch.no_grad()` and are skipped during the backward replay of recompute regions, so each hook runs once per forward pass without affecting autograd. They must not mutate operator inputs or outputs.
+    *   Hooks run under `torch.no_grad()` and are skipped during the backward replay of recompute regions, so each hook runs once per forward pass without affecting autograd. They must not mutate operator inputs/outputs or advance global RNG state.
 
 ### Pipeline auxiliary outputs
 

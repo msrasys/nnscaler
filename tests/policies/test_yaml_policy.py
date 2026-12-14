@@ -163,6 +163,8 @@ def test_repeated_calls_stay_on_one_rank(tmp_path):
     ([[2, 1], [2, 1]], {'pipeline_size': 3}, "pas_config\\['pipeline_size'\\] is 3"),
     # policies.fn would treat every stage as its own rank without pipeline_size.
     ([[2, 1], [2, 1]], {}, "pas_config\\['pipeline_size'\\] is None"),
+    ([3, 3], {'pipeline_size': 0}, "must be a positive integer"),
+    ([3, 3], {'pipeline_size': -1}, "must be a positive integer"),
 ])
 def test_pipeline_stages_validation(tmp_path, stages, pas_config, match):
     graph = _trace(tmp_path, loops=2)
@@ -216,8 +218,8 @@ partition:
     assert _partitions(from_yaml(off)(graph, _cfg(2)), 'relu') == [None] * 4
     assert _partitions(from_yaml(off)(graph, _cfg(2, relu_auto=True)), 'relu') == ['auto'] * 4
 
-    # {output, dim} splits along an output dim; OpPartition indexes the inputs, then the outputs.
-    by_output = {'partition': {'rules': [{'match': {'param': '*.up.weight'}, 'partition': {'output': 0, 'dim': 1}}]}}
+    # {output, dim} splits along an output dim; negative dim is normalized to non-negative.
+    by_output = {'partition': {'rules': [{'match': {'param': '*.up.weight'}, 'partition': {'output': 0, 'dim': -1}}]}}
     up = [p.partition for _, ps in _block_calls(from_yaml(by_output)(graph, _cfg(2))) for p in ps if p.op.name == 'linear'][::2]
     assert up == [OpPartition(input=2, dim=1)] * 4
     with pytest.raises(ValueError, match=r'partition.rules\[0\].partition: .* has no output 1'):
@@ -318,7 +320,8 @@ def test_memory_groups_are_runs(tmp_path):
     ({'pipeline': {'unit': {'module_type': 'TinyBlock'}}}, "requires both 'unit' and 'counts'"),
     # pipeline.unit is a module selector.
     ({'pipeline': {'unit': {'module_type': 'TinyBlock', 'runs': 0}, 'counts': [1]}}, 'is a module selector and only takes'),
-    ({'pipeline': {'unit': {'exclude': {'module_type': 'TinyBlock'}}, 'counts': [1]}}, 'pipeline.unit is a module selector and requires one of'),
+    ({'pipeline': {'unit': {'exclude': {'module_type': 'TinyBlock'}}, 'counts': [1]}}, 'pipeline.unit is a module selector and requires a non-empty'),
+    ({'pipeline': {'unit': {'module_type': []}, 'counts': [2, 2]}}, 'pipeline.unit is a module selector and requires a non-empty'),
     ({'pipeline': {'unit': {'module_type': 'TinyBlock', 'exclude': {'signature': '*'}}, 'counts': [1]}}, 'pipeline.unit.exclude is a module selector'),
     ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [[1], [1, 2]]}}, 'equally long'),
     ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [4]}}, 'at least 2 stages'),
@@ -337,7 +340,9 @@ def test_memory_groups_are_runs(tmp_path):
     ({'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}, 'mode': 'swap'}]}}, r'memory.rules\[0\].mode must be'),
     # Memory rules select whole module calls or region runs.
     ({'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'signature': '*'}}]}}, 'is a region selector and only takes'),
-    ({'memory': {'rules': [{'match': {'stages': 0}}]}}, 'is a region selector and requires one of'),
+    ({'memory': {'rules': [{'match': {'stages': 0}}]}}, 'is a region selector and requires a non-empty'),
+    ({'memory': {'rules': [{'match': {'region': None}}]}}, 'is a region selector and requires a non-empty'),
+    ({'partition': {'rules': [{'match': {'module_type': [], 'runs': 0}, 'partition': 'replica'}]}}, 'runs counts the runs'),
 ])
 def test_schema_validation(spec, match):
     with pytest.raises(ValueError, match=match):
@@ -571,6 +576,7 @@ def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
 
     relus = [op for op in ops if op.name == 'relu']
     relus[0].pre_hook = existing_pre
+    relus[1].post_hook = existing_pre
     relus[3].pre_hook = existing_pre
 
     post_path = f'{__name__}._yaml_test_post_hook'
@@ -581,7 +587,7 @@ def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
                 'rules': [
                     # Replaces existing_pre as a whole (pre defaults to None) and logs a warning.
                     {'match': {'module_path': 'layers.0', 'signature': '*relu'}, 'post': post_path, 'meta': {'layer': 0}},
-                    # Explicitly clear hooks with null.
+                    # Explicitly clear existing post_hook with null.
                     {'match': {'module_path': 'layers.1', 'signature': '*relu'}, 'post': None},
                     # Conditional hook gated by when.
                     {'match': {'module_path': 'layers.2', 'signature': '*relu'}, 'pre': pre_path, 'when': {'enable_pre': True}},
@@ -591,6 +597,7 @@ def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
     plan_of = {p.op: p for p in plans}
 
     assert 'hook.rules[0] overrides existing hook configuration' in caplog.text
+    assert 'hook.rules[1] overrides existing hook configuration' in caplog.text
     assert plan_of[relus[0]].pre_hook is None
     assert plan_of[relus[0]].post_hook is _yaml_test_post_hook
     assert plan_of[relus[0]].hook_meta == {'layer': 0}
@@ -605,6 +612,10 @@ def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
         from_yaml({'hook': {'rules': [{'match': {'signature': '*relu'}, 'meta': 1}]}})
     with pytest.raises(ValueError, match='cannot import hook'):
         from_yaml({'hook': {'rules': [{'match': {'signature': '*relu'}, 'post': 'no_such_mod.fn'}]}})
+    # Non-module-level callables (lambda, local function, class method) are rejected up front.
+    for bad_hook in (lambda *a: None, existing_pre, TinyBlock.forward):
+        with pytest.raises(ValueError, match='must be a module-level function'):
+            from_yaml({'hook': {'rules': [{'match': {'signature': '*relu'}, 'post': bad_hook}]}})
 
     # End-to-end codegen emits call_hook for YAML-configured hooks.
     parallelize(
@@ -643,10 +654,10 @@ def test_fn_dict_and_mixed_module_yaml_cache_invalidation(tmp_path):
     from nnscaler.cli.trainer_args import TrainerArgs
     from nnscaler.policies import fn
 
-    # 1. policies.fn directly accepts a dict spec.
+    # 1. policies.fn directly accepts a dict spec and applies its memory rules.
     graph = _trace(tmp_path / 'fn_ir', nlayers=2)
-    dist_graph = fn(graph, ComputeConfig(1, 1), {'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}}]}})
-    assert dist_graph is not None
+    dist_graph = fn(graph, ComputeConfig(1, 1), {'memory': {'rules': [{'match': {'module_type': 'TinyBlock'}, 'mode': 'offload'}]}})
+    assert any(n.offload is not None for n in get_pas_ops(dist_graph))
 
     # 2. MixedModule.resolve_compute_config expands spec + extends into a plain dict,
     #    so editing a base YAML file invalidates reuse='match' and triggers regeneration on reuse='moo'.
@@ -708,7 +719,7 @@ compute_config:
     assert resolved_cc_2.pas_config['spec'] == {
         'memory': {'rules': [{'match': {'region': 'single'}, 'mode': 'recompute'}]},
     }
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match='Code generation failed') as exc_info:
         parallelize(
             _TwoLayerRegionModel(),
             {'x': torch.randn(4, 8, requires_grad=True)},
@@ -718,6 +729,7 @@ compute_config:
             reuse='match',
             load_module=False,
         )
+    assert 'do not match with current config' in str(exc_info.value.__cause__)
     parallelize(
         _TwoLayerRegionModel(),
         {'x': torch.randn(4, 8, requires_grad=True)},

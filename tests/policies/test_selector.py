@@ -92,6 +92,12 @@ def test_module_matching(ops):
     assert _select(ops, module_path='blocks.1*') == block_ops[4:]
     assert _select(ops, module_type='ReusedBlock', signature='*relu') == block_ops[1::2]
     assert _select(ops, param='blocks.0.*') == block_ops[0:4:2]
+    # Keyword and nested parameter inputs (via iobjs()) are matched too.
+    from nnscaler.ir.operator import IRFwOperation
+    from nnscaler.ir.tensor import IRFullTensor
+    kw_param = IRFullTensor((4, 4), name='custom.kw_weight', requires_grad=True).as_param().tosub()
+    kw_op = IRFwOperation('kw_op', 'custom.kw_op', inputs=[], num_outputs=0, weight=kw_param)
+    assert _select([kw_op], param='*.kw_weight') == [kw_op]
     assert _select(ops, module_type='ReusedBlock', exclude={'signature': '*relu'}) == block_ops[::2]
     # A nested exclude takes ops back: blocks minus (blocks.0 minus relus).
     nested = {'module_path': 'blocks.0', 'exclude': {'signature': '*relu'}}

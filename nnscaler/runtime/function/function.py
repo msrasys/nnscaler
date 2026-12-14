@@ -99,7 +99,8 @@ def call_hook(hook: Callable, *args) -> None:
     Call an `OpPlan` or segment pre/post hook under `torch.no_grad()`,
     except in the replay of a recompute region.
 
-    Hooks observe operations (e.g. record statistics) and must not change the computation.
+    Hooks observe operations (e.g. record statistics) and must not change the computation
+    or advance global RNG state (replay skips the hook without forking RNG).
     Running under `torch.no_grad()` keeps read-only tensor ops inside a hook from saving
     autograd tensors during a checkpointed forward,
     so skipping the hook in backward replay preserves PyTorch's saved-tensor count
