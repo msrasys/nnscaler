@@ -380,18 +380,21 @@ class CubeModule(torch.nn.Module):
         params_info_for_gnorm = []
         reducer_pids = set()
         for reducer in self._reducers:
-            param_names = [paramid2name[id(p)] for p in reducer.params]
+            reducer_pids.update(id(p) for p in reducer.params)
+            opt_params = [p for p in reducer.parameters_for_optimizer() if p.requires_grad]
+            param_names = [paramid2name[id(p)] for p in reducer.params if p.requires_grad]
+            if not param_names:
+                continue
             # we should use `parameters_for_optimizer` here since calculating gnorm
             # is ahead of the optimizer step. When ZeRO is enabled, each device only
             # maintains a subset of the parameters. As a result, `param_names` may not
             # align with the value of `reducer.parameters_for_optimizer()`, only part of
             # parameters assigned to a bucket will be shown in `reducer.parameters_for_optimizer()`.
-            params_info = ParamsInfo(reducer.ranks, reducer.parameters_for_optimizer(),
+            params_info = ParamsInfo(reducer.ranks, opt_params,
                                      param_names, reducer.zero_ngroups)
             params_info_for_gnorm.append(params_info)
-            reducer_pids.update(id(p) for p in reducer.params)
         for param in self.parameters():
-            if id(param) not in reducer_pids:
+            if id(param) not in reducer_pids and param.requires_grad:
                 # zero_ngroups is 1, since there is no reducer for it and multiplying 1 does not change the result.
                 params_info = ParamsInfo((dist.get_rank(),), [param], [paramid2name[id(param)]], 1)
                 params_info_for_gnorm.append(params_info)

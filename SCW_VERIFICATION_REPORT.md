@@ -432,6 +432,24 @@
   - **Observed Failure**: `AssertionError: Unused param decayed to 4.94921875`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #15 (`SCW-3.3`): `ParallelModule.clip_gnorm()` Asserts on Runtime-Frozen Parameters and `calcuate_gnorm([], device=None)` Raises `IndexError`
+- **SCW Domain & Violated Invariant**: `SCW-3` (*Global Gnorm Safety*: `clip_gnorm` and `calcuate_gnorm` must ignore `requires_grad=False` parameters and handle empty parameter lists gracefully, matching `torch.nn.utils.clip_grad_norm_`).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L394), [nnscaler/nnscaler/runtime/gnorm.py](nnscaler/nnscaler/runtime/gnorm.py#L150), [nnscaler/nnscaler/runtime/gnorm.py](nnscaler/nnscaler/runtime/gnorm.py#L269)
+- **Description**: `CubeModule.parameters_for_calc_gnorm` includes parameters without filtering `param.requires_grad`, causing `prepare_for_grad_clip` (`assert param.requires_grad`) to fail whenever any parameter is frozen after module creation. Additionally, `calcuate_gnorm([], device=None)` indexes `params[0].device` on an empty list, raising `IndexError`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  from nnscaler.runtime.gnorm import calcuate_gnorm
+  calcuate_gnorm([], device=None)
+  "
+  ```
+  and runtime parameter freezing before `pm.clip_gnorm(1.0)` (`next(pm.parameters()).requires_grad_(False); pm.clip_gnorm(1.0)`).
+  - **Observed Failures**: `IndexError: list index out of range` and `AssertionError` in `prepare_for_grad_clip`.
+- **Status**: Fixed & Verified
+
+
 
 
 

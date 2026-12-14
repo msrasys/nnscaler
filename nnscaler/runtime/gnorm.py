@@ -264,10 +264,14 @@ def calcuate_gnorm(params: List[torch.Tensor], device: Optional[torch.device] = 
     """
     def grad_exists(p):
         return p is not None and getattr(p, "grad", None) is not None
-    if device is None:
+    if device is None and params:
         # assume all weights are on the same device
-        device = params[0].device
+        first_valid = next((p for p in params if p is not None), None)
+        if first_valid is not None:
+            device = first_valid.device
     params = list(filter(grad_exists, params))
+    if device is None:
+        device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else torch.device('cpu')
     grads = []
     for p in params:
         grads.append(p.grad.detach())
