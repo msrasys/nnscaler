@@ -10,7 +10,7 @@ so it supports everything an `OpPlan` policy supports and needs no profiling.
 
 ## Usage
 
-Use the predefined policy `'yaml'` and give the policy file in `pas_config['yaml']`:
+Use the predefined policy `'yaml'` and give the policy file in `pas_config['spec']`:
 
 ```python
 from nnscaler.parallel import ComputeConfig, parallelize
@@ -18,9 +18,8 @@ from nnscaler.parallel import ComputeConfig, parallelize
 parallelize(
     model, dummy_inputs, 'yaml',
     ComputeConfig(plan_ngpus=4, runtime_ngpus=4, use_end2end=True, pas_config={
-        'yaml': 'policy.yaml',
+        'spec': 'policy.yaml',
         'pipeline_size': 2,
-        'pipeline_nstages': 4,
         'pipeline_nmicros': 4,
         'pipeline_scheduler': '1f1b_interleaved',
     }),
@@ -33,10 +32,10 @@ The same works in a trainer config:
 pas_policy: yaml
 compute_config:
   pas_config:
-    yaml: policy.yaml
+    spec: policy.yaml
 ```
 
-`pas_config['yaml']` may also be a dict with the policy itself.
+`pas_config['spec']` may also be a dict with the policy itself.
 
 To build a policy in code, e.g. to extend a policy file with values computed at run time,
 call `from_yaml` with a file path, YAML text or a dict, and use the result as a policy function:
@@ -103,12 +102,21 @@ partition:                       # each operator takes the first of these that c
       seed: <selector>           # required: the operators whose tensor dimension is the one to split
       output: 0                  # required, exactly one of input / output: tensor index (>= 0)
       dim: 0                     # required: dimension of that tensor (negative counts from the end)
+      match: <region selector>   # optional: restrict this propagation to operators in the matched regions
   default: auto                  # 3. else auto | replica
 
 memory:
   rules:                         # first match wins
     - match: <region selector>   # required
       mode: recompute            # recompute | offload | none
+      when: {key: value}
+
+hook:
+  rules:                         # first match wins
+    - match: <selector>          # required
+      pre: my.mod.pre_hook       # optional: dotted callable path, callable, or null (at least one of pre/post)
+      post: my.mod.post_hook     # optional: dotted callable path, callable, or null
+      meta: {tag: attn}          # optional: repr-able metadata passed to the hook
       when: {key: value}
 
 # <module selector>: selects module calls; a mapping of these keys, all of which must hold
@@ -141,8 +149,8 @@ There are three kinds of selectors, each a subset of the next:
 | Kind | Selects | Keys | Used by |
 | --- | --- | --- | --- |
 | module selector | module calls | `module_type`, `module_path`, `exclude`; one of `module_type` / `module_path` is required | `pipeline.unit` |
-| region selector | regions: module calls, or runs of `nnscaler.region` blocks (see Marking Regions) | the module selector keys, plus `region`, `runs`, `stages`; one of `module_type` / `module_path` / `region` is required | the `match` of a memory rule |
-| selector | operators | the region selector keys, plus `signature`, `param` | the `match` of a partition rule, the `seed` of a `propagate` entry |
+| region selector | regions: module calls, or runs of `nnscaler.region` blocks (see Marking Regions) | the module selector keys, plus `region`, `runs`, `stages`; one of `module_type` / `module_path` / `region` is required | the `match` of a memory rule or a `propagate` entry |
+| selector | operators | the region selector keys, plus `signature`, `param` | the `match` of a partition/hook rule, the `seed` of a `propagate` entry |
 
 A module selector and a region selector always take whole module calls or region runs,
 so a pipeline unit or a recompute group never splits a call;
@@ -268,8 +276,7 @@ The other operators are placed by position:
 
 So the first or the last stage may contain no unit at all, e.g. only the embedding or only the loss,
 but every intermediate stage needs at least one unit.
-The number of stages must agree with `pas_config['pipeline_nstages']` when it is set,
-and the two-dimensional form needs `pas_config['pipeline_size']` equal to the row length.
+The two-dimensional form needs `pas_config['pipeline_size']` equal to the row length.
 Without `pipeline`, all operators are in one stage.
 
 A module called several times, such as a layer shared by universal loops, holds one set of parameters.
@@ -339,6 +346,10 @@ Write rules for such operators, and another `propagate` entry seeded after them 
 `explain: true` lists the operators that consume a propagated dimension but are not split along it.
 
 With several `propagate` entries, an operator uses the first entry it has a dimension of.
+An entry may also set `match`, a region selector, to restrict splitting to the operators inside those module calls or regions
+(for example `match: {module_type: Block, stages: "0:2"}` or `match: {region: moe_body}`).
+The `seed` is still resolved over the whole graph, so a seed outside `match` (such as an embedding output) can drive splitting inside `match`.
+Operators outside `match` are unaffected by that entry and are not reported under `not split despite a propagated dim`.
 `name` labels an entry in `explain` and `strict` messages; names must be unique.
 A seed should select only operators that have the dimension:
 the dimensions of all selected operators are split.
@@ -390,9 +401,30 @@ hooks run under `torch.no_grad()` and are skipped during the backward replay of 
 so each hook runs once per forward pass without altering autograd saved tensors.
 Hooks must therefore only observe the operator, e.g. record statistics, and not change its inputs or outputs.
 
+## Hook
+
+```yaml
+hook:
+  rules:
+    - match: {module_type: Attention, signature: "*attn*"}
+      post: my_pkg.hooks.softmax_lse_printer
+      meta: {tag: attn}
+    - match: {module_path: "layers.0", signature: "*linear*"}
+      pre: my_pkg.hooks.input_printer
+      when: {debug_hooks: true}
+```
+
+Each rule selects its operators with `match` (an operator selector) and sets at least one of `pre` or `post`
+(and optionally `meta` and `when`).
+First matching rule wins.
+A hook value can be a dotted callable path (imported via `load_type`), a Python callable (when passing a dict to `from_yaml`), or `null`.
+A winning rule replaces `(pre_hook, post_hook, hook_meta)` as a whole (omitted fields default to `None`, logging a warning if the operator already had a hook configured).
+Operators not matched by any hook rule keep whatever hook or metadata was already attached to them.
+All hooks run under `torch.no_grad()` and are skipped during backward recompute replay.
+
 ## Conditional Rules
 
-A partition or memory rule may have `when`, a mapping of `pas_config` keys to values;
+A partition, memory or hook rule may have `when`, a mapping of `pas_config` keys to values;
 the rule is ignored unless every key has that value.
 With a boolean value, a missing key counts as `false`.
 
@@ -412,8 +444,8 @@ pipeline:
 ```
 
 The extending policy is merged over its bases, section by section (an empty section keeps the base one):
-keys of `pipeline`, `partition` and `memory` replace the base keys as a whole (a selector is not merged with the base one),
-except that the extending policy's `rules` are placed before the base rules, so they take precedence.
+keys of `pipeline`, `partition`, `memory` and `hook` replace the base keys as a whole (a selector is not merged with the base one),
+except that the extending policy's `rules` and `propagate` entries are placed before the base entries, so they take precedence.
 With several bases, later bases take precedence over earlier ones.
 A program can extend a policy file the same way by passing a dict, e.g.
 `from_yaml({'extends': '/path/to/base.yaml', 'pipeline': {'counts': counts}})`.

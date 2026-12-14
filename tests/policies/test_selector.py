@@ -9,7 +9,7 @@ import nnscaler
 
 from nnscaler.graph.parser.converter import to_fx_graph, to_ir_graph
 from nnscaler.policies import get_pas_ops
-from nnscaler.policies.yaml.selector import Selector, group_calls, resolve_indices
+from nnscaler.policies.yaml.selector import Selector, _resolve_indices
 from tests.utils import replace_all_device_with
 
 
@@ -100,9 +100,9 @@ def test_module_matching(ops):
 
 def test_calls_separate_repeated_module_calls(ops):
     selector = Selector.from_dict({'module_type': 'ReusedBlock'})
-    calls = group_calls(ops, selector, set(selector.select(ops)))
+    calls = selector.group_calls(ops)
     assert [len(c) for c in calls] == [2, 2, 2]
-    assert [selector.call_key(c[0])[0] for c in calls] == ['blocks.0', 'blocks.0', 'blocks.1']
+    assert [selector.call_key(c[0]).fqn for c in calls] == ['blocks.0', 'blocks.0', 'blocks.1']
 
     block_ops = selector.select(ops)
     # Ops of one call stay one call when non-matched ops separate them.
@@ -122,21 +122,21 @@ def test_region_selects_marked_code(tmp_path):
     assert [op.name for op in _select(ops, region=['inner', 'missing'])] == ['relu'] * 2
     # One run of a region is one call, although its ops are in different modules.
     selector = Selector.from_dict({'region': 'body'})
-    assert [len(c) for c in group_calls(ops, selector, set(body))] == [2, 2]
+    assert [len(c) for c in selector.group_calls(ops)] == [2, 2]
     assert _select(ops, region='body', runs=-1) == body[2:]
     assert _select(ops, region='body', exclude={'region': 'inner'}) == body[::2]
 
 
 def test_resolve_indices():
-    assert resolve_indices(None, 4, 'x') == set()
-    assert resolve_indices([0, -1, 9], 4, 'x') == {0, 3}
-    assert resolve_indices('::2', 5, 'x') == {0, 2, 4}
-    assert resolve_indices(['0:2', '-1'], 8, 'x') == {0, 1, 7}
+    assert _resolve_indices(None, 4, 'x') == set()
+    assert _resolve_indices([0, -1, 9], 4, 'x') == {0, 3}
+    assert _resolve_indices('::2', 5, 'x') == {0, 2, 4}
+    assert _resolve_indices(['0:2', '-1'], 8, 'x') == {0, 1, 7}
     for bad in ('1:2:3:4', '0:50%', 'last'):
         with pytest.raises(ValueError, match='invalid index or slice'):
-            resolve_indices(bad, 4, 'x')
+            _resolve_indices(bad, 4, 'x')
     with pytest.raises(ValueError, match='items must be'):
-        resolve_indices(True, 4, 'x')
+        _resolve_indices(True, 4, 'x')
 
 
 def test_selector_rejects_bad_specs(ops):

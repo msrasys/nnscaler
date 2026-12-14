@@ -98,7 +98,7 @@ memory:
     - {match: {module_type: TinyBlock}, mode: offload}
 """)
     cfg = _cfg(
-        4, yaml=str(policy_file), pipeline_size=2, pipeline_nstages=6,
+        4, spec=str(policy_file), pipeline_size=2,
         pipeline_nmicros=4, pipeline_scheduler='1f1b_interleaved',
     )
     parallelize(
@@ -160,14 +160,11 @@ def test_repeated_calls_stay_on_one_rank(tmp_path):
 
 @pytest.mark.parametrize(('stages', 'pas_config', 'match'), [
     ([2, 2], {}, 'places 4 units, but pipeline.unit matched 6'),
-    ([6, 0, 0], {}, r'empty pipeline stages \[1\]'),
     ([[2, 1], [2, 1]], {'pipeline_size': 3}, "pas_config\\['pipeline_size'\\] is 3"),
     # policies.fn would treat every stage as its own rank without pipeline_size.
     ([[2, 1], [2, 1]], {}, "pas_config\\['pipeline_size'\\] is None"),
-    ([[2, 1], [2, 1]], {'pipeline_size': 2, 'pipeline_nstages': 2}, "pas_config\\['pipeline_nstages'\\] is 2"),
 ])
 def test_pipeline_stages_validation(tmp_path, stages, pas_config, match):
-    """Each case breaks one constraint; [6, 0, 0] keeps the looped layers on one rank."""
     graph = _trace(tmp_path, loops=2)
     policy = from_yaml({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': stages}})
     with pytest.raises(ValueError, match=match):
@@ -274,7 +271,7 @@ def test_memory_groups_and_hooks(tmp_path):
     assert all(p.recompute_id == -1 and p.offload_id == -1 for p in calls[3])
     assert all(p.offload_id == -1 for ps in calls for p in ps)
     for stages in (2, '2'):
-        with pytest.raises(ValueError, match='out of range for 2 pipeline stages'):
+        with pytest.raises(ValueError, match='out of range for 2 stages'):
             from_yaml({
                 'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [3, 1]},
                 'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': stages}}]},
@@ -324,6 +321,9 @@ def test_memory_groups_are_runs(tmp_path):
     ({'pipeline': {'unit': {'exclude': {'module_type': 'TinyBlock'}}, 'counts': [1]}}, 'pipeline.unit is a module selector and requires one of'),
     ({'pipeline': {'unit': {'module_type': 'TinyBlock', 'exclude': {'signature': '*'}}, 'counts': [1]}}, 'pipeline.unit.exclude is a module selector'),
     ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [[1], [1, 2]]}}, 'equally long'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [4]}}, 'at least 2 stages'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [0, 0]}}, 'at least one unit'),
+    ({'pipeline': {'unit': {'module_type': 'TinyBlock'}, 'counts': [6, 0, 0]}}, 'only be 0 for the first or last stage'),
     ({'partition': {'default': 'tp'}}, 'partition.default must be'),
     ({'partition': {'rules': [{'match': {'module_type': 'TinyBlock'}}]}}, "requires 'partition'"),
     ({'partition': {'rules': [{'match': {}, 'partition': {'output': -1, 'dim': 0}}]}}, 'output must be non-negative'),
@@ -356,11 +356,18 @@ def test_extends_cycle_and_missing_files(tmp_path):
 
 
 def test_extends_later_bases_take_precedence(tmp_path):
-    (tmp_path / 'a.yaml').write_text('partition: {default: replica, rules: [{match: {module_type: A}, partition: replica}]}')
-    (tmp_path / 'b.yaml').write_text('partition: {default: auto, rules: [{match: {module_type: B}, partition: auto}]}')
+    (tmp_path / 'a.yaml').write_text(
+        'partition: {default: replica, rules: [{match: {module_type: A}, partition: replica}], '
+        'propagate: [{name: a_dim, seed: {module_type: A}, input: 0, dim: 0}]}'
+    )
+    (tmp_path / 'b.yaml').write_text(
+        'partition: {default: auto, rules: [{match: {module_type: B}, partition: auto}], '
+        'propagate: [{name: b_dim, seed: {module_type: B}, input: 0, dim: 0}]}'
+    )
     spec = load_spec({'extends': [str(tmp_path / 'a.yaml'), str(tmp_path / 'b.yaml')]})
     assert spec['partition']['default'] == 'auto'
     assert [r['match']['module_type'] for r in spec['partition']['rules']] == ['B', 'A']
+    assert [p['name'] for p in spec['partition']['propagate']] == ['b_dim', 'a_dim']
 
 
 def _partitions(plans, name):
@@ -409,12 +416,11 @@ def test_propagations_rules_and_order(tmp_path, caplog):
     assert [p.partition for p in calls[1]] == [
         OpPartition(input=1, dim=0), OpPartition(input=0, dim=1), OpPartition(input=0, dim=1), None,
     ]
-    # Entries are labeled by name, else by their location.
-    assert 'mlp=9, partition.propagate[1]=4' in caplog.text
-    assert 'dims per propagation seed: mlp=4, partition.propagate[1]=1' in caplog.text
-    # layers.0 is exempt and the other residual adds are replicated.
-    assert ('not split despite a propagated dim: torch.add=4, torch.nn.functional.linear=2, '
-            'torch.nn.functional.relu=1') in caplog.text
+    # Entries are labeled as `partition.propagate[i](name)` when named, else `partition.propagate[i]`.
+    assert '    partition.propagate[0](mlp): 9\n    partition.propagate[1]: 4' in caplog.text
+    assert '  dims per propagation seed:\n    partition.propagate[0](mlp): 4\n    partition.propagate[1]: 1' in caplog.text
+    # Ops handled by explicit rules (layers.0 and residual adds) are intentional overrides, not unsplit gaps.
+    assert 'not split despite a propagated dim: none' in caplog.text
 
     with pytest.raises(ValueError, match=r'partition.propagate\[0\].seed selects no operator'):
         from_yaml({'partition': {'propagate': [{**BATCH, 'seed': {'module_type': 'Missing'}}]}})(graph, _cfg(2))
@@ -424,7 +430,7 @@ def test_propagations_rules_and_order(tmp_path, caplog):
 
 def test_predefined_yaml_policy_requires_pas_config(tmp_path):
     from nnscaler.policies import pas_yaml
-    with pytest.raises(ValueError, match="requires pas_config\\['yaml'\\]"):
+    with pytest.raises(ValueError, match="requires pas_config\\['spec'\\]"):
         pas_yaml(_trace(tmp_path), _cfg(1))
 
 
@@ -437,7 +443,7 @@ def test_explain_logs_plan_summary(tmp_path, caplog):
             'memory': {'rules': [{'match': {'module_type': 'TinyBlock', 'stages': -1}}]},
         }, explain=True)(graph, _cfg(4, pipeline_size=2))
     assert '2 stages, pipeline size 2, tensor parallel size 2' in caplog.text
-    assert 'partition.rules[0]=4' in caplog.text and 'memory.rules[0]=8' in caplog.text
+    assert '    partition.rules[0]: 4' in caplog.text and '    memory.rules[0]: 8' in caplog.text
     assert 'not split despite a propagated dim: none' in caplog.text
     assert 'recompute: 2 groups (8 ops)' in caplog.text
 
@@ -517,4 +523,102 @@ def test_singleton_recompute_region_emits_checkpoint(tmp_path):
     )
     code = first((tmp_path / 'single_rc').rglob('gencode0.py')).read_text()
     assert code.count('nnscaler.runtime.function.checkpoint(') == 1
+
+
+def _yaml_test_pre_hook(module, meta, inputs, kwargs):
+    pass
+
+
+def _yaml_test_post_hook(module, meta, inputs, kwargs, output):
+    pass
+
+
+@replace_all_device_with('cpu')
+def test_propagate_match_restricts_scope(tmp_path):
+    """propagate.match (a region selector) limits splitting to the matched module calls or regions."""
+    graph = _trace(tmp_path)
+    # Seed is on layers.0, but match restricts propagation to layers.2 and layers.3 only.
+    spec = {
+        'partition': {
+            'default': 'replica',
+            'propagate': [{
+                'name': 'batch_tail',
+                'seed': {'module_path': 'layers.0', 'signature': '*linear'},
+                'input': 0,
+                'dim': 0,
+                'match': {'module_path': 'layers.[23]'},
+            }],
+        },
+    }
+    plans = from_yaml(spec)(graph, _cfg(2))
+    calls = _block_calls(plans)
+    assert all(p.partition is None for _, ps in calls[:2] for p in ps)
+    assert all(p.partition == OpPartition(input=0, dim=0) for _, ps in calls[2:] for p in ps)
+
+    # Non-region selector keys (e.g. signature) in propagate.match are rejected.
+    with pytest.raises(ValueError, match=r'partition\.propagate\[0\]\.match is a region selector'):
+        from_yaml({'partition': {'propagate': [{**BATCH, 'match': {'module_type': 'TinyBlock', 'signature': '*linear'}}]}})
+
+
+@replace_all_device_with('cpu')
+def test_hook_section_rules_override_and_codegen(tmp_path, caplog):
+    """hook.rules replaces (pre, post, meta) as a whole, warns on overriding existing hooks, and emits call_hook."""
+    graph = _trace(tmp_path)
+    ops = get_pas_ops(graph)
+
+    def existing_pre(*args):
+        pass
+
+    relus = [op for op in ops if op.name == 'relu']
+    relus[0].pre_hook = existing_pre
+    relus[3].pre_hook = existing_pre
+
+    post_path = f'{__name__}._yaml_test_post_hook'
+    pre_path = f'{__name__}._yaml_test_pre_hook'
+    with caplog.at_level('WARNING', logger='nnscaler.policies.yaml.policy'):
+        plans = from_yaml({
+            'hook': {
+                'rules': [
+                    # Replaces existing_pre as a whole (pre defaults to None) and logs a warning.
+                    {'match': {'module_path': 'layers.0', 'signature': '*relu'}, 'post': post_path, 'meta': {'layer': 0}},
+                    # Explicitly clear hooks with null.
+                    {'match': {'module_path': 'layers.1', 'signature': '*relu'}, 'post': None},
+                    # Conditional hook gated by when.
+                    {'match': {'module_path': 'layers.2', 'signature': '*relu'}, 'pre': pre_path, 'when': {'enable_pre': True}},
+                ],
+            },
+        })(graph, _cfg(1, enable_pre=True))
+    plan_of = {p.op: p for p in plans}
+
+    assert 'hook.rules[0] overrides existing hook configuration' in caplog.text
+    assert plan_of[relus[0]].pre_hook is None
+    assert plan_of[relus[0]].post_hook is _yaml_test_post_hook
+    assert plan_of[relus[0]].hook_meta == {'layer': 0}
+
+    assert plan_of[relus[1]].pre_hook is None and plan_of[relus[1]].post_hook is None
+    assert plan_of[relus[2]].pre_hook is _yaml_test_pre_hook
+    # Unmatched op preserves its pre-existing hook.
+    assert plan_of[relus[3]].pre_hook is existing_pre and plan_of[relus[3]].post_hook is None
+
+    # Schema validation for hook rules.
+    with pytest.raises(ValueError, match="requires at least one of 'pre' or 'post'"):
+        from_yaml({'hook': {'rules': [{'match': {'signature': '*relu'}, 'meta': 1}]}})
+    with pytest.raises(ValueError, match='cannot import hook'):
+        from_yaml({'hook': {'rules': [{'match': {'signature': '*relu'}, 'post': 'no_such_mod.fn'}]}})
+
+    # End-to-end codegen emits call_hook for YAML-configured hooks.
+    parallelize(
+        _SingleOpRegionModel(),
+        {'x': torch.randn(4, 8, requires_grad=True)},
+        from_yaml({'hook': {'rules': [
+            {'match': {'region': 'single'}, 'pre': pre_path, 'post': post_path, 'meta': 'm'},
+        ]}}),
+        ComputeConfig(1, 1),
+        gen_savedir=tmp_path / 'hook_gen',
+        load_module=False,
+    )
+    code = first((tmp_path / 'hook_gen').rglob('gencode0.py')).read_text()
+    assert f'call_hook({__name__}._yaml_test_pre_hook, self, \'m\'' in code
+    assert f'call_hook({__name__}._yaml_test_post_hook, self, \'m\'' in code
+
 
