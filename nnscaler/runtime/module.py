@@ -908,8 +908,9 @@ class CubeModule(torch.nn.Module):
                         fill_start += fill_len
 
             if 'step' in bucket_states[0]:
-                # make sure all steps are different tensors (with same value)
-                opt_states['step'] = bucket_states[0]['step'].cpu().clone()
+                # make sure all steps are different tensors (with same value) when stored as tensors
+                step_val = bucket_states[0]['step']
+                opt_states['step'] = step_val.cpu().clone() if isinstance(step_val, torch.Tensor) else step_val
             return opt_states
 
         def _merge_opt_zero(param_shape, worker_idx, param_idx):

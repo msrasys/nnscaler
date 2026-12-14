@@ -3547,14 +3547,14 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
 
     logger.info(f'Rank-{rank} is broadcasting optimizer states to ranks {curr_parallel_group_ranks}, broadcast source: {src_rank}...')
 
-    # broadcast state keys/shapes/dtypes via broadcast_object_list,
+    # broadcast state keys/shapes/dtypes (or non-tensor scalars) via broadcast_object_list,
     # keyed by the position in `state_indexes`
     if rank == src_rank:
         state_info = {}
         for pos, idx in enumerate(state_indexes):
             if idx in optimizer_state_dict['state']:
                 state_info[pos] = {
-                    key: (value.shape, value.dtype)
+                    key: (True, value.shape, value.dtype) if isinstance(value, torch.Tensor) else (False, value)
                     for key, value in optimizer_state_dict['state'][idx].items()
                 }
         sent = [state_info]
@@ -3573,7 +3573,7 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
     if rank != src_rank:
         for pos, v in sent[0].items():
             optimizer_state_dict['state'][state_indexes[pos]] = {
-                key: torch.zeros(value[0], dtype=value[1], device=torch.cuda.current_device())
+                key: torch.zeros(value[1], dtype=value[2], device=torch.cuda.current_device()) if value[0] else value[1]
                 for key, value in v.items()
             }
     # from now on, only the local indices of the states that the source rank has
@@ -3581,13 +3581,15 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
     if rank == src_rank:
         for idx in state_indexes:
            for key, value in optimizer_state_dict['state'][idx].items():
-               optimizer_state_dict['state'][idx][key] = optimizer_state_dict['state'][idx][key].cuda()
+               if isinstance(value, torch.Tensor):
+                   optimizer_state_dict['state'][idx][key] = value.cuda()
 
-    # broadcast step
-    # step is too small, so we can just broadcast all of them all together
-    # some adam/adamw optimizers may not have step in their state dict
-    # so we need to check if 'step' is in the state dict
-    step_state_indexes = [k for k in state_indexes if 'step' in optimizer_state_dict['state'][k]]
+    # broadcast tensor steps (non-tensor steps were already broadcasted in `state_info`)
+    step_state_indexes = [
+        k for k in state_indexes
+        if 'step' in optimizer_state_dict['state'][k]
+        and isinstance(optimizer_state_dict['state'][k]['step'], torch.Tensor)
+    ]
     if step_state_indexes:
         assert all(
             optimizer_state_dict['state'][k]['step'].dtype ==
@@ -3611,17 +3613,15 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
             for k, v in zip(step_state_indexes, step_stack):
                 optimizer_state_dict['state'][k]['step'].copy_(v)
 
-    # broadcast other states
-    # TODO: can be slow?
+    # broadcast other tensor states
     for k in state_indexes:
         keys = sorted(optimizer_state_dict['state'][k].keys())
-        # for mixed precision f16 optimizer, we will add custom keys
-        # assert set(keys) == {'step', 'exp_avg', 'exp_avg_sq'}
         if 'step' in keys:
             keys.remove('step')  # we have done step in previous.
         for key in keys:
             value = optimizer_state_dict['state'][k][key]
-            torch.distributed.broadcast(value.data, src=src_rank, group=curr_parallel_group)
+            if isinstance(value, torch.Tensor):
+                torch.distributed.broadcast(value.data, src=src_rank, group=curr_parallel_group)
 
     torch.distributed.barrier()
 
@@ -3873,17 +3873,24 @@ def _send_trimmed_opt_state_dict(
     # send trimmed optimizer state dict to rank
     # one tensor each time
 
-    # broadcast param groups and state keys/shapes/dtypes via broadcast_object_list
+    # broadcast param groups and state keys/shapes/dtypes (or non-tensor scalars) via send_object_list
     state_info = {}
     state_keys = list(trimmed_opt_state_dict['state'].keys())
     param_group = trimmed_opt_state_dict['param_groups']
     for idx in state_keys:
-        state_info[idx] = {key: (value.shape, value.dtype) for key, value in trimmed_opt_state_dict['state'][idx].items()}
+        state_info[idx] = {
+            key: (True, value.shape, value.dtype) if isinstance(value, torch.Tensor) else (False, value)
+            for key, value in trimmed_opt_state_dict['state'][idx].items()
+        }
     sent = [state_keys, state_info, param_group]
     torch.distributed.send_object_list(sent, group=group, dst=dst_rank)
 
-    # broadcast step in stack
-    step_state_keys = [k for k in state_keys if 'step' in trimmed_opt_state_dict['state'][k]]
+    # send tensor steps in stack (non-tensor steps were already sent in `state_info`)
+    step_state_keys = [
+        k for k in state_keys
+        if 'step' in trimmed_opt_state_dict['state'][k]
+        and isinstance(trimmed_opt_state_dict['state'][k]['step'], torch.Tensor)
+    ]
     if step_state_keys:
         assert all(
             trimmed_opt_state_dict['state'][k]['step'].dtype ==
@@ -3897,15 +3904,15 @@ def _send_trimmed_opt_state_dict(
         )
         torch.distributed.send(step_stack.cuda(), group=group, dst=dst_rank)
 
-    # broadcast other states
-    # TODO: can be slow?
+    # send other tensor states
     for k in state_keys:
         keys = sorted(trimmed_opt_state_dict['state'][k].keys())
         if 'step' in keys:
             keys.remove('step')  # we have done step in previous.
         for key in keys:
             value = trimmed_opt_state_dict['state'][k][key]
-            torch.distributed.send(value.data.cuda(), group=group, dst=dst_rank)
+            if isinstance(value, torch.Tensor):
+                torch.distributed.send(value.data.cuda(), group=group, dst=dst_rank)
 
 
 def _receive_trimmed_opt_state_dict(
@@ -3926,7 +3933,7 @@ def _receive_trimmed_opt_state_dict(
     state_dict_info = [None, None, None]
     torch.distributed.recv_object_list(state_dict_info, group=group, src=src_rank)
     state_keys: list[str] = state_dict_info[0]
-    state_info: list[tuple[torch.Size, torch.dtype]] = state_dict_info[1]
+    state_info = state_dict_info[1]
     param_group = state_dict_info[2]
 
     trimmed_opt_state_dict = {
@@ -3935,12 +3942,16 @@ def _receive_trimmed_opt_state_dict(
     }
     for key in state_keys:
         trimmed_opt_state_dict['state'][key] = {
-            k: torch.zeros(v[0], dtype=v[1], device=device)
+            k: torch.zeros(v[1], dtype=v[2], device=device) if v[0] else v[1]
             for k, v in state_info[key].items()
         }
 
-    # receive steps
-    step_state_keys = [k for k in state_keys if 'step' in trimmed_opt_state_dict['state'][k]]
+    # receive tensor steps
+    step_state_keys = [
+        k for k in state_keys
+        if 'step' in trimmed_opt_state_dict['state'][k]
+        and isinstance(trimmed_opt_state_dict['state'][k]['step'], torch.Tensor)
+    ]
     if step_state_keys:
         assert all(
             trimmed_opt_state_dict['state'][k]['step'].dtype ==
@@ -3958,15 +3969,17 @@ def _receive_trimmed_opt_state_dict(
         for k, v in zip(step_state_keys, step_stack):
             trimmed_opt_state_dict['state'][k]['step'].copy_(v)
 
-    # receive other states
+    # receive other tensor states
     for k in state_keys:
         keys = sorted(trimmed_opt_state_dict['state'][k].keys())
         if 'step' in keys:
             keys.remove('step')  # we have done step in previous.
         for key in keys:
-            value = trimmed_opt_state_dict['state'][k][key].cuda()
-            torch.distributed.recv(value, group=group, src=src_rank)
-            trimmed_opt_state_dict['state'][k][key] = value.to(device)
+            val = trimmed_opt_state_dict['state'][k][key]
+            if isinstance(val, torch.Tensor):
+                value = val.cuda()
+                torch.distributed.recv(value, group=group, src=src_rank)
+                trimmed_opt_state_dict['state'][k][key] = value.to(device)
 
     return trimmed_opt_state_dict
 

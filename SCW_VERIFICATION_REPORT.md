@@ -491,6 +491,41 @@
   - **Observed Failure**: `AssertionError: Got 0`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #18 (`SCW-4.1`): ZeRO Optimizer Merge, Dedup Broadcast, and Trimmed Broadcast Crash/Deadlock When `step` Is a Python `int` or `float`
+- **SCW Domain & Violated Invariant**: `SCW-4` (*Checkpoint Durability & Format Compatibility*: optimizer state merging and dedup/trimmed broadcasting must handle both tensor and scalar Python `int`/`float` `step` values, matching `_ModuleStateReader.read_optimizer`).
+- **Affected Locations**: [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L901), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L3552), [nnscaler/nnscaler/parallel.py](nnscaler/nnscaler/parallel.py#L3861)
+- **Description**: `CubeModule.merge_opt_state_dicts` calls `bucket_states[0]['step'].cpu().clone()` unconditionally in the ZeRO branch, raising `AttributeError: 'int' object has no attribute 'cpu'` when `step` is an `int`/`float`. Similarly, `_broadcast_opt_state` and `_send_trimmed_opt_state_dict` assume every entry in `state[param_id]` is a `torch.Tensor` with `.shape`, `.dtype`, and `.to()`, crashing on rank 0 while peer ranks hang in `dist.broadcast`!
+- **Complete Reproduction**:
+  ```python
+  # Run with: torchrun --nproc_per_node=2 --standalone
+  import tempfile, torch, torch.distributed as dist, torch.nn as nn, nnscaler
+  from nnscaler import ComputeConfig, build_optimizer, deduped_state_dict, load_deduped_state_dict, merge_state_dicts, parallelize
+
+  class M(nn.Module):
+      def __init__(self): super().__init__(); self.fc = nn.Linear(8, 8)
+      def forward(self, data): return self.fc(data).sum()
+
+  nnscaler.init()
+  with tempfile.TemporaryDirectory() as d:
+      dist.broadcast_object_list([d], src=0)
+      pm = parallelize(M(), {'data': torch.randn(4, 8)}, 'dp',
+                       ComputeConfig(1, 2, use_end2end=True, use_zero=1),
+                       gen_savedir=d, reuse='override' if dist.get_rank() == 0 else 'match').cuda()
+      opt = build_optimizer(pm, torch.optim.AdamW, lr=1e-2)
+      pm.train_step([torch.randn(4, 8, device='cuda')]); opt.step()
+      for st in opt.state.values(): st['step'] = int(st['step'].item())
+      msds, osds = [None, None], [None, None]
+      dist.all_gather_object(msds, pm.state_dict()); dist.all_gather_object(osds, opt.state_dict())
+      merge_state_dicts(msds, osds)
+      dm, do = deduped_state_dict(pm, opt)
+      load_deduped_state_dict(pm, dm, opt, do)
+  ```
+  - **Observed Failure**: `AttributeError: 'int' object has no attribute 'cpu'` (and distributed hang in `load_deduped_state_dict`).
+- **Status**: Fixed & Verified
+
+
 
 
 
