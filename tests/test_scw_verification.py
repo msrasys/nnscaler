@@ -13,14 +13,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import nnscaler
 from nnscaler import ComputeConfig, mark_dynamic, parallelize
 from nnscaler.cli.loggers.tensorboard import TensorBoardLogger
 from nnscaler.cli.serialization import Checkpointer
 from nnscaler.cli.train_hook import AggregatedTrainHook
 from nnscaler.cli.trainer import TrainStatus, Trainer
 from nnscaler.graph.gener.rvd.layout import RVDLayout
+from nnscaler.graph.schedule.predefined import PredefinedSched
+from nnscaler.graph.segment import IRSegment
 from nnscaler.graph.tracer import concrete_trace
 from nnscaler.integration.lightning.pytorch.strategy import NnScalerStrategy
+from nnscaler.ir.operator import IRFwOperation
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.runtime.executor import Executor
 from nnscaler.runtime.f16_optimizer import MixedPrecisionAdamW
@@ -176,6 +180,82 @@ def test_scw2_split_backward_direct_weight_and_pynode():
     assert torch.allclose(w1.grad, w1_ref.grad, atol=1e-5)
     assert torch.allclose(w2.grad, w2_ref.grad, atol=1e-5)
     assert torch.allclose(p_direct.grad, p_ref.grad, atol=1e-5)
+
+
+@replace_all_device_with('cpu')
+def test_scw2_frozen_stage_schedulers_and_1f1b_plus_tp_segments(tmp_path):
+    class FrozenPrefixMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.f1 = nn.Linear(8, 8, bias=False)
+            self.f2 = nn.Linear(8, 8, bias=False)
+            self.f1.weight.requires_grad = False
+            self.f2.weight.requires_grad = False
+            self.h1 = nn.Linear(8, 8, bias=False)
+            self.h2 = nn.Linear(8, 8, bias=False)
+
+        def forward(self, data):
+            return self.h2(self.h1(self.f2(self.f1(data)))).sum()
+
+    for pol, sched, ngpus, nstages, nmicros in [
+        ('pp', '1f1b', 2, 2, 2),
+        ('pp', 'gpipe', 2, 2, 2),
+        ('pp', '1f1b_plus', 2, 2, 2),
+        ('hybrid', '1f1b_interleaved', 2, 4, 2),
+        ('pp', 'chimera_direct', 4, 4, 2),
+    ]:
+        pas_cfg = {'pipeline_nmicros': nmicros, 'pipeline_nstages': nstages, 'pipeline_scheduler': sched}
+        if sched == '1f1b_interleaved':
+            pas_cfg['pipeline_size'] = 2
+        parallelize(
+            FrozenPrefixMod(),
+            {'data': torch.randn(4, 8)},
+            pol,
+            ComputeConfig(ngpus, ngpus, use_end2end=True, trace_strategy='cpu', pas_config=pas_cfg),
+            gen_savedir=tmp_path / sched,
+            instance_name=sched,
+            load_module=False,
+        )
+
+    def pas_lead_trail_tp(graph, cfg):
+        fnodes = graph.select(ntype=IRFwOperation)
+        dl = graph.select(ntype=nnscaler.ir.IRDataOperation)[0]
+        graph.staging([fnodes[0], fnodes[1], fnodes[2], fnodes[4]])
+        segs = [s for s in graph.select(ntype=IRSegment, flatten=False) if s.isfw()]
+        for i, d_rep in enumerate(graph.replicate(dl, 2)):
+            graph.assign(d_rep, i)
+        for n in segs[0].nodes():
+            for i, sub in enumerate(graph.partition(n, n.algorithm('dim'), idx=0, dim=0, num=2)):
+                graph.assign(sub, i)
+        for n in segs[1].nodes():
+            graph.assign(n, 0)
+        for n in segs[2].nodes():
+            graph.assign(n, 1)
+        for n in segs[3].nodes():
+            for i, rep in enumerate(graph.replicate(n, 2)):
+                graph.assign(rep, i)
+        graph.bind_schedule(PredefinedSched.sched_1f1b_plus(graph, 2, 2))
+        return graph
+
+    class TrainableMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.l0 = nn.Linear(8, 8, bias=False)
+            self.l1 = nn.Linear(8, 8, bias=False)
+            self.l2 = nn.Linear(8, 8, bias=False)
+            self.l3 = nn.Linear(8, 8, bias=False)
+
+        def forward(self, data):
+            return self.l3(self.l2(self.l1(self.l0(data)))).sum()
+
+    parallelize(
+        TrainableMod(),
+        {'data': torch.randn(4, 8)},
+        pas_lead_trail_tp,
+        ComputeConfig(2, 2, use_end2end=True, trace_strategy='cpu'),
+        gen_savedir=tmp_path / 'lt_1f1b_plus',
+        load_module=False,
+    )
 
 
 def test_scw3_4_5_6_helpers(tmp_path):

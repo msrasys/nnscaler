@@ -408,7 +408,7 @@ class PredefinedSched:
                 insert_fw, insert_bw = False, tp_seg.mirror is None
 
                 for step in range(sched.nsteps-1, -1, -1):
-                    segments = [blk.content for blk in sched.segments(step) if blk.mid == mid]
+                    segments = [blk.content for blk in sched.blocks(step) if blk.mid == mid]
                     if not insert_bw and next_seg.mirror is not None and next_seg.mirror in segments:
                         sched.insert_step(step+1, tp_seg.mirror, mid, 1)
                         insert_bw = True
@@ -429,7 +429,7 @@ class PredefinedSched:
                 insert_fw, insert_bw = False, tp_seg.mirror is None
 
                 for step in range(sched.nsteps-1, -1, -1):
-                    segments = [blk.content for blk in sched.segments(step) if blk.mid == mid]
+                    segments = [blk.content for blk in sched.blocks(step) if blk.mid == mid]
                     if not insert_bw and prev_seg.mirror is not None and prev_seg.mirror in segments:
                         sched.insert_step(step, tp_seg.mirror, mid, 1)
                         insert_bw = True

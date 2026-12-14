@@ -839,6 +839,52 @@
   - **Observed Failure**: `IndexError: list index out of range` in `PlanBase._place_dataloader -> insert_block`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #30 (`SCW-2.6`): `PredefinedSched.sched_1f1b_plus` Calls Non-Existent `sched.segments(step)` Method When Scheduling Any Full-Device TP Segment
+- **SCW Domain & Violated Invariant**: `SCW-2` (*Schedule Totality*: `sched_1f1b_plus` must validly insert leading, interior, and trailing full-device `tp_fsegs` into `SchedulePlan` using `sched.blocks(step)`).
+- **Affected Location**: [nnscaler/nnscaler/graph/schedule/predefined.py](nnscaler/nnscaler/graph/schedule/predefined.py#L409)
+- **Description**: Uncovered immediately after fixing Issue #12 (`IndexError` on trailing `tp_seg`), which unblocked entry into the `tp_fsegs` step-insertion loop of `PredefinedSched.sched_1f1b_plus`. Inside that loop, `sched_1f1b_plus` calls `sched.segments(step)`, a stale method name that does not exist on `PlanBase` / `SchedulePlan` (whose method is `sched.blocks(step)`), crashing every `1f1b_plus` graph that actually contains a full-device `tp_seg` with `AttributeError: 'SchedulePlan' object has no attribute 'segments'`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn, nnscaler
+  from nnscaler import parallelize, ComputeConfig
+  from nnscaler.graph.segment import IRSegment
+  from nnscaler.graph.schedule.predefined import PredefinedSched
+  from tests.utils import replace_all_device_with
+
+  class LeadTPPlusPP(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.tp_emb = nn.Linear(8, 8, bias=False)
+          self.s0 = nn.Linear(8, 8, bias=False)
+          self.s1 = nn.Linear(8, 8, bias=False)
+      def forward(self, data):
+          return self.s1(self.s0(self.tp_emb(data))).sum()
+
+  def pas(graph, cfg):
+      fnodes = graph.select(ntype=nnscaler.ir.IRFwOperation)
+      dl = graph.select(ntype=nnscaler.ir.IRDataOperation)[0]
+      graph.staging([fnodes[0], fnodes[1], fnodes[2]])
+      segs = [s for s in graph.select(ntype=IRSegment, flatten=False) if s.isfw()]
+      for i, d_rep in enumerate(graph.replicate(dl, 2)): graph.assign(d_rep, i)
+      for n in segs[0].nodes():
+          for i, sub in enumerate(graph.partition(n, n.algorithm('dim'), idx=0, dim=0, num=2)): graph.assign(sub, i)
+      for n in segs[1].nodes(): graph.assign(n, 0)
+      for n in segs[2].nodes(): graph.assign(n, 1)
+      graph.bind_schedule(PredefinedSched.sched_1f1b_plus(graph, 2, 2))
+      return graph
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(LeadTPPlusPP(), {'data': torch.randn(4, 8)}, pas,
+                  ComputeConfig(2, 2, use_end2end=True, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `AttributeError: 'SchedulePlan' object has no attribute 'segments'`
+- **Status**: Fixed & Verified
+
+
 
 
 
