@@ -81,3 +81,32 @@
   - **Observed Failure**: `AttributeError: 'Assign' object has no attribute 'body'`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #3 (`SCW-1.3`): Explicit Reduction Ops (`Mean`, `Norm`, `TorchAny`, `TorchAll`, `Max`, `Min`, etc.) Crash When Reducing to a 0-D Scalar Tensor
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Operator Annotation Soundness*: explicit dimension reductions with `keepdim=False` over all axes of an $N$-D tensor produce valid scalar `['1']` output annotations matching `IRFullTensor` scalar normalization).
+- **Affected Locations**: [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L2318), [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L2380), [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L2400), [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L4048), [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L4612)
+- **Description**: Unlike `Sum` (which sets `if not eoutput: eoutput = ['1']`), `Norm`, `TorchAny`, `Mean`, `Max`, `Min` (and any similar dim-popping reduction) leave `eoutput = []` when all dimensions are popped with `keepdim=False`. `OpAnno` then parses `-> ` as a zero-output op (losing the output variable in `FxModuleParser` with `KeyError`) or mismatches `(1,)` vs `()` in `Max`/`Min` (`ValueError: find shape inference not match: (1,) vs ()`).
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class MeanAll(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.p = nn.Parameter(torch.ones(1))
+      def forward(self, x):
+          return (x * self.p).mean(dim=(0, 1))
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(MeanAll(), {'x': torch.randn(4, 4)}, 'dp',
+                  ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `KeyError: "Cannot find var name mean in [...]. Please check whether the variable is from a function that is annotated as no-output."`
+- **Status**: Fixed & Verified
+
+

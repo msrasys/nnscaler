@@ -2314,6 +2314,8 @@ def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signatur
             sort_dim = sorted(d % len(input.shape) for d in dims)
             for dimidx in sort_dim[::-1]:
                 eoutput.pop(dimidx)
+            if not eoutput:
+                eoutput = ['1']
         anno = OpAnno.create_op_str([einput], [eoutput])
         return IRDimops(Norm, 'norm', signature, [anno], [input], **kwargs)
 
@@ -2378,6 +2380,8 @@ def TorchAny(input, dim=None, keepdim=False, *, out=None, signature = None):
             eoutput[dim_value] = '1'
         else:
             eoutput.pop(dim_value)
+            if not eoutput:
+                eoutput = ['1']
         anno = OpAnno.create_op_str([einput], [eoutput])
         return IRDimops(TorchAny, 'any', signature, [anno], [input], dim=dim, keepdim=keepdim)
 
@@ -2403,6 +2407,8 @@ def Mean(input, dim=None, keepdim=False, *, dtype=None, signature = None):
                 eoutput[d] = '1'
             else:
                 eoutput.pop(d)
+        if not eoutput:
+            eoutput = ['1']
     else:
         eoutput = ['1']
         einput = [edim + '^' for edim in einput]
@@ -3394,6 +3400,8 @@ def Select(input, dim, index, signature = None):
     oanno = copy.copy(ianno)
     ianno[dim_val] += '^'
     oanno.pop(dim_val)
+    if not oanno:
+        oanno = ['1']
     anno = OpAnno.create_op_str([ianno], [oanno])
     return IRDimops(Select, 'select', signature, [anno], [input], dim=dim, index=index)
 
@@ -3742,10 +3750,14 @@ def SelectScatter(self: torch.Tensor, input: torch.Tensor, dim: int, index: int,
     dim_val = _unwrap_value(dim)
     self_shape, input_shape = list(self.shape), input.shape
     self_shape.pop(dim_val)
+    if not self_shape:
+        self_shape = [1]
     assert tuple(self_shape) == tuple(input_shape)
     in1_anno = ShapeAnno.create_shape_str(self.shape)
     in2_anno = in1_anno.copy()
     in2_anno.pop(dim_val)
+    if not in2_anno:
+        in2_anno = ['1']
     # `index` is a global position, so the scattered dim cannot be partitioned.
     # Freeze it with an identifier instead of a number,
     # so the output dim stays equal to (and as dynamic as) the input dim.
@@ -4046,6 +4058,8 @@ def Max(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, 
                 edim_out[other_or_dim_val] = '1'
             else:
                 edim_out.pop(other_or_dim_val)
+                if not edim_out:
+                    edim_out = ['1']
             kwargs = {'dim': other_or_dim, 'keepdim': keepdim}
             annos = [OpAnno.create_op_str([edim_in], [edim_out, edim_out])]
             return IRDimops(Max, 'max', signature, annos, [input], **kwargs)
@@ -4610,6 +4624,8 @@ def Min(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, 
                 edim_out[other_or_dim_val] = '1'
             else:
                 edim_out.pop(other_or_dim_val)
+                if not edim_out:
+                    edim_out = ['1']
             kwargs = {'dim': other_or_dim, 'keepdim': keepdim}
             annos = [OpAnno.create_op_str([edim_in], [edim_out, edim_out])]
             return IRDimops(Min, 'min', signature, annos, [input], **kwargs)
