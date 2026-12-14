@@ -895,6 +895,20 @@
   - **Observed Failure**: `AttributeError: 'int' object has no attribute 'cpu'`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #32 (`SCW-4.6`): ZeRO-3 Optimizer State Merge (`_retrieve_param_opt_state`) Wraps Around Into Trailing Zero-Padded Ranks When `param.numel() < zero_size`
+- **SCW Domain & Violated Invariant**: `SCW-4` (*ZeRO-3 Optimizer Checkpoint Round-Trip*: merging ZeRO-3 optimizer states must stop reading ranks once all `param_numel` elements of a parameter have been assembled, ignoring trailing zero-padded slots on higher ranks when `param_numel <= (zero_size - 1) * chunk_size`).
+- **Affected Location**: [nnscaler/nnscaler/runtime/module.py](nnscaler/nnscaler/runtime/module.py#L890)
+- **Description**: Uncovered immediately after fixing Issue #31 unblocked ZeRO-3 optimizer bucket merging. In `CubeModule.merge_opt_state_dicts -> _retrieve_param_opt_state`, for `zero_version == 3`, each rank in `bucket_states` holds a `chunk_size = ceil(param_numel / zero_size)` slice (`fill_len = pend - pstart = chunk_size`). Whenever `param_numel <= (len(bucket_states) - 1) * chunk_size` (for example, `shape == (1,)` on $\ge 2$ ZeRO-3 ranks, or `shape == (2,)` / `(3,)` on 4 ZeRO-3 ranks), trailing ranks hold pure zero-padding (`start == end` in `ReducerParamInfo`). Instead of breaking when `fill_start >= param_numel` (as `_ModuleStateReader._optimizer_sources` in [checkpoint.py](nnscaler/nnscaler/runtime/checkpoint.py#L379) does via `if lo >= total: break`), line 894 wraps `fill_start = fill_start % param_numel` back to `0` and asserts that the trailing rank's zero-padded `exp_avg` equals rank 0's nonzero `exp_avg`, raising `ValueError: Conflict in merging optimizer state for param with shape ...`!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/pytest -q tests/test_scw_verification.py -k test_scw_4gpu_zero3_odd_shapes_and_reshard
+  ```
+  - **Observed Failure**: `ValueError: Conflict in merging optimizer state for param with shape (1,)`
+- **Status**: Fixed & Verified
+
+
 
 
 

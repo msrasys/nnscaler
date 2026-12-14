@@ -882,30 +882,18 @@ class CubeModule(torch.nn.Module):
                             opt_states_1d[key][offset:] = bucket_states[end_rank_id][key][:end_offset]
             else:  # zero_version == 3
                 assert zero_version > 1, f'unsupported zero version {zero_version}'
+                chunk_len = pend - pstart
                 for key in opt_state_keys:
                     fill_start = 0
-                    fill_len = pend - pstart
                     param_numel = opt_states_1d[key].numel()
                     for bstate in bucket_states:
                         if fill_start >= param_numel:
-                            # from current implementation, code never goes here
-                            # because we have used model_idx2opt_idx to filter out unnecessary ranks
-                            # but let's keep the logic here for safety
-                            fill_start = fill_start % param_numel
-                            if fill_start + fill_len > param_numel:
-                                fill_len = param_numel - fill_start
-                            # check consistency for the already filled part
-                            if not cls._safe_tensor_equal(
-                                opt_states_1d[key][fill_start: fill_start + fill_len],
-                                bstate[key][pstart: pstart+fill_len]
-                            ):
-                                raise ValueError(f"Conflict in merging optimizer state for param with shape {pshape}")
-                        else:
-                            if fill_start + fill_len > param_numel:
-                                fill_len = param_numel - fill_start
-                            # remove padding part
-                            opt_states_1d[key][fill_start: fill_start + fill_len] = bstate[key][pstart: pstart+fill_len]
-                        fill_start += fill_len
+                            # Remaining ranks in the ZeRO-3 subgroup hold trailing zero-padding
+                            # when `param_numel <= (len(bucket_states) - 1) * chunk_len`.
+                            break
+                        cur_len = min(chunk_len, param_numel - fill_start)
+                        opt_states_1d[key][fill_start: fill_start + cur_len] = bstate[key][pstart: pstart + cur_len]
+                        fill_start += cur_len
 
             if 'step' in bucket_states[0]:
                 # make sure all steps are different tensors (with same value) when stored as tensors
