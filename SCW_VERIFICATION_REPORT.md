@@ -409,6 +409,30 @@
     - Checkpoint Merge: `ValueError: Conflict in merging gate from rank 1`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #14 (`SCW-3.2`): `MixedPrecisionAdamW` Applies Weight Decay and Advances State on Unused Parameters (`grad=None`)
+- **SCW Domain & Violated Invariant**: `SCW-3` (*Optimizer Reference Parity*: parameters with `grad is None` must not be modified or state-stepped by `MixedPrecisionAdam` / `MixedPrecisionAdamW`, matching `torch.optim.AdamW`).
+- **Affected Location**: [nnscaler/nnscaler/runtime/f16_optimizer.py](nnscaler/nnscaler/runtime/f16_optimizer.py#L171)
+- **Description**: `_sync_f16_grads_to_fp32` sets `p32.grad = torch.zeros_like(p.data, dtype=torch.float)` whenever `p.grad is None`. Because `p32.grad` is a zero tensor rather than `None`, `torch.optim.AdamW.step()` applies decoupled weight decay `p32 *= (1 - lr * weight_decay)` and initializes/increments `step`, `exp_avg`, and `exp_avg_sq` for unused parameters.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch, torch.nn as nn
+  from nnscaler.runtime.f16_optimizer import MixedPrecisionAdamW
+  p_used = nn.Parameter(torch.tensor([2.0], dtype=torch.float16, device='cuda'))
+  p_unused = nn.Parameter(torch.tensor([5.0], dtype=torch.float16, device='cuda'))
+  opt = MixedPrecisionAdamW([p_used, p_unused], lr=0.1, weight_decay=0.1)
+  p_used.grad = torch.tensor([0.5], dtype=torch.float16, device='cuda')
+  p_unused.grad = None
+  opt.step()
+  assert p_unused.item() == 5.0, f'Unused param decayed to {p_unused.item()}'
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Unused param decayed to 4.94921875`
+- **Status**: Fixed & Verified
+
+
 
 
 

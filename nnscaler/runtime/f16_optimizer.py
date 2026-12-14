@@ -113,8 +113,8 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
             assert 'exp_avg' in value, f'currently only verified for adam-like optimizer'
             assert self.fp32_params[key].shape == value['exp_avg'].shape, f'Shape mismatch: {value["exp_avg"].shape} vs {self.fp32_params[key].shape}'
         return {
-            key: fp32_param.detach()
-            for key, fp32_param in enumerate(self.fp32_params)
+            key: self.fp32_params[key].detach()
+            for key in state_dict['state'].keys()
         }
 
     def load_state_dict(self, state_dict):
@@ -149,6 +149,8 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
         assert isinstance(self.fp32_params, list), f'fp32_params is not a list: {type(self.fp32_params)}'
         device = torch.cuda.current_device()
         for i, param in enumerate(self.fp32_params):
+            if i not in state_dict['state']:
+                continue
             ckpt_param = state_dict['state'][i]['fp32_params']
             assert param.shape == ckpt_param.shape, f'Shape mismatch: {param.shape} vs {ckpt_param.shape}'
             logger.info(f'param {i}, fp16 norm: {param.data.detach().norm().item()}, fp32 norm: {ckpt_param.data.detach().norm().item()}')
@@ -158,7 +160,7 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
         return True
 
     def _sync_f16_grads_to_fp32(self):
-        # copy FP16 grads to FP32
+        # copy FP16 grads to FP32; preserve `grad is None` so unused params do not receive weight decay
         for p, p32 in zip(self.f16_params, self.fp32_params):
             if not p.requires_grad:
                 continue
@@ -167,10 +169,10 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
                     p32.grad = p.grad.data.float()
                 else:
                     p32.grad.data.copy_(p.grad.data)
+                if self._multiply_factor != 1.0:
+                    p32.grad.mul_(self._multiply_factor)
             else:
-                p32.grad = torch.zeros_like(p.data, dtype=torch.float)
-            if self._multiply_factor != 1.0:
-                p32.grad.mul_(self._multiply_factor)
+                p32.grad = None
         self._multiply_factor = 1.0
 
     def _sync_fp32_params_to_f16(self):
