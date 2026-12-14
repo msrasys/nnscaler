@@ -251,10 +251,40 @@ class OperatorPatcher:
 
         lines, lnum = inspect.findsource(func_inner)
         func_name = getattr(func, '__name__', 'new_func')
+        if not func_name.isidentifier():
+            func_name = '_patched_lambda'
         # align with original source code
         source = ''.join(('\n' * lnum, *inspect.getblock(lines[lnum:])))
         dedent_src = dedent(source)
-        tree = ast.parse(dedent_src)
+        try:
+            tree = ast.parse(dedent_src)
+        except SyntaxError:
+            return func
+
+        # If patching a lambda expression (e.g. `self.act = lambda x: ...`), extract the matching ast.Lambda
+        # and wrap it into a synthetic ast.FunctionDef before AST transformation.
+        if getattr(func_inner, '__name__', '') == '<lambda>':
+            code_obj = func_inner.__code__
+            n_pos = code_obj.co_argcount + getattr(code_obj, 'co_posonlyargcount', 0)
+            expected_args = list(code_obj.co_varnames[:n_pos])
+            lambdas = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.Lambda)
+                and [a.arg for a in getattr(node.args, 'posonlyargs', []) + node.args.args] == expected_args
+            ]
+            if len(lambdas) != 1:
+                return func
+            lam = lambdas[0]
+            func_def = ast.FunctionDef(
+                name=func_name,
+                args=lam.args,
+                body=[ast.copy_location(ast.Return(value=lam.body), lam.body)],
+                decorator_list=[],
+            )
+            ast.copy_location(func_def, lam)
+            tree = ast.Module(body=[func_def], type_ignores=[])
+        elif not tree.body or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return func
 
         # transformers have states, so we can't reuse them.
         is_transformed, new_tree = transform(tree, [

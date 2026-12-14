@@ -51,3 +51,33 @@
   ```
   - **Observed Failure**: `AssertionError: Lost dynamic_dims: set()`
 - **Status**: Fixed & Verified (see Resolution Summary)
+
+---
+
+### Issue #2 (`SCW-1.2`): `OperatorPatcher.patch_func_helper` Crashes on `lambda` Expressions Containing Function Calls
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Frontend Tracing Totality*: valid Python callables invoked in `Module.forward`, including `lambda` helpers, must trace without AST crashes).
+- **Affected Location**: [nnscaler/nnscaler/graph/tracer/operator_patcher.py](nnscaler/nnscaler/graph/tracer/operator_patcher.py#L273)
+- **Description**: `patch_func_helper` assumes `ast.parse(dedent_src).body[0]` is always an `ast.FunctionDef` with `.body`, `.name`, and `.decorator_list`. When a user module invokes a `lambda` stored on an attribute or variable (e.g. `self.act = lambda t: F.relu(t)`), `new_tree.body[0]` is `ast.Assign` or `ast.Expr`, raising `AttributeError: 'Assign' object has no attribute 'body'`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn, torch.nn.functional as F
+  from nnscaler import parallelize, ComputeConfig
+  from tests.utils import replace_all_device_with
+
+  class LambdaMod(nn.Module):
+      def __init__(self):
+          super().__init__()
+          self.fc = nn.Linear(4, 4)
+          self.act = lambda t: F.relu(t)
+      def forward(self, x):
+          return self.act(self.fc(x))
+
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(LambdaMod(), {'x': torch.randn(2, 4)}, 'dp',
+                  ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `AttributeError: 'Assign' object has no attribute 'body'`
+- **Status**: Fixed & Verified
+
