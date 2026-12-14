@@ -7,6 +7,7 @@ Uses the installed non-reentrant checkpoint hook contract. No work is
 borrowed from another forward invocation. GPU users join a forward prefetch at
 the end of its segment, and all cached values retain normal allocator tracking.
 """
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from threading import local, Lock, RLock
@@ -18,7 +19,10 @@ from torch.multiprocessing.reductions import StorageWeakRef
 
 from .backward import BackwardLaunchPoint
 from .checkpoint_stream import forward_replay_scope
-from .stream import input_stream_lifetime, hold_owners_through_backward, queue_backward_cleanup, wait_on_other_stream
+from .stream import (
+    _stream_input_leaves, hold_owners_through_backward, input_stream_lifetime,
+    queue_backward_cleanup, wait_on_other_stream,
+)
 
 _budgets = {}
 _budgets_lock = RLock()
@@ -40,18 +44,12 @@ def device_budget(device, limit):
 
 
 def tensors(values):
-    pending, seen = [values], set()
-    while pending:
-        value = pending.pop()
-        if id(value) in seen:
-            continue
-        seen.add(id(value))
+    for value in _stream_input_leaves(values):
         if isinstance(value, torch.Tensor):
             yield value
-        elif type(value) is dict:
-            pending.extend(value.values())
-        elif isinstance(value, (tuple, list)):
-            pending.extend(value)
+        elif isinstance(value, (Mapping, list, tuple, set, frozenset)):
+            raise TypeError(f'Checkpoint prefetch cannot inspect {type(value).__name__}; '
+                            'pass inputs in a builtin container or remove the prefetch rule')
 
 
 def frame_from_hook(hook):

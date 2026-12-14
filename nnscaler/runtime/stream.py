@@ -280,6 +280,40 @@ def drain_stream_holds(*, wait=False):
         _pending_holds.extend(pending)
 
 
+def _stream_input_leaves(inputs):
+    """Yield tensors and opaque owners without invoking custom container iterators."""
+    pending, seen = [inputs], set()
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if isinstance(value, torch.Tensor):
+            yield value
+        elif type(value) in (dict, OrderedDict):
+            pending.extend(dict.keys(value))
+            pending.extend(dict.values(value))
+            if type(value) is OrderedDict:
+                pending.extend(vars(value).values())
+        elif type(value) in (list, tuple, set, frozenset, torch.Size):
+            pending.extend(value)
+        elif isinstance(value, tuple) and hasattr(type(value), '_fields') and not hasattr(value, '__dict__'):
+            # Namedtuple fields are visible; arbitrary subclass attributes
+            # still need the opaque-owner fallback below.
+            pending.extend(tuple.__iter__(value))
+        elif type(value) is slice:
+            pending.extend((value.start, value.stop, value.step))
+        elif type(value) is range:
+            pass
+        elif isinstance(value, Enum):
+            # Enum values can themselves contain tensors. Skip the class
+            # link, but traverse member values and custom member fields.
+            pending.extend(item for name, item in vars(value).items() if name != '__objclass__')
+        elif type(value) not in _SCALARS:
+            yield value
+
+
 @contextmanager
 def input_stream_lifetime(inputs, enabled):
     """Protect inputs and yield opaque owners that a later backward may need.
@@ -297,14 +331,9 @@ def input_stream_lifetime(inputs, enabled):
 
     drain_stream_holds()
     stream = torch.cuda.current_stream()
-    pending, seen, opaque = [inputs], set(), []
+    opaque = []
     try:
-        while pending:
-            value = pending.pop()
-            identity = id(value)
-            if identity in seen:
-                continue
-            seen.add(identity)
+        for value in _stream_input_leaves(inputs):
             if isinstance(value, torch.Tensor):
                 if value.is_cuda:
                     if value.layout == torch.strided and not value.is_nested:
@@ -317,26 +346,7 @@ def input_stream_lifetime(inputs, enabled):
                             opaque.append(value)
                     else:
                         opaque.append(value)
-            elif type(value) in (dict, OrderedDict):
-                pending.extend(value.keys())
-                pending.extend(value.values())
-                if type(value) is OrderedDict:
-                    pending.extend(vars(value).values())
-            elif type(value) in (list, tuple, set, frozenset, torch.Size):
-                pending.extend(value)
-            elif isinstance(value, tuple) and hasattr(type(value), '_fields') and not hasattr(value, '__dict__'):
-                # Namedtuple fields are visible; arbitrary subclass attributes
-                # still need the opaque-owner fallback below.
-                pending.extend(value)
-            elif type(value) is slice:
-                pending.extend((value.start, value.stop, value.step))
-            elif type(value) is range:
-                pass
-            elif isinstance(value, Enum):
-                # Enum values can themselves contain tensors. Skip the class
-                # link, but traverse member values and custom member fields.
-                pending.extend(item for name, item in vars(value).items() if name != '__objclass__')
-            elif type(value) not in _SCALARS:
+            else:
                 record = getattr(value, 'record_stream', None)
                 if callable(record):
                     record(stream)

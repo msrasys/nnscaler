@@ -1,6 +1,8 @@
 import gc
 import weakref
+from collections import OrderedDict
 
+import numpy as np
 import pytest
 import torch
 from torch.utils.checkpoint import checkpoint, CheckpointError
@@ -285,6 +287,78 @@ def test_input_version_failure_releases_reservation():
     with pytest.raises(RuntimeError, match='inplace'):
         point.prefetch()
     assert point.budget.used == 0
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('modified', [None, 'key', 'value', 'attribute'])
+def test_prefetch_tracks_ordered_dict_inputs(device, modified):
+    leaves = {name: torch.tensor(1., device=device, requires_grad=True)
+              for name in ('key', 'value', 'attribute')}
+    inputs = OrderedDict([(leaves['key'], leaves['value'])])
+    inputs.extra = leaves['attribute']
+    point = Prefetch('default', Budget(1024))
+
+    def function(mapping):
+        key, value = next(iter(mapping.items()))
+        return (key + value + mapping.extra).sin()
+
+    y = checkpoint(function, inputs, use_reentrant=False, context_fn=lambda: point.contexts((inputs,)))
+    assert point.device == leaves['key'].device
+    assert point.prefetch()
+    if modified is None:
+        y.backward()
+        for value in leaves.values():
+            torch.testing.assert_close(value.grad, value.new_tensor(3.).cos())
+    else:
+        with torch.no_grad():
+            leaves[modified].add_(1.)
+        with pytest.raises(RuntimeError, match='modified by an inplace operation'):
+            y.backward()
+    point.budget.poll(wait=True)
+    assert point.budget.used == 0
+
+
+def test_prefetch_rejects_uninspectable_mapping_before_forward():
+    class CustomMap(OrderedDict):
+        def values(self):
+            raise AssertionError('prefetch must not invoke a custom iterator')
+
+    inputs = CustomMap(x=torch.ones((), requires_grad=True))
+    point = Prefetch('default', Budget(1024))
+    with pytest.raises(TypeError, match='Checkpoint prefetch cannot inspect CustomMap'):
+        checkpoint(lambda m: m['x'].sin(), inputs, use_reentrant=False,
+                   context_fn=lambda: point.contexts((inputs,)))
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+def test_prefetch_allows_opaque_transport_metadata(device):
+    class Handle:
+        def __init__(self):
+            self.stream = None
+
+        def __iter__(self):
+            raise AssertionError('prefetch must not consume a transport handle')
+
+        def record_stream(self, stream):
+            self.stream = stream
+
+    point = Prefetch('default', Budget(1024))
+    x = torch.tensor(1., device=device, requires_grad=True)
+    handle, counts = Handle(), np.array([2])
+    args = (x, handle, counts)
+
+    def function(value, metadata, counts):
+        assert metadata is handle
+        return (value * int(counts[0])).sin()
+
+    y = checkpoint(function, *args, use_reentrant=False, context_fn=lambda: point.contexts(args))
+    assert point.prefetch()
+    y.backward()
+    torch.testing.assert_close(x.grad, 2 * x.new_tensor(2.).cos())
+    if x.is_cuda:
+        assert handle.stream == torch.cuda.current_stream()
 
 
 def test_closed_over_parameter_mutation_after_prefetch_releases_budget():

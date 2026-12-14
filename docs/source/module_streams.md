@@ -170,6 +170,9 @@ the reservation, backward uses ordinary on-demand replay.
 `stream='default'` runs replay on the caller before installing the backend's
 result wait. Forward prefetches join before
 the segment returns; saved inputs and parameters retain their version checks.
+Prefetch tracks tensors in builtin containers, including the keys, values and
+attributes of a standard `OrderedDict`. Use a builtin container for tensor
+inputs. Opaque backend handles must retain their meaning through backward.
 Nested checkpoints, higher-order gradients and graph capture are unsupported.
 As with module streams, custom operators in the selected checkpoint must be pure.
 
