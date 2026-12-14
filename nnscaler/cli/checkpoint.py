@@ -79,6 +79,9 @@ def _patch_distributed():
     torch.distributed.broadcast_object_list = lambda *args, **kwargs: None
 
 
+from nnscaler.utils import nested_state_equal as _nested_state_equal
+
+
 def _trim_merged_checkpoint(train_args: TrainerArgs, merged_state_dict, rank: int):
     os.environ['RANK'] = str(rank)
     os.environ['LOCAL_RANK'] = '0'
@@ -109,7 +112,7 @@ def _trim_merged_checkpoint(train_args: TrainerArgs, merged_state_dict, rank: in
     if 'dataloader' in sharded_state_dict and sharded_state_dict['dataloader'] is not None:
         # keep dataloader state only when all ranks have the same state
         dataloader_states = sharded_state_dict['dataloader']
-        if all(dataloader_states[i] == dataloader_states[0] for i in range(1, len(dataloader_states))):
+        if all(_nested_state_equal(dataloader_states[i], dataloader_states[0]) for i in range(1, len(dataloader_states))):
             sharded_state_dict['dataloader'] = dataloader_states[0]
         else:
             sharded_state_dict.pop('dataloader')

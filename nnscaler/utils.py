@@ -1030,6 +1030,19 @@ def get_dynamic(tensor: Any) -> set[int]:
         return getattr(tensor, NNSCALER_DYNAMIC_DIMS_NAME, set())
 
 
+def nested_state_equal(lhs: Any, rhs: Any) -> bool:
+    """Compare nested state structures (dicts, lists, tuples, tensors, primitives) safely."""
+    if type(lhs) is not type(rhs):
+        return False
+    if isinstance(lhs, torch.Tensor):
+        return lhs.dtype == rhs.dtype and lhs.shape == rhs.shape and bool(torch.equal(lhs.cpu(), rhs.cpu()))
+    if isinstance(lhs, dict):
+        return lhs.keys() == rhs.keys() and all(nested_state_equal(lhs[k], rhs[k]) for k in lhs)
+    if isinstance(lhs, (list, tuple)):
+        return len(lhs) == len(rhs) and all(nested_state_equal(x, y) for x, y in zip(lhs, rhs))
+    return lhs == rhs
+
+
 @contextmanager
 def suppress_warnings(message):
     with warnings.catch_warnings():

@@ -587,6 +587,26 @@
     - `BatchNorm1d.load_state_dict(..., strict=True)` failed to raise `RuntimeError` on missing `num_batches_tracked`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #21 (`SCW-4.4`): `nnscaler.cli.checkpoint` (`distribute`) Crashes When Stateful DataLoader `state_dict` Contains Multi-Element Tensors
+- **SCW Domain & Violated Invariant**: `SCW-4` (*Offline Checkpoint Distribution Totality*: distributing a merged checkpoint to sharded rank checkpoints must safely compare nested tensor states in `dataloader` `state_dict`s).
+- **Affected Location**: [nnscaler/nnscaler/cli/checkpoint.py](nnscaler/nnscaler/cli/checkpoint.py#L112)
+- **Description**: `_sharded_from_merged_state_dict` evaluates `all(dataloader_states[i] == dataloader_states[0] for i in range(1, len(dataloader_states)))`. When `dataloader_states` contains any multi-element `torch.Tensor` (such as a PyTorch RNG state `ByteTensor` of length 5056), Python `dict.__eq__` evaluates `bool(tensor_a == tensor_b)` and raises `RuntimeError: Boolean value of Tensor with more than one value is ambiguous`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch
+  s0 = {'rng': torch.arange(4)}
+  s1 = {'rng': torch.arange(4)}
+  _ = (s0 == s1)
+  "
+  ```
+  invoked at [nnscaler/nnscaler/cli/checkpoint.py](nnscaler/nnscaler/cli/checkpoint.py#L112).
+  - **Observed Failure**: `RuntimeError: Boolean value of Tensor with more than one value is ambiguous`
+- **Status**: Fixed & Verified
+
+
 
 
 

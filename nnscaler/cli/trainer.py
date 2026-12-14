@@ -751,10 +751,11 @@ class Trainer:
             if not self._is_resumable_dataloader():
                 raise ValueError("dataloader is not resumable, but checkpoint contains dataloader state")
             if load_from_merged:
+                from nnscaler.utils import nested_state_equal
                 dataloader_states = state_dict['dataloader']
                 # only load dataloader state when all ranks have the same state
                 # TODO: is this reasonable?
-                if all(dataloader_states[i] == dataloader_states[0] for i in range(1, len(dataloader_states))):
+                if all(nested_state_equal(dataloader_states[i], dataloader_states[0]) for i in range(1, len(dataloader_states))):
                     self.dataloader['train'].load_state_dict(dataloader_states[0])
                     self.dataloader_resumed = True
                 else:
