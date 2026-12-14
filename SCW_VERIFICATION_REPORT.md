@@ -470,6 +470,28 @@
   - **Observed Failures**: `ValueError: MixedPrecisionF16OptimizerMixin only supports one param group` and `ValueError: Expected at most 1 param group, got 2`.
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #17 (`SCW-3.5`): `HybridLRScheduler.__init__` Silently Ignores `last_epoch`
+- **SCW Domain & Violated Invariant**: `SCW-3` (*Scheduler Resume Contract*: passing `last_epoch` to `HybridLRScheduler` must forward `last_epoch` to child schedulers).
+- **Affected Location**: [nnscaler/nnscaler/runtime/hybrid_optimizer.py](nnscaler/nnscaler/runtime/hybrid_optimizer.py#L401)
+- **Description**: `HybridLRScheduler.__init__(self, optimizer, config, last_epoch: int = -1)` accepts `last_epoch` in its signature, but constructs every child scheduler without passing `last_epoch=last_epoch` (unless overridden in `options`), resetting `last_epoch` to `0`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch, torch.nn as nn
+  from nnscaler.runtime.hybrid_optimizer import HybridOptimizer, HybridLRScheduler
+  p = nn.Parameter(torch.tensor([1.0]))
+  opt = torch.optim.SGD([{'params': [p], 'initial_lr': 0.1}], lr=0.1)
+  ho = object.__new__(HybridOptimizer); ho.optimizers = [opt]
+  hs = HybridLRScheduler(ho, {'schedulers': [{'type': torch.optim.lr_scheduler.StepLR, 'options': {'step_size': 2, 'gamma': 0.5}}]}, last_epoch=4)
+  assert hs.schedulers[0].last_epoch == 5, f'Got {hs.schedulers[0].last_epoch}'
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Got 0`
+- **Status**: Fixed & Verified
+
+
 
 
 

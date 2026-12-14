@@ -407,10 +407,16 @@ class HybridLRScheduler(LRScheduler, TrainHookHost):
         if isinstance(config, dict):
             config = deserialize_dataclass(config, HybridLRSchedulerConfig)
 
+        def _make_sched(sub_cfg, opt):
+            opts = dict(sub_cfg.options)
+            if last_epoch != -1 and 'last_epoch' not in opts:
+                opts['last_epoch'] = last_epoch
+            return sub_cfg.type(opt, **opts)
+
         if len(config.schedulers) == 1:
-            self.schedulers = [config.schedulers[0].type(optimizer, **config.schedulers[0].options)]
+            self.schedulers = [_make_sched(config.schedulers[0], optimizer)]
         elif len(config.schedulers) == len(optimizer.optimizers):
-            self.schedulers = [sub_config.type(opt, **sub_config.options) for sub_config, opt in zip(config.schedulers, optimizer.optimizers)]
+            self.schedulers = [_make_sched(sub_config, opt) for sub_config, opt in zip(config.schedulers, optimizer.optimizers)]
         else:
             raise ValueError(f"Expected {len(optimizer.optimizers)} or 1 schedulers, got {len(config.schedulers)}")
 
