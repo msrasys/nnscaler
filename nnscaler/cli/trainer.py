@@ -8,11 +8,14 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from pathlib import Path
 import sys, os
 import copy
+import random
+import re
 import warnings
 import shutil
 import logging
 import time
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader
@@ -154,7 +157,7 @@ def check_param_init(model: torch.nn.Module, *, npb_only: bool = False) -> None:
 
 @dataclass
 class TrainStatus:
-    best_loss = float('inf')
+    best_loss: float = float('inf')
     # the train steps done (forward/backward/optimizer step) so far
     # This will be updated after optimizer.step is done, but before validation/logging metrics/saving checkpoint.
     finished_train_steps: int = 0
@@ -537,7 +540,7 @@ class Trainer:
             logger.finalize()
 
     def log_metrics(self, metrics: Dict[str, float], step: Optional[int] = None, *, tag: Optional[str] = None):
-        step = step or self.train_status.finished_train_steps
+        step = self.train_status.finished_train_steps if step is None else step
         for logger in self.loggers:
             logger.log_metrics(metrics, step, tag=tag)
 
@@ -770,11 +773,14 @@ class Trainer:
         if 'train_status' in state_dict:
             self.train_status = TrainStatus(**state_dict['train_status'])
 
-        # we don't resume rng states when loading merged checkpoint,
         if not load_from_merged:
             self.rng_states_from_resume = state_dict.get('rng_states')  # resumed in _global_batch_iterator()
         else:
-            logger.warning("RNG states are not resumed when loading merged checkpoint.")
+            saved_rng_states = state_dict.get('rng_states')
+            if isinstance(saved_rng_states, list) and len(saved_rng_states) == self.world_size:
+                self.rng_states_from_resume = saved_rng_states[self.rank]
+            else:
+                logger.warning("RNG states are not resumed when loading merged checkpoint with mismatched or missing per-rank RNG states.")
 
         self.hook.after_load_checkpoint(self, state_dict)
 
@@ -859,6 +865,11 @@ class Trainer:
         else:
             raise ValueError(f"Unknown checkpoint type: {checkpoint_config.save_type}")
 
+        is_new_best = loss is not None and loss <= self.train_status.best_loss
+        prev_best_loss = self.train_status.best_loss
+        if is_new_best:
+            self.train_status.best_loss = loss
+
         state_dict = {
             'model': model_state_dict,
             'optimizer': optimizer_state_dict,
@@ -883,7 +894,7 @@ class Trainer:
         logger.info(f"Saving checkpoint to {str(ckpt_file.parent)}")
         ckpt_file.parent.mkdir(parents=True, exist_ok=True)
         self.checkpointer.save(state_dict, ckpt_file)
-        if checkpoint_config.save_last or (checkpoint_config.save_best and loss <= self.train_status.best_loss):
+        if checkpoint_config.save_last or (checkpoint_config.save_best and is_new_best):
             self.checkpointer.flush()
 
         # save last
@@ -898,8 +909,8 @@ class Trainer:
             )
 
         # save best
-        if checkpoint_config.save_best and loss <= self.train_status.best_loss:
-            logger.info(f"Best loss updated: {self.train_status.best_loss:.3f} -> {loss:.3f}")
+        if checkpoint_config.save_best and is_new_best:
+            logger.info(f"Best loss updated: {prev_best_loss:.3f} -> {loss:.3f}")
             logger.info(f"Saving checkpoint as the best checkpoint.")
 
             self.checkpointer.copy_for_rank(
@@ -933,12 +944,23 @@ class Trainer:
             return
 
         save_dir = Path(self.train_args.checkpoint.save_dir)
+        ckpt_dir_pattern = re.compile(r'^\d+-\d+$')
+        valid_suffixes = set(list(self.checkpointer.NAME_MAP.values()) + [self.checkpointer.suffix])
         checkpoints = [
             p.name for p in save_dir.glob('*')
-            if p.is_dir() and p.name not in [
+            if p.is_dir()
+            and p.name not in [
                 self.checkpointer.get_best_dir_name(),
-                self.checkpointer.get_last_dir_name()
+                self.checkpointer.get_last_dir_name(),
             ]
+            and ckpt_dir_pattern.match(p.name) is not None
+            and (
+                not any(p.iterdir())
+                or any(
+                    child.is_file() and any(child.name.endswith(sfx) for sfx in valid_suffixes)
+                    for child in p.iterdir()
+                )
+            )
         ]
         if len(checkpoints) <= self.train_args.checkpoint.keep_last_n_checkpoints:
             return
@@ -1174,9 +1196,6 @@ class Trainer:
                 self._train_epoch(epoch)
                 self.hook.on_epoch_end(self, epoch)
 
-                if self.lr_scheduler and self.train_args.lr_scheduler.interval == 'epoch':
-                    self.lr_scheduler.step()
-
                 if self.train_args.max_train_steps and self.train_status.finished_train_steps >= self.train_args.max_train_steps:
                     logger.info(f"Reached max train steps({self.train_args.max_train_steps}): Training is done.")
                     break
@@ -1190,7 +1209,10 @@ class Trainer:
 
     def _validate_and_save(self, step_stat: _StepStat):
         if self.dataloader['val'] is None:
-            self._save_checkpoint(step_stat.train_loss)
+            loss = step_stat.train_loss
+            self._save_checkpoint(loss)
+            if loss is not None and self.train_status.best_loss > loss:
+                self.train_status.best_loss = loss
             return
 
         if step_stat.val_loss is None:
@@ -1198,7 +1220,7 @@ class Trainer:
 
         loss = step_stat.val_loss
         self._save_checkpoint(loss)
-        if self.train_status.best_loss > loss:
+        if loss is not None and self.train_status.best_loss > loss:
             self.train_status.best_loss = loss
 
     def _validate(self, step_stat: _StepStat):
@@ -1366,6 +1388,12 @@ class Trainer:
                 self.lr_scheduler.step()
 
             self.train_status.finished_train_steps += 1
+            if (
+                self.lr_scheduler
+                and self.train_args.lr_scheduler.interval == 'epoch'
+                and self._epoch_and_offset(self.train_status.finished_train_steps)[1] == 0
+            ):
+                self.lr_scheduler.step()
             self._log_mem_stats(tag='train')
             step_metrics = {k:v for k, v in asdict(step_stat).items() if v is not None}
             step_metrics['train_wall'] = time.perf_counter() - step_start_at
@@ -1426,10 +1454,15 @@ class Trainer:
                 self._validate(step_stat)
                 has_validated = VAL_STATUS_VAL
 
-    def _get_rng_states(self) -> dict[str, torch.Tensor]:
+    def _get_rng_states(self) -> dict[str, Any]:
+        np_state = np.random.get_state()
         return {
             'torch': torch.get_rng_state(),
             'torch_cuda': torch.cuda.get_rng_state(),
+            'python': random.getstate(),
+            # Store NumPy MT19937 state using Python primitives so PyTorch >= 2.6
+            # `torch.load(..., weights_only=True)` can unpickle checkpoints safely.
+            'numpy': (np_state[0], np_state[1].tolist(), int(np_state[2]), int(np_state[3]), float(np_state[4])),
         }
 
     def _try_resume_rng_states(self) -> None:
@@ -1439,4 +1472,9 @@ class Trainer:
                 torch.set_rng_state(self.rng_states_from_resume['torch'])
             if self.rng_states_from_resume.get('torch_cuda') is not None:
                 torch.cuda.set_rng_state(self.rng_states_from_resume['torch_cuda'])
+            if self.rng_states_from_resume.get('python') is not None:
+                random.setstate(self.rng_states_from_resume['python'])
+            if self.rng_states_from_resume.get('numpy') is not None:
+                np_st = self.rng_states_from_resume['numpy']
+                np.random.set_state((np_st[0], np.asarray(np_st[1], dtype=np.uint32), np_st[2], np_st[3], np_st[4]))
             self.rng_states_from_resume = None

@@ -11,7 +11,7 @@ from datetime import datetime
 import yaml
 import torch
 try:
-    _tensorboard_writers = {}
+    _tensorboard_writers = []
     from torch.utils.tensorboard import SummaryWriter
 except ImportError:
     SummaryWriter = None
@@ -37,6 +37,7 @@ class TensorBoardLogger(LoggerBase):
         self._root_dir = Path(root_dir).expanduser().resolve()
         self._kwargs = kwargs
         self._yaml_config = None  # will be set in `setup`
+        self._writers: Dict[str, SummaryWriter] = {}
 
     @property
     def log_dir(self) -> Path:
@@ -54,10 +55,12 @@ class TensorBoardLogger(LoggerBase):
 
     def _get_or_create_writer(self, tag: Optional[str] = None):
         tag = tag or ''
-        if tag not in _tensorboard_writers:
-            _tensorboard_writers[tag] = SummaryWriter(log_dir=self.log_dir / tag, **self._kwargs)
-            _tensorboard_writers[tag].add_text("config", self._yaml_config)
-        return _tensorboard_writers[tag]
+        if tag not in self._writers:
+            writer = SummaryWriter(log_dir=self.log_dir / tag, **self._kwargs)
+            writer.add_text("config", self._yaml_config or "")
+            self._writers[tag] = writer
+            _tensorboard_writers.append(writer)
+        return self._writers[tag]
 
     @rank_zero_only
     def log_metrics(self, metrics: Dict[str, float], step: int, *, tag: Optional[str] = None) -> None:
@@ -74,13 +77,18 @@ class TensorBoardLogger(LoggerBase):
 
     @rank_zero_only
     def finalize(self) -> None:
-        # will do nothing, as the writers will be closed on exit
-        pass
+        for w in self._writers.values():
+            w.flush()
+            w.close()
+        self._writers.clear()
 
 
 def _close_writers():
-    for w in _tensorboard_writers.values():
-        w.close()
+    for w in _tensorboard_writers:
+        try:
+            w.close()
+        except Exception:
+            pass
 
 # Close all writers on exit
 atexit.register(_close_writers)

@@ -757,6 +757,29 @@
   - **Observed Failure**: `AssertionError: Dummy microbatch incremented bn_num_batches_tracked_... to 2!`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #27 (`SCW-6.2`): `Trainer` Checkpoint, Epoch `LRScheduler`, `TrainStatus.best_loss`, RNG State, Pruning & Logger Defects
+- **SCW Domain & Violated Invariant**: `SCW-6` (*Trainer Crash-Resume Equivalence & Checkpoint Safety*: saving and resuming training at epoch/step boundaries must produce identical LR schedules, RNG streams, and `best` checkpoint selection to uninterrupted training, without deleting unrelated files, breaking `torch.load(..., weights_only=True)`, or misrouting logs).
+- **Affected Locations**:
+  1. [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L1171) & [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L1419): Epoch-end checkpoints are saved inside `_train_epoch` *before* `self.lr_scheduler.step()` is called in `_train()`, so resuming at an epoch boundary replays the previous epoch's LR! Conversely, hitting `max_train_steps` mid-epoch exits `_train_epoch` and erroneously calls `self.lr_scheduler.step()` on an incomplete epoch.
+  2. [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L156) & [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L1189): `TrainStatus` defines `best_loss = float('inf')` *without* a type annotation, so `dataclasses.asdict(self.train_status)` omits `best_loss` from checkpoints; and the no-validation branch saves `best` without updating `self.train_status.best_loss = loss`, causing every subsequent step checkpoint to overwrite `best` even when loss increases 400x!
+  3. [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L773) & [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L1426): `_load_checkpoint` skips restoring `rng_states` from merged checkpoints even when `len(rng_states) == world_size`, and `_get_rng_states` / `_try_resume_rng_states` omit Python `random` and `numpy.random` states seeded by `init_env` (note: NumPy MT19937 state must be serialized as pure Python primitives so PyTorch >= 2.6 `torch.load(..., weights_only=True)` remains compatible).
+  4. [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L934): `_expire_checkpoints` treats all subdirectories under `save_dir` (except `'best'`/`'last'`) as checkpoints, crashing on non-hyphenated subdirectories or deleting unrelated user directories matching `*-<int>`.
+  5. [nnscaler/nnscaler/cli/trainer.py](nnscaler/nnscaler/cli/trainer.py#L539) & [nnscaler/nnscaler/cli/loggers/tensorboard.py](nnscaler/nnscaler/cli/loggers/tensorboard.py#L14): `log_metrics` uses `step = step or self.train_status.finished_train_steps` (ignoring explicit `step=0`), and `TensorBoardLogger` stores `SummaryWriter`s in a class-level `_writers: Dict[str, SummaryWriter] = {}` keyed only by `tag`, colliding across distinct logger instances/directories!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/pytest -q tests/test_scw_verification.py -k test_scw3_4_5_6_helpers
+  ```
+  - **Observed Failures**:
+    - `Epoch StepLR resume diverged from uninterrupted run on fc1_weight_20: max_diff=0.00377`
+    - `TrainStatus.best_loss missing from asdict(train_status): {'finished_train_steps': 0}`
+    - `Trainer overwrote best checkpoint with worse-loss step 2 (loss=100.0) instead of keeping step 1 (loss=0.25)!`
+    - `Second TensorBoardLogger wrote 0 event files ... because global _writers['train'] cached closed writer!`
+    - `Trainer.log_metrics(..., step=0) logged step=10 instead of 0!`
+- **Status**: Fixed & Verified
+
+
 
 
 
