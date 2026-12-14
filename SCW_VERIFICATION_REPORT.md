@@ -1,0 +1,53 @@
+# nnScaler Self-Checking Workload (SCW) Verification Report
+
+- **Target Repository**: `github.com/msrasys/nnscaler` (`main` branch, base commit `6837ebea`)
+- **Methodology**: *Verifying Distributed Systems with Self-Checking Workloads* ([arXiv:2612.15270v1](https://arxiv.org/pdf/2612.15270v1))
+  1. **Self-Checking Workloads (SCWs)**: Executable multi-configuration / multi-rank workloads driving `nnscaler`'s public and cross-package interfaces and asserting end-to-end safety, numerical parity against a sequential single-device reference model, collective deadlock-freedom, tensor ownership/lifetime safety, and crash/checkpoint-reshard durability.
+  2. **Staged Interface Specification & Invariant Audit (§3.3)**: Formulating cross-module preconditions, postconditions, and shared state invariants across all 6 subsystem domains (`SCW-1` through `SCW-6`), auditing every implementation path against its specification and callers, and validating defects via deterministic executable reproductions.
+  3. **Iterative Check-Log-Fix-Reverify Loop**: Documenting each discovered defect with its full description, violated SCW invariant, and standalone reproduction method before fixing (unless fixing a blocker is required to reach deeper states), followed by fixing all defects and re-running all SCWs until zero defects remain.
+
+---
+
+## SCW Domains & Top-Level Safety Theorems
+
+| SCW ID | Subsystem Scope | Top-Level Safety & Correctness Property |
+| :--- | :--- | :--- |
+| **SCW-1** | Frontend Tracer, FX Parser, Dynamic Shapes, IR Dimops & RVD Adapters | For any PyTorch module, dynamic/derived shape spec, and legal operator partition, tracing, parsing, partitioning, and RVD redistribution never crash and preserve exact forward values and backward input/parameter gradients against the sequential reference model. |
+| **SCW-2** | Pipeline Schedulers, ExecutionPlan, Tensor Lifecycle, Codegen & Executor | For any staged DAG and pipeline schedule (`1f1b`, `gpipe`, `1f1b_interleaved`, `chimera_direct`, `1f1b_plus`, `zero_bubble`, `infer_pipe`), generated code has valid collective/P2P peer ordering, never reads prematurely released/aliased tensor storage, and matches sequential reference outputs and split/monolithic backward gradients. |
+| **SCW-3** | Reducer, Buckets, ZeRO-1/2/3, Parallel/Hybrid Optimizers & Global Gnorm | Across sync/async reduction, arbitrary bucketings, `reduce_op`s, shared/frozen/unused weights, ZeRO stages, `HybridOptimizer`, and `clip_gnorm`, reduced gradients, global $L_p$ norms, and post-step weights exactly match the sequential reference model. |
+| **SCW-4** | Checkpoint Save, Merge, Direct Rank Load, Dedup & Crash-Reshard Recovery | Saving sharded/deduped model & optimizer state at step $t$ and recovering on the same or any resharded topology (`merge_state_dicts`, `load_merged_state_dict`, `load_from_rank_state_dicts`, `load_deduped_state_dict`, `load_sharded_state_dict`, Direct I/O) preserves exact weights, buffers, and optimizer states for step $t+1$. |
+| **SCW-5** | AutoDist (`ModelGraph`, `SPMDSolver`, `PipelineSolver`, Recompute) | Every search space and solver plan produced by `pas_autodist` satisfies memory/mesh/stage invariants, maps cleanly to valid IR partitions, and passes end-to-end SCW parity. |
+| **SCW-6** | CLI `Trainer`, `Checkpointer`, `MixedModule` & Lightning Integration | Multi-epoch training, accumulation, dummy-batch padding, LR scheduling, validation, and checkpoint resume execute without error and match reference training trajectories. |
+
+---
+
+## Discovered Issues Catalog
+
+### Round 1 — Comprehensive SCW Audit on `main` (`6837ebea`)
+
+---
+
+### Issue #1 (`SCW-1.1`): `BaseTraceStrategy._place_tensors_to` Drops `mark_dynamic` Metadata on Non-CPU Trace Strategies
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Trace-Parse Dynamic Shape Preservation*: dynamic axes marked via `nnscaler.mark_dynamic()` on dummy inputs must survive all trace strategies into `TensorMetadata.dynamic_dims`).
+- **Affected Location**: [nnscaler/nnscaler/graph/tracer/trace_strategy.py](nnscaler/nnscaler/graph/tracer/trace_strategy.py#L194)
+- **Description**: `BaseTraceStrategy._place_tensors_to` calls `x.to(device).requires_grad_(x.requires_grad)` without calling `copy_dynamic(x, ...)`. Whenever `concrete_trace` runs with `strategy='cuda'` or `strategy='meta'`, moving a CPU input tensor creates a new tensor without `_nnscaler_dynamic_dims`, causing placeholder `TensorMetadata.dynamic_dims` to become `set()`.
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import torch
+  from nnscaler import mark_dynamic
+  from nnscaler.utils import get_dynamic
+  from nnscaler.graph.tracer import concrete_trace
+
+  class M(torch.nn.Module):
+      def forward(self, x): return x + 1
+
+  x = torch.randn(4, 8)
+  mark_dynamic(x, 0)
+  gm = concrete_trace(M(), {'x': x}, strategy='cuda', use_operator_patch=False)
+  ph = [n for n in gm.graph.nodes if n.op == 'placeholder'][0]
+  assert get_dynamic(ph.meta['tensor_meta']) == {0}, f'Lost dynamic_dims: {get_dynamic(ph.meta[\"tensor_meta\"])}'
+  "
+  ```
+  - **Observed Failure**: `AssertionError: Lost dynamic_dims: set()`
+- **Status**: Fixed & Verified (see Resolution Summary)
