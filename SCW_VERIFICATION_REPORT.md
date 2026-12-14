@@ -137,5 +137,33 @@
   - **Observed Failure**: `RuntimeError: no matching anno for given annos. op: nnscaler.runtime.function.einsum inputs: ((4, 6), (6, 8)) annos: ['ij+,jk+ -> ik']`
 - **Status**: Fixed & Verified
 
+---
+
+### Issue #5 (`SCW-1.5`): `Gather` Unsafely Ties Dynamic Non-Gather Dimensions of `input` and `index`, Causing Silent Wrong Outputs When Partitioned
+- **SCW Domain & Violated Invariant**: `SCW-1` (*Partition Soundness*: an axis may only share a partitionable Dimop identifier across two inputs if both inputs are guaranteed to have equal extent on that axis for all valid runtime shapes).
+- **Affected Location**: [nnscaler/nnscaler/graph/function/function.py](nnscaler/nnscaler/graph/function/function.py#L5177)
+- **Description**: `torch.gather(input, dim, index)` allows `index.size(d) <= input.size(d)` for `d != dim`. When `input.shape[d] == index.shape[d]` at trace time, `Gather` assigns `index_anno[d] = input_anno[d]` without checking whether either tensor has a dynamic `dim_tracks[d]`. Partitioning along `d` splits `input` into `[0 : N/2]` and `[N/2 : N]` while splitting `index` into `[0 : M/2]` and `[M/2 : M]`; when $M < N$ at runtime, rank 1 gathers from rows `[N/2 : N]` instead of `[M/2 : M]`, silently corrupting outputs!
+- **Complete Reproduction**:
+  ```bash
+  PYTHONPATH=/home/yomia/src/nnscaler /home/yomia/src/nnscaler/.venv/bin/python -c "
+  import tempfile, torch, torch.nn as nn
+  from nnscaler import parallelize, ComputeConfig, mark_dynamic
+  from tests.utils import replace_all_device_with
+
+  class DynGather(nn.Module):
+      def __init__(self): super().__init__(); self.p = nn.Parameter(torch.ones(1))
+      def forward(self, x, idx): return torch.gather(x * self.p, 1, idx)
+
+  x = torch.randn(8, 4); idx = torch.zeros(8, 2, dtype=torch.long)
+  mark_dynamic(x, 0); mark_dynamic(idx, 0)
+  with tempfile.TemporaryDirectory() as d, replace_all_device_with('cpu'):
+      parallelize(DynGather(), {'x': x, 'idx': idx}, 'tp',
+                  ComputeConfig(2, 2, trace_strategy='cpu'), gen_savedir=d, load_module=False)
+  "
+  ```
+  - **Observed Failure**: `Gather` emits `chunk(idx, dim=0, ranks=[0, 1])` paired with `split_allgather(mul, dim=0, ranks=[0, 1])` on independent dynamic dimensions.
+- **Status**: Fixed & Verified
+
+
 
 

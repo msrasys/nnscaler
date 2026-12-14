@@ -5350,7 +5350,7 @@ def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, s
     input_anno = ShapeAnno.create_shape_str(input.shape, iterator=gener)
     index_anno = ShapeAnno.create_shape_str(index.shape, iterator=gener)
     for i, (dim_input, dim_index) in enumerate(zip(input.shape, index.shape)):
-        if dim_input != dim_index:
+        if dim_input != dim_index or not _same_length(input, i, index, i):
             input_anno[i] += '^'
             index_anno[i] += '^'
         elif i == dim_value:
@@ -5358,9 +5358,6 @@ def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, s
             input_anno[i] += '^'
             index_anno[i] += '^'
         else:
-            # TODO: Currently, this only works in static cases.
-            # When dynamic shape is enabled, this partition may be incorrect.
-            # We keep the partition here for now, and consider reporting errors that cannot be partitioned at run time in future.
             index_anno[i] = input_anno[i]
     anno = OpAnno.create_op_str([input_anno, '?', index_anno], [index_anno])
     return IRDimops(Gather, 'gather', signature, [anno], [input, dim, index], sparse_grad=sparse_grad)
