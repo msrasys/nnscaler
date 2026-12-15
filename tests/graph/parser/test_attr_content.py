@@ -15,6 +15,7 @@ from nnscaler.graph.parser import frame as frame_module
 from nnscaler.graph.parser.frame import Frame
 from nnscaler.ir.tensor import IRFullTensor
 from nnscaler.runtime.module import AttrMeta, CubeModule
+from nnscaler.runtime.serialization import torch_load as load_checkpoint_tensor
 
 
 @pytest.mark.parametrize('max_workers', [1, 2, 4, None])
@@ -34,7 +35,7 @@ def test_save_attr_content_index(tmp_path: Path, max_workers):
     )
     assert tid_to_chunk == {tensor.tid: idx for idx, tensor in enumerate(tensors)}
     for idx, (tensor, value) in enumerate(zip(tensors, values)):
-        assert torch.equal(torch.load(f'{file_stem}.{idx}', weights_only=True, mmap=True)[tensor.tid], value)
+        assert torch.equal(load_checkpoint_tensor(f'{file_stem}.{idx}', weights_only=True)[tensor.tid], value)
     assert {path.name for path in tmp_path.iterdir()} == {
         'fullmodel.pt.0', 'fullmodel.pt.1', 'fullmodel.pt.2', 'fullmodel.pt.index',
     }
@@ -66,7 +67,7 @@ def test_save_attr_content_single_chunk(tmp_path: Path, num_tensors):
     frame.save_attr_content(file_stem, max_workers=4)
 
     assert torch.load(f'{file_stem}.index', weights_only=True) == {tid: 0 for tid in expected}
-    saved = torch.load(f'{file_stem}.0', weights_only=True, mmap=True)
+    saved = load_checkpoint_tensor(f'{file_stem}.0', weights_only=True)
     assert saved.keys() == expected.keys()
     for tid, value in expected.items():
         assert torch.equal(saved[tid], value)
@@ -244,7 +245,7 @@ def test_save_attr_content_balances_elements_and_preserves_values(tmp_path, work
     assert index == {tensors[0].tid: 0, tensors[1].tid: 1,
                      tensors[2].tid: 1, tensors[3].tid: 2}
     for tensor, value in zip(tensors, values):
-        actual = torch.load(f'{stem}.{index[tensor.tid]}', mmap=True, weights_only=True)[tensor.tid]
+        actual = load_checkpoint_tensor(f'{stem}.{index[tensor.tid]}', weights_only=True)[tensor.tid]
         assert torch.equal(actual, value)
         assert actual.dtype == value.dtype
         assert actual.stride() == value.stride()
