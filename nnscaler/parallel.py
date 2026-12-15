@@ -28,6 +28,7 @@ import torch
 import torch.distributed
 
 from nnscaler.codegen import ModuleCodeGen
+from nnscaler.codegen.serialization import CodegenPickler
 from nnscaler.codegen.schedule.schedule import ScheduleCodeGen
 
 from nnscaler.execplan import ExecutionPlan
@@ -1020,20 +1021,48 @@ _GenRankCodeArgs = Tuple[
 _gen_rank_code_worker_args: Optional[_GenRankCodeArgs] = None
 
 
-def _init_gen_rank_code_worker(dilled_codegen: bytes) -> None:
+def _dump_codegen_worker_args(args: _GenRankCodeArgs, path: Path) -> None:
+    with path.open('w+b') as stream, recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
+        try:
+            IR.dump(args, stream, pickler_type=partial(CodegenPickler, module_codegen=args[0]))
+        except (pickle.PicklingError, AttributeError, TypeError, RecursionError) as exc:
+            logger.debug("Falling back to dill for rank code generation: %s", exc)
+            stream.seek(0)
+            stream.truncate()
+            IR.dump(args, stream)
+
+
+def _init_gen_rank_code_worker(payload_path: Path) -> None:
     global _gen_rank_code_worker_args
-    with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-        _gen_rank_code_worker_args = IR.loads(dilled_codegen)
+    with payload_path.open('rb') as stream, recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
+        _gen_rank_code_worker_args = IR.load(stream)
 
 
 def _gen_rank_code_worker(
         rank: int,
         outfile: str,
-) -> bytes:
+) -> Tuple[int, bytes]:
     if _gen_rank_code_worker_args is None:
         raise RuntimeError('Code generation worker is not initialized')
     with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-        return dill.dumps(_gen_rank_code(*_gen_rank_code_worker_args, rank, outfile))
+        rank, metadata = _gen_rank_code(*_gen_rank_code_worker_args, rank, outfile)
+        return rank, dill.dumps(metadata)
+
+
+def _decode_rank_metadata(
+    results: Iterable[Tuple[int, bytes]], plan_ngpus: int,
+) -> Iterable[Tuple[int, Dict[str, Any]]]:
+    # Legacy emitters need separate source files for every runtime rank, but
+    # replicas normally return identical metadata. Rebuilding every copy can
+    # stall the process pool while the parent collects the resulting objects.
+    # Keep distinct encodings for the existing semantic validation below.
+    seen = {}
+    for rank, payload in results:
+        plan_rank = rank % plan_ngpus
+        if plan_rank not in seen:
+            seen[plan_rank] = payload, dill.loads(payload)
+        original, metadata = seen[plan_rank]
+        yield rank, metadata if original == payload else dill.loads(payload)
 
 
 def _gencode(
@@ -1269,24 +1298,24 @@ def _gencode(
     if max_workers == 1 or gen_ngpus == 1:
         rank_results = [_gen_rank_code(*codegen_args, *rank_arg) for rank_arg in rank_args]
     else:
-        # pickle doesn't work for graph/codegen objects, so use dill for worker payloads.
-        # ExecutePlan is too complex. default recursion limit is too low for dill to serialize it.
-        # Codegen reads `IRObject.device`, which comes from `IRObject.cell`, so the cells are kept.
-        with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-            dilled_codegen = IR.dumps(codegen_args)
-        # Avoid inheriting parent CUDA/PyTorch runtime state through fork.
-        mp_context = multiprocessing.get_context('spawn')
-        with ProcessPoolExecutor(
-            max_workers=max_workers,
-            mp_context=mp_context,
-            initializer=_init_gen_rank_code_worker,
-            initargs=(dilled_codegen,),
-        ) as executor:
-            futures = [
-                executor.submit(_gen_rank_code_worker, *rank_arg)
-                for rank_arg in rank_args
-            ]
-            rank_results = [dill.loads(future.result()) for future in futures]
+        # Only send a path through multiprocessing's bootstrap pipe. Sending the
+        # whole execution plan blocks the parent behind each spawning worker's imports.
+        with tempfile.TemporaryDirectory(prefix='nnscaler-codegen-') as tmpdir:
+            payload = Path(tmpdir) / 'worker-args.pkl'
+            _dump_codegen_worker_args(codegen_args, payload)
+            with ProcessPoolExecutor(
+                max_workers=max_workers,
+                mp_context=multiprocessing.get_context('spawn'),
+                initializer=_init_gen_rank_code_worker,
+                initargs=(payload,),
+            ) as executor:
+                futures = [
+                    executor.submit(_gen_rank_code_worker, *rank_arg)
+                    for rank_arg in rank_args
+                ]
+                rank_results = list(_decode_rank_metadata(
+                    (future.result() for future in futures), compute_config.plan_ngpus,
+                ))
 
     attr_merged_meta_map.update(rank_results)
 
