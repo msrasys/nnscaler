@@ -70,6 +70,7 @@ def main() -> None:
         e2e_tests = [
             'test_compile_dense_tp2_and_pp2_tp2',
             'test_compile_moe_fused_default_and_expanded_opt_in',
+            'test_compile_frontier_qwen3_8_2p4t_slice_pp4_ep8',
             'test_compile_multimodal_vl_tp2',
             'test_strategy_validator_catches_strict_indivisible_gqa_heads',
         ]

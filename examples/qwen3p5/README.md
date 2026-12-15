@@ -12,6 +12,7 @@ All compilation and static verification steps run on a **single CPU node with 0 
 |---|---|---|---|---|
 | `qwen3.5-0.8b` .. `qwen3.5-27b` | `Qwen3_5ForCausalLM` | 24–64 | 3:1 Gated DeltaNet (`linear_attn`) + Full GQA (`self_attn`) | Dense SwiGLU |
 | `qwen3.5-35b-a3b` .. `qwen3.5-397b-a17b` | `Qwen3_5MoeForCausalLM` | 40–60 | 3:1 Gated DeltaNet + Full GQA | Routed Top-K SwiGLU Experts + Shared Expert |
+| `qwen3.8-2.4t-a95b` | `Qwen3_5MoeForCausalLM` | 92 | 3:1 Gated DeltaNet (16Q/128V) + Full GQA (64Q/4KV) | 512 Routed Top-10 SwiGLU Experts + Shared Expert |
 | `micro-dense`, `micro-moe`, `micro-vl` | Dense / MoE / `Qwen3_5ForConditionalGeneration` | 4 | 3:1 GDN + GQA (+ ViT 2D Patch Merger & 3D mRoPE) | Fast CI / parity presets |
 
 ---

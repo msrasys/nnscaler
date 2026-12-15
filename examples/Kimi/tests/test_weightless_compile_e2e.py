@@ -167,6 +167,39 @@ def test_compile_frontier_kimi_k25_1t_scale_pp4_ep8() -> None:
         )
 
 
+def test_compile_frontier_kimi_k2_1t_pp4_ep8() -> None:
+    """1T-A32B Kimi-K2 Text MoE (384-expert DeepSeek-V3 YaRN MLA, 8L slice, PP=4 x EP/TP=8, 32 GPUs)."""
+    strat = load_strategy_config(STRATEGIES_DIR / "kimi_k2_ep8_pp4.json")
+    strat.stage_splits = [
+        type(strat.stage_splits[0])(layers="0..1", stage_id=0),
+        type(strat.stage_splits[0])(layers="2..3", stage_id=1),
+        type(strat.stage_splits[0])(layers="4..5", stage_id=2),
+        type(strat.stage_splits[0])(layers="6..7", stage_id=3),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        manifest = compile_kimi(
+            "kimi-k2",
+            strat,
+            td,
+            batch_size=2,
+            seq_len=32,
+            multimodal=False,
+            weightless=True,
+            num_layers_override=8,
+        )
+        _assert_clean_bundle(manifest, expected_ranks=32)
+        hits = manifest["policy_report"]["rule_hit_counts"]
+        assert hits["lm_head_vocab_tp8"] == 1
+        assert hits["mla_concat_kv_head_tp8"] == 8
+        assert hits["mla_sdpa_head_tp8"] == 8
+        assert hits["moe_experts_ep8"] == 7
+        assert manifest["post_pas_summary"]["num_fw_segments"] == 4
+        print(
+            f"  [PASS] Kimi-K2 1T-A32B Text MoE (8L 384E YaRN MLA, PP=4xEP/TP=8, 32 GPUs) "
+            f"compiled in {manifest['model_meta']['compile_walltime_sec']}s"
+        )
+
+
 if __name__ == "__main__":
     print("=== Running Kimi Zero-GPU Weightless Compilation Suite ===")
     test_strategy_validator_catches_indivisible_heads()
@@ -174,5 +207,6 @@ if __name__ == "__main__":
     test_compile_micro_kimi_k25_multimodal_tp4_ep4()
     test_compile_full_kimi_linear_48b_ep8_tp8()
     test_compile_full_kimi_linear_48b_pp2_ep4()
+    test_compile_frontier_kimi_k2_1t_pp4_ep8()
     test_compile_frontier_kimi_k25_1t_scale_pp4_ep8()
     print("=== ALL KIMI ZERO-GPU COMPILATION TESTS PASSED ===")

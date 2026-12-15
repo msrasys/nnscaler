@@ -1,8 +1,9 @@
-# Kimi Family (`Kimi-Linear-48B-A3B` & `Kimi-K2.5`) — Zero-GPU `nnScaler` Adaptation
+# Kimi Family (`Kimi-Linear-48B-A3B`, `Kimi-K2` 1T, `Kimi-K2.5` VLM) — Zero-GPU `nnScaler` Adaptation
 
 Hardware-decoupled `nnScaler` model adaptation and declarative parallelization package for the
-**Kimi** model family (**Kimi-Linear-48B-A3B** hybrid KDA + NoPE-MLA + MoE, and **Kimi-K2.5**
-1T-class Multimodal VLM with 27L ViT + 61L DeepSeek-V3 MLA/384-Expert MoE), built following
+**Kimi** model family (**Kimi-Linear-48B-A3B** hybrid KDA + NoPE-MLA + MoE, **Kimi-K2** 1T-A32B
+61L DeepSeek-V3 YaRN MLA + 384-Expert MoE, and **Kimi-K2.5** 1T-class Multimodal VLM with 27L ViT +
+61L DeepSeek-V3 MLA/384-Expert MoE), built following
 [`.github/skills/nnscaler-model-adaptation/SKILL.md`](../../.github/skills/nnscaler-model-adaptation/SKILL.md).
 
 ---

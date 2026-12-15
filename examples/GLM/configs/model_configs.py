@@ -32,9 +32,18 @@ def list_presets() -> list[str]:
         "glm4-moe-355b",
         "micro-glm4-moe-lite",
         "micro-glm-moe-dsa",
+        "micro-glm-moe-dsa-shared",
         "glm5-744b-dsa",
+        "glm5.1-754b-dsa",
+        "glm5.2-753b-dsa",
+        "glm5.3-753b-dsa",
         "micro-glm5-next",
     ]
+
+
+def _glm52_index_share_types(num_layers: int) -> list[str]:
+    """Official GLM-5.2 / GLM-5.3 `IndexShare` schedule: layers 0..2 full, then 3 shared + 1 full repeating."""
+    return ["full" if (i < 3 or (i - 2) % 4 == 0) else "shared" for i in range(num_layers)]
 
 
 def build_glm_config(
@@ -146,6 +155,55 @@ def build_glm_config(
     if key == "glm5-744b-dsa":
         return GlmMoeDsaConfig(
             num_hidden_layers=num_layers_override or 78,
+            use_cache=False,
+        )
+
+    if key == "glm5.1-754b-dsa":
+        return GlmMoeDsaConfig(
+            num_hidden_layers=num_layers_override or 78,
+            max_position_embeddings=202752,
+            rope_parameters={"rope_theta": 1000000, "rope_type": "default"},
+            use_cache=False,
+        )
+
+    if key == "micro-glm-moe-dsa-shared":
+        n_layers = num_layers_override or 5
+        indexer_types = ["full" if i in (0, 1, 4) or (i > 4 and (i - 1) % 3 == 0) else "shared" for i in range(n_layers)]
+        return GlmMoeDsaConfig(
+            vocab_size=512,
+            hidden_size=128,
+            intermediate_size=256,
+            moe_intermediate_size=128,
+            num_hidden_layers=n_layers,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            n_shared_experts=1,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            n_group=1,
+            topk_group=1,
+            first_k_dense_replace=1,
+            kv_lora_rank=32,
+            q_lora_rank=48,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=16,
+            v_head_dim=16,
+            index_n_heads=4,
+            index_head_dim=32,
+            index_topk=8,
+            indexer_types=indexer_types,
+            pad_token_id=0,
+            eos_token_id=2,
+            use_cache=False,
+        )
+
+    if key in ("glm5.2-753b-dsa", "glm5.3-753b-dsa"):
+        n_layers = num_layers_override or 78
+        return GlmMoeDsaConfig(
+            num_hidden_layers=n_layers,
+            max_position_embeddings=1048576,
+            indexer_types=_glm52_index_share_types(n_layers),
+            rope_parameters={"rope_theta": 8000000, "rope_type": "default"},
             use_cache=False,
         )
 

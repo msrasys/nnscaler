@@ -81,6 +81,40 @@ def test_compile_frontier_397b_a17b_weightless_on_cpu(tmp_path: Path) -> None:
     assert hits["vocab_parallel_lm_head"] == 1
 
 
+def test_compile_frontier_qwen3_8_2p4t_slice_pp4_ep8(tmp_path: Path) -> None:
+    """Compile 2.4T-width Qwen3.8-2.4T-A95B (8192 hidden, 512 experts Top-10, 8L slice, PP=4 x EP/TP=8, 32 GPUs)."""
+    strat = load_strategy_config(STRAT_DIR / "qwen3_8_2p4t_ep8_pp4.json")
+    strat.stage_splits = [
+        type(strat.stage_splits[0])(layers="0..1", stage_id=0),
+        type(strat.stage_splits[0])(layers="2..3", stage_id=1),
+        type(strat.stage_splits[0])(layers="4..5", stage_id=2),
+        type(strat.stage_splits[0])(layers="6..7", stage_id=3),
+    ]
+    manifest = compile_qwen3_5(
+        "qwen3.8-2.4t-a95b",
+        strat,
+        tmp_path / "qwen3_8_2p4t_slice_ep8_pp4",
+        batch_size=8,
+        seq_len=64,
+        weightless=True,
+        num_layers_override=8,
+    )
+    assert manifest["pre_pas_summary"]["audit_passed"] is True
+    assert manifest["pre_pas_summary"]["num_opaque_fw_ops"] == 0
+    assert manifest["pre_pas_summary"]["num_dynamic_tensors"] == 0
+    assert manifest["pre_pas_summary"]["num_mean_ce_bottlenecks"] == 0
+    assert manifest["post_pas_summary"]["num_fw_segments"] == 4
+    assert manifest["codegen_validation"]["all_ranks_present"] is True
+    assert manifest["codegen_validation"]["found_gencode_files"] == 32
+    hits = manifest["policy_report"]["rule_hit_counts"]
+    assert hits["moe_routed_experts_ep8"] == 8
+    assert hits["gdn_conv_and_fla_head_tp8"] == 12
+    assert hits["attn_sdpa_head_tp8"] == 2
+    assert hits["vocab_parallel_lm_head"] == 1
+    assert manifest["policy_report"]["warnings"] == []
+    assert manifest["pre_pas_summary"]["total_parameter_elements"] > 200_000_000_000
+
+
 def test_compile_multimodal_vl_tp2(tmp_path: Path) -> None:
     manifest = compile_qwen3_5(
         "micro-vl",

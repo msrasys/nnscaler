@@ -11,7 +11,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 from transformers import KimiLinearConfig, KimiLinearForCausalLM
-from transformers.models.deepseek_v3 import DeepseekV3Config
+from transformers.models.deepseek_v3 import DeepseekV3Config, DeepseekV3ForCausalLM
 from transformers.models.kimi_k25 import Kimi_K25Config, Kimi_K25ForConditionalGeneration
 
 
@@ -19,6 +19,8 @@ def list_presets() -> list[str]:
     return [
         "micro-kimi-linear",
         "kimi-linear-48b",
+        "micro-kimi-k2",
+        "kimi-k2",
         "micro-kimi-k25",
         "kimi-k2.5",
     ]
@@ -71,6 +73,83 @@ def build_kimi_config(
             num_hidden_layers=n_layers,
             layer_types=layer_types,
             mlp_layer_types=mlp_types,
+            use_cache=False,
+        )
+
+    if key == "micro-kimi-k2":
+        n_layers = num_layers_override or 3
+        return DeepseekV3Config(
+            vocab_size=512,
+            hidden_size=128,
+            intermediate_size=256,
+            moe_intermediate_size=128,
+            num_hidden_layers=n_layers,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            n_shared_experts=1,
+            n_routed_experts=8,
+            num_experts_per_tok=2,
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=2.827,
+            first_k_dense_replace=1,
+            kv_lora_rank=32,
+            q_lora_rank=48,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=16,
+            v_head_dim=16,
+            rope_parameters={
+                "rope_type": "yarn",
+                "rope_theta": 50000.0,
+                "factor": 32.0,
+                "beta_fast": 1.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 4096,
+            },
+            use_cache=False,
+        )
+
+    if key == "kimi-k2":
+        n_layers = num_layers_override or 61
+        return DeepseekV3Config(
+            vocab_size=163840,
+            hidden_size=7168,
+            intermediate_size=18432,
+            moe_intermediate_size=2048,
+            num_hidden_layers=n_layers,
+            num_attention_heads=64,
+            num_key_value_heads=64,
+            n_shared_experts=1,
+            n_routed_experts=384,
+            num_experts_per_tok=8,
+            n_group=1,
+            topk_group=1,
+            norm_topk_prob=True,
+            routed_scaling_factor=2.827,
+            first_k_dense_replace=1,
+            kv_lora_rank=512,
+            q_lora_rank=1536,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            rms_norm_eps=1e-6,
+            max_position_embeddings=131072,
+            bos_token_id=163584,
+            eos_token_id=163585,
+            tie_word_embeddings=False,
+            rope_parameters={
+                "rope_type": "yarn",
+                "rope_theta": 50000.0,
+                "factor": 32.0,
+                "beta_fast": 1.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 4096,
+            },
             use_cache=False,
         )
 
@@ -164,6 +243,8 @@ def build_kimi_model(
     cfg = build_kimi_config(preset, num_layers_override=num_layers_override)
     if isinstance(cfg, KimiLinearConfig):
         cls: type[nn.Module] = KimiLinearForCausalLM
+    elif isinstance(cfg, DeepseekV3Config):
+        cls = DeepseekV3ForCausalLM
     elif isinstance(cfg, Kimi_K25Config):
         cls = Kimi_K25ForConditionalGeneration
     else:

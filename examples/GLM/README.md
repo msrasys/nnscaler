@@ -11,7 +11,8 @@ Hardware-decoupled `nnScaler` model adaptation and declarative parallelization p
 | `glm4-9b` / `micro-glm4` | `Glm4ForCausalLM` | Dense GQA (`fallback_replicate` when `num_kv_heads < tp_size`) + interleaved `Glm4MLP.gate_up_proj` for `tp_col`. |
 | `glm4-moe-355b` / `micro-glm4-moe` | `Glm4MoeForCausalLM` | GQA + biased `o_proj` decoupling + `glm_moe_route` + `glm_moe_grouped_gemm` (`EP`) / `glm_grouped_linear` (`EP` & `ETP`). |
 | `micro-glm4-moe-lite` | `Glm4MoeLiteForCausalLM` | Head-parallel MLA (`glm_mla_concat_kv`) + Sparse MoE. |
-| `glm5-744b-dsa` / `micro-glm-moe-dsa` | `GlmMoeDsaForCausalLM` | Head-parallel MLA + `glm_dsa_index_mask` (`@torch.no_grad()` interleaved-RoPE DSA Sparse Indexer) + 256-expert MoE. |
+| `glm5-744b-dsa` / `glm5.1-754b-dsa` / `micro-glm-moe-dsa` | `GlmMoeDsaForCausalLM` | Head-parallel MLA + `glm_dsa_index_mask` (`@torch.no_grad()` interleaved-RoPE DSA Sparse Indexer) + 256-expert MoE. |
+| `glm5.2-753b-dsa` / `glm5.3-753b-dsa` / `micro-glm-moe-dsa-shared` | `GlmMoeDsaForCausalLM` | Cross-layer `IndexShare` (21 `"full"` + 57 `"shared"` DSA layers across 78L) + Head-parallel MLA + 256-expert MoE. |
 | `micro-glm5-next` | `Glm5NextForConditionalGeneration` | Hybrid KDA (`glm_causal_conv1d` + `glm_chunk_kda`) + NoPE-MLA/DSA + HyperConnections + MoE. |
 
 ## Quickstart (0 GPUs Required)

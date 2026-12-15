@@ -235,6 +235,8 @@ if __name__ == "__main__":
     _run_e2e_parity("micro-glm4-moe", expand_moe_ops=True)
     _run_e2e_parity("micro-glm4-moe-lite", expand_moe_ops=False)
     _run_e2e_parity("micro-glm-moe-dsa", expand_moe_ops=False)
+    _run_e2e_parity("micro-glm-moe-dsa-shared", expand_moe_ops=False)
+    _run_e2e_parity("micro-glm-moe-dsa-shared", expand_moe_ops=True)
 
     # Upstream HF Glm5NextTextAttention.build_attention_mask_from_topk has an int32 scatter_add_ bug;
     # verify rewritten Glm5Next forward+backward and expand_moe=False vs True exact parity.

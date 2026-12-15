@@ -131,8 +131,9 @@ def _make_mla_forward(rope_fn: Any, eager_fn: Any, *, return_three_tuple: bool =
         attention_mask: torch.Tensor | None,
         past_key_values: Any = None,
         cache_position: torch.LongTensor | None = None,
+        prev_topk_indices: torch.Tensor | None = None,
         **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, ...]:
         batch_size, seq_length = hidden_states.shape[:-1]
         query_shape = (batch_size, seq_length, -1, self.qk_head_dim)
 
@@ -182,6 +183,10 @@ def _make_mla_forward(rope_fn: Any, eager_fn: Any, *, return_three_tuple: bool =
                 index_topk=indexer.index_topk,
                 k_norm_eps=indexer.k_norm.eps,
             )
+        elif getattr(self, "skip_topk", False):
+            if prev_topk_indices is None:
+                raise ValueError("Shared DSA layers require top-k mask state from a previous full indexer layer.")
+            effective_mask = prev_topk_indices
 
         attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_fn
@@ -199,7 +204,16 @@ def _make_mla_forward(rope_fn: Any, eager_fn: Any, *, return_three_tuple: bool =
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         if return_three_tuple:
-            return attn_output, attn_weights, None
+            indexer_types = getattr(self.config, "indexer_types", None)
+            layer_idx = getattr(self, "layer_idx", None)
+            num_layers = getattr(self.config, "num_hidden_layers", len(indexer_types) if indexer_types is not None else 0)
+            next_is_shared = (
+                indexer_types is not None
+                and layer_idx is not None
+                and (layer_idx + 1) < min(len(indexer_types), num_layers)
+                and indexer_types[layer_idx + 1] == "shared"
+            )
+            return attn_output, attn_weights, (effective_mask if next_is_shared else None)
         return attn_output, attn_weights
 
     return _mla_forward

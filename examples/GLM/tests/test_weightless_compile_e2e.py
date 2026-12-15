@@ -152,11 +152,66 @@ def test_compile_micro_glm5_next_hybrid_ep4() -> None:
         print("  [PASS] micro-glm5-next (3 KDA + 1 NoPE-MLA/DSA + HyperConnections + MoE, EP=4/TP=4) compiled cleanly")
 
 
+def test_compile_glm51_and_glm52_index_share_pp4_ep8() -> None:
+    """Verify GLM-5.1 (754B) and GLM-5.2/5.3 (753B `IndexShare`, including cross-stage mask sharing) on 32 GPUs."""
+    strat51 = load_strategy_config(STRATEGIES_DIR / "glm5_dsa_744b_ep8_pp4.json")
+    strat51.stage_splits = [
+        type(strat51.stage_splits[0])(layers="0..1", stage_id=0),
+        type(strat51.stage_splits[0])(layers="2..3", stage_id=1),
+        type(strat51.stage_splits[0])(layers="4..5", stage_id=2),
+        type(strat51.stage_splits[0])(layers="6..7", stage_id=3),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        m51 = compile_glm(
+            "glm5.1-754b-dsa",
+            strat51,
+            td,
+            batch_size=2,
+            seq_len=32,
+            weightless=True,
+            num_layers_override=8,
+        )
+        _assert_clean_bundle(m51, expected_ranks=32)
+        assert m51["policy_report"]["rule_hit_counts"]["dsa_indexer_mask_rep"] == 8
+
+    # 10-layer GLM-5.2 slice: indexer_types = [F, F, F, S, S, S, F, S, S, S] (4 full + 6 shared).
+    # Stage split 7..8 intentionally cuts across an IndexShare group (layer 7 S -> layer 8 S) to verify PP boundary handling.
+    strat52 = load_strategy_config(STRATEGIES_DIR / "glm52_dsa_753b_ep8_pp4.json")
+    strat52.stage_splits = [
+        type(strat52.stage_splits[0])(layers="0..1", stage_id=0),
+        type(strat52.stage_splits[0])(layers="2..5", stage_id=1),
+        type(strat52.stage_splits[0])(layers="6..7", stage_id=2),
+        type(strat52.stage_splits[0])(layers="8..9", stage_id=3),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        m52 = compile_glm(
+            "glm5.2-753b-dsa",
+            strat52,
+            td,
+            batch_size=2,
+            seq_len=32,
+            weightless=True,
+            num_layers_override=10,
+        )
+        _assert_clean_bundle(m52, expected_ranks=32)
+        hits = m52["policy_report"]["rule_hit_counts"]
+        assert hits["dsa_indexer_mask_rep"] == 4  # Only layers 0, 1, 2, 6 run DSA indexer!
+        assert hits["mla_concat_kv_head_tp8"] == 10
+        assert hits["mla_sdpa_head_tp8"] == 10
+        assert hits["moe_experts_ep8"] == 7  # first_k_dense_replace=3 -> layers 3..9
+        assert m52["post_pas_summary"]["num_fw_segments"] == 4
+        print(
+            f"  [PASS] GLM-5.1 (754B) & GLM-5.2/5.3 (753B IndexShare, 4/10 DSA indexers, PP=4xEP/TP=8) "
+            f"compiled in {m52['model_meta']['compile_walltime_sec']}s"
+        )
+
+
 if __name__ == "__main__":
     print("=== Running GLM Zero-GPU Weightless Compilation Suite ===")
     test_strategy_validator_catches_indivisible_heads()
     test_compile_micro_glm5_next_hybrid_ep4()
     test_compile_glm4_dense_tp4()
     test_compile_glm5_744b_dsa_pp4_ep8()
+    test_compile_glm51_and_glm52_index_share_pp4_ep8()
     test_compile_full_glm4_moe_355b_pp4_ep8()
     print("=== ALL GLM ZERO-GPU COMPILATION TESTS PASSED ===")

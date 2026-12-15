@@ -248,6 +248,8 @@ if __name__ == "__main__":
     test_moe_grouped_gemm_ep_parity()
     _run_e2e_parity("micro-kimi-linear", expand_moe_ops=False)
     _run_e2e_parity("micro-kimi-linear", expand_moe_ops=True)
+    _run_e2e_parity("micro-kimi-k2", expand_moe_ops=False)
+    _run_e2e_parity("micro-kimi-k2", expand_moe_ops=True)
     _run_e2e_parity("micro-kimi-k25", expand_moe_ops=False, multimodal=False)
     _run_e2e_parity("micro-kimi-k25", expand_moe_ops=False, multimodal=True)
     _run_e2e_parity("micro-kimi-k25", expand_moe_ops=True, multimodal=True)
