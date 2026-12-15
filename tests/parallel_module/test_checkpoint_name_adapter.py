@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 import nnscaler
-from nnscaler.parallel import ComputeConfig
+from nnscaler.parallel import ComputeConfig, OptimizerExtraState
 from nnscaler.runtime.module import AttrMeta, ExtraState, OriginModuleMetadata, ParallelModule, Zero3AttrMeta, ZeroMetadata
 
 from .common import assert_equal
@@ -53,6 +53,31 @@ class _ParallelModuleStub(ParallelModule, skip_init=True):
     @staticmethod
     def _save_metadata(module, state_dict, prefix, local_metadata):
         module._add_extra_state(state_dict, prefix)
+
+
+@pytest.mark.parametrize('overrides', [
+    {},
+    {'pipeline_deallocate_outputs': False, 'reducer_none_grad': True,
+     'param_init_strategy': 'full', 'param_init_seed': 17},
+])
+def test_rank_checkpoint_omits_only_new_compute_defaults(overrides):
+    model = _ParallelModuleStub(10)
+    config = replace(model.compute_config, **overrides)
+    model.compute_config = config
+    module_state = model.state_dict()[ParallelModule.EXTRA_STATE_KEY]
+    extra = ExtraState(**module_state)
+    optimizer = OptimizerExtraState(
+        rank=0, name='test', parallel_module_locs={}, parallel_module_configs={'tower': config},
+        non_parallel_extra_state=extra,
+    )
+    saved = optimizer.to_checkpoint_dict()
+    for payload in (module_state['compute_config'], saved['parallel_module_configs']['tower'],
+                    saved['non_parallel_extra_state']['compute_config']):
+        for name in ('pipeline_deallocate_outputs', 'reducer_none_grad', 'param_init_strategy', 'param_init_seed'):
+            assert (name in payload) == (name in overrides)
+        assert ComputeConfig(**payload) == config
+    assert OptimizerExtraState(**saved) == optimizer
+    assert config == model.compute_config
 
 
 @pytest.mark.parametrize('with_buffer_shard', [False, True])
