@@ -57,6 +57,11 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
          async_op=False, release_after_send: Optional[torch.Tensor] = None):
     """
     Move a tensor from source device to destination device.
+
+    The source returns its contiguous send tensor. If ``release_after_send``
+    identifies a backward root, its data may be released after the last
+    declared send. When the returned tensor is that root, only use it for
+    backward after the transfer.
     """
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
@@ -77,7 +82,15 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
             torch.distributed.send(send_buffer, dst, group=group)
             release = _defer_release_after_send(release_after_send)
             if release is not None:
-                release()
+                returning_root = tensor is release_after_send
+                del release_after_send
+                if returning_root:
+                    # Keep only the caller's root and the completion handle
+                    # during the executor's ownership check.
+                    del tensor
+                    tensor = release()
+                else:
+                    release()
     else:
         assert rank == dst
         tensor = torch.empty(shape, dtype=dtype,

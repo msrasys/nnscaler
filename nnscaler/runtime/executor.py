@@ -89,13 +89,16 @@ class _SendRelease:
 
     def __call__(self):
         self.remaining -= 1
-        if self.remaining == 0 and self.tensor is not None:
-            # release_storage checks Python ownership. Drop our own reference
-            # before calling it, leaving the generated backward root as owner.
-            ref = weakref.ref(self.tensor)
-            del self.tensor._nnscaler_send_release
-            self.tensor = None
-            Executor.release_storage(ref())
+        if self.remaining or self.tensor is None:
+            return self.tensor
+        # Move the single reference into the same argument tuple used by
+        # release_storage. A synchronous move can then return the original
+        # Tensor without keeping an extra reference during the ownership check.
+        tensors = (self.tensor,)
+        del self.tensor._nnscaler_send_release
+        self.tensor = None
+        Executor._release_storage(tensors)
+        return tensors[0]
 
 
 def _defer_release_after_send(tensor):
@@ -812,6 +815,10 @@ class Executor:
         are verified on the running interpreter at import, see
         `_check_release_storage`.
         """
+        Executor._release_storage(tensors)
+
+    @staticmethod
+    def _release_storage(tensors: Tuple[torch.Tensor, ...]):
         if not _release_storage_enabled:
             return
         for t in tensors:

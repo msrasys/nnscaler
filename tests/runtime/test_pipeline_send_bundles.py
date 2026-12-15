@@ -131,6 +131,25 @@ def _send_worker(rank, rendezvous):
                 for value in (expected.T, expected):
                     recv = collectives.move(None, value.shape, value.dtype, 0, 1, async_op=True)
                     torch.testing.assert_close(handler.wait(recv), value, rtol=0, atol=0)
+
+            # A synchronous send may finish while an earlier asynchronous
+            # send still holds the root. Wait for both before releasing it.
+            if rank == 0:
+                out = Executor.fexecute('mixed', lambda a: a * 3, x)
+                collectives.move(out, out.shape, out.dtype, 0, 1, async_op=True, release_after_send=out)
+                result = collectives.move(out, out.shape, out.dtype, 0, 1, release_after_send=out)
+                assert result is out
+                torch.testing.assert_close(out, expected, rtol=0, atol=0)
+                del result
+                handler.drain_sends()
+                if executor._release_storage_enabled:
+                    assert out.untyped_storage().nbytes() == out.element_size()
+                grad = Executor.backward('mixed', [x], [out], [torch.ones_like(x)])
+                torch.testing.assert_close(grad, torch.full_like(x, 3), rtol=0, atol=0)
+            else:
+                for _ in range(2):
+                    recv = collectives.move(None, expected.shape, expected.dtype, 0, 1)
+                    torch.testing.assert_close(recv, expected, rtol=0, atol=0)
             handler.drain()
             handler.check_clear()
             Executor.check_clear()
@@ -188,3 +207,36 @@ def test_deployed_executor_explicit_stream_tracking():
         with pytest.raises(NotImplementedError, match='stream lifetime tracking'):
             fn(*args, track_stream=True)
     assert 'unused' not in Executor._detach
+
+
+@pytest.mark.skipif(not executor._release_storage_enabled, reason='Storage release unavailable')
+@pytest.mark.parametrize('holder', ['sole', 'python', 'autograd', 'separate_buffer'])
+def test_sync_move_releases_only_unshared_backward_root(monkeypatch, holder):
+    monkeypatch.setattr(collectives, 'DeviceGroup', lambda: SimpleNamespace(get_p2p_group=lambda src, dst: None))
+    monkeypatch.setattr(dist, 'get_rank', lambda: 0)
+    x = torch.arange(24, dtype=torch.float32, requires_grad=True)
+    output = Executor.fexecute('sync_output', lambda t: 3 * t, x)
+    other = output if holder == 'python' else None
+    saved = output.square() if holder == 'autograd' else None
+    expected = 3 * x.detach()
+
+    def send(tensor, dst, group):
+        torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+
+    monkeypatch.setattr(dist, 'send', send)
+    if holder == 'separate_buffer':
+        buffer = output.detach().clone()
+        result = collectives.move(buffer, buffer.shape, buffer.dtype, 0, 1, release_after_send=output)
+        assert result is buffer
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    else:
+        result = collectives.move(output, output.shape, output.dtype, 0, 1, release_after_send=output)
+        assert result is output
+    gradient = Executor.backward('sync_output', [x], [output], [torch.ones_like(x)])
+    if other is not None or saved is not None:
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    else:
+        assert getattr(output, executor._RELEASED_TAG, False)
+        assert output.untyped_storage().nbytes() == output.element_size()
+    torch.testing.assert_close(gradient, torch.full_like(x, 3), rtol=0, atol=0)
+    Executor.check_clear()
