@@ -805,18 +805,20 @@ Where `ResumeOptions` and `SerializerOptions` are:
     function to convert the checkpoint to nnscaler format. It should be
     `Callable[[Dict[str, Any]], Dict[str, Any]]`. Only applied when
     `checkpoint` is a file.
-  - `with_merged` (`Optional[bool]`): Whether to merge the checkpoint
-    files when loading. `True` merges all rank files into a full state
-    dict and then trims and broadcasts it. `False` or `None` lets each
-    rank load its own file; when the world size changed or the file's
-    parallel layout no longer matches the model, every rank instead reads
-    all rank files and assembles only
-    its own shard, without merging or broadcasting (`save_memory` and
-    `slow_fs` do not apply then). Only used when `checkpoint` is a directory.
-  - `save_memory` (`bool`): If the memory is limited, only load merged
-    state dict in GPU 0 of each node and broadcast trimmed state dict to
-    other ranks. Although slower, this saves memory. Only used when
-    resuming from a merged checkpoint. Default is `True`.
+  - `with_merged` (`Optional[bool]`) applies to checkpoint directories.
+    `True` merges the source rank files before distribution.
+    `None` and `False` first try to load each rank's own checkpoint.
+    When the world size or tensor layout has changed, `False` supplies
+    the rank lists to the load hook and assembles the destination shards
+    after the hook. With the default `None`, the hook receives merged
+    trainer metadata and ordinary model and optimizer dictionaries.
+    With `save_memory=True` each rank builds only its own shard.
+    With `save_memory=False` hooks receive the full merged state before
+    NNScaler adapts the optimizer, so they can discard its saved state.
+  - `save_memory` defaults to `True`. For merged checkpoints, each node's
+    leader distributes trimmed states to its local ranks. For automatic
+    migration from rank files, each rank assembles its own state as
+    described above.
 
 Please note
 
@@ -836,11 +838,10 @@ Models with only selected parallel submodules are also covered there.
     Original model names, module prefixes, shard layouts and optimizer
     parameter order/layout must remain unchanged. Incompatible or ambiguous
     mappings raise an error. Merged checkpoints are unaffected.
-    When the parallel plan is changed (i.e you re-trace the model with
-    different configurations), the checkpoints become incompatible, and
-    can't be loaded any more. You must firstly merge the checkpoints to
-    a merged checkpoint with `Trainer.merge_checkpoint` and then load
-    the merged checkpoint just like a regular checkpoint.
+    When a new parallel plan changes the layout, the trainer can rebuild
+    the target shards from a complete checkpoint directory as described
+    under `with_merged`. You can also create a merged checkpoint explicitly
+    with `Trainer.merge_checkpoint`.
 
     ``` python
     def merge_checkpoint(cls, checkpoint_files: List[str], output_file: str):

@@ -23,6 +23,7 @@ from tqdm import tqdm
 
 import nnscaler
 from nnscaler.parallel import ParamInitStrategy, align_state_dict_names
+from nnscaler.runtime.checkpoint import _rank_state_dict_parts
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.utils import broadcast_mixed_data, is_running_distributed, StepwiseConfig
 from nnscaler.runtime.module import ParallelModule
@@ -646,7 +647,9 @@ class Trainer:
             rank_ckpt_files = {int(f.stem): f for f in ckpt_files if f.stem.isdigit()}
             if set(rank_ckpt_files.keys()) != set(range(len(rank_ckpt_files))):
                 raise ValueError(f"Checkpoint files in {resume_from} are not complete: {rank_ckpt_files.keys()}")
-            if self.train_args.checkpoint.resume_from.with_merged:
+            with_merged = self.train_args.checkpoint.resume_from.with_merged
+
+            def load_merged_rank_files():
                 # merge the checkpoint files from all ranks and broadcast to all ranks
                 torch.distributed.barrier()
                 # normally each node's local rank 0 reads and merges the checkpoint files.
@@ -658,9 +661,12 @@ class Trainer:
                 else:
                     state_dict = None
 
+                return _broadcast_before_trimmed_broadcast(state_dict, True)
+
+            if with_merged:
                 load_from_merged = True
                 trimmed_broadcast_required = save_memory
-                state_dict = _broadcast_before_trimmed_broadcast(state_dict, True)
+                state_dict = load_merged_rank_files()
             else:
                 # each rank loads its own file; fall back to assembling its shard from all files
                 # when the files no longer match this run's layout
@@ -681,10 +687,15 @@ class Trainer:
                 if any(reshard):
                     state_dict = None
                 if state_dict is None:
-                    logger.info(f"Loading from all rank files in {resume_from}; each rank assembles its own shard.")
-                    state_dict = self._merge_checkpoint(
-                        list(rank_ckpt_files.values()), checkpointer=self.checkpointer, collect_only=True)
                     load_from_merged = True
+                    if with_merged is None and not save_memory:
+                        # Give hooks the complete source optimizer before adapting it.
+                        # A reset hook can discard an incompatible optimizer altogether.
+                        state_dict = load_merged_rank_files()
+                    else:
+                        logger.info(f"Loading from all rank files in {resume_from}; each rank assembles its own shard.")
+                        state_dict = self._merge_checkpoint(
+                            list(rank_ckpt_files.values()), checkpointer=self.checkpointer, collect_only=True)
 
         if trimmed_broadcast_required:
             logger.info("Broadcasting trimmed checkpoint to all ranks.")
@@ -715,6 +726,15 @@ class Trainer:
             ckpt_save_type = state_dict.get('train_args', {}) \
                 .get('checkpoint', {}) \
                 .get('save_type', 'merged')
+
+        if ckpt_save_type == 'reshard' and self.train_args.checkpoint.resume_from.with_merged is None:
+            # Automatic migration has the same hook contract as a trimmed merged
+            # checkpoint: per-rank tensors, ordinary optimizer groups, and collected
+            # source trainer/dataloader metadata. Assemble only this rank's tensors.
+            state_dict['model'], state_dict['optimizer'] = _rank_state_dict_parts(
+                self.model, state_dict['model'], self.optimizer, state_dict['optimizer'])
+            state_dict['train_args']['checkpoint']['save_type'] = 'merged'
+            ckpt_save_type = 'sharded'
 
         self.hook.on_load_checkpoint(self, state_dict)
 
