@@ -220,9 +220,9 @@ def _merge_to_index(
     try:
         for idx in my_indices:
             shard_path, part, _ = tasks[idx]
+            written.append(shard_path)
             IndexCheckpointFormat.save_shard(part, shard_path, save_part, max_shard_size)
             _evict_tensors(deallocator, raw_inputs)
-            written.append(shard_path)
     except BaseException:
         for shard_path in written:
             shard_path.unlink(missing_ok=True)
@@ -239,27 +239,30 @@ def _merge_checkpoint(argv):
     parser.add_argument('source', type=Path, help='Directory containing per-rank checkpoint files')
     parser.add_argument('output', type=Path, help='Output checkpoint file (use .<suffix>.index for sharded/multi-worker output)')
     parser.add_argument('--model-only', action='store_true', help='Merge model weights only')
-    parser.add_argument('--max-shard-size', type=str, default='4GB', help='Target shard size (default unit MB, e.g. 256, 512MB, 4GB)')
+    parser.add_argument('--max-shard-size', type=str, default=None, help='Target shard size for .index output (default 4GB; bare numbers default to binary MB)')
     parser.add_argument('--num-workers', type=int, default=None, help='Total number of workers (for standalone multi-process/multi-node merge)')
     parser.add_argument('--worker-id', type=int, default=None, help='0-based worker index in [0, num-workers)')
     args = parser.parse_args(argv)
 
-    max_shard_size = IndexCheckpointFormat.parse_size(args.max_shard_size)
+    max_shard_size = IndexCheckpointFormat.parse_size(args.max_shard_size or '4GB')
 
     if args.num_workers is not None or args.worker_id is not None:
         if args.num_workers is None:
             raise ValueError("--num-workers must be specified when --worker-id is given")
-        if args.num_workers <= 0:
-            raise ValueError("num_workers must be positive")
-        worker_id = 0 if (args.worker_id is None and args.num_workers == 1) else args.worker_id
-        if worker_id is None or not (0 <= worker_id < args.num_workers):
-            raise ValueError(f"--worker-id must be in [0, {args.num_workers}), got {worker_id}")
         num_workers = args.num_workers
+        worker_id = 0 if (args.worker_id is None and num_workers == 1) else args.worker_id
     elif int(os.environ.get('WORLD_SIZE', 1)) > 1:
         num_workers = int(os.environ['WORLD_SIZE'])
+        if 'RANK' not in os.environ:
+            raise ValueError("RANK environment variable must be set when WORLD_SIZE > 1")
         worker_id = int(os.environ['RANK'])
     else:
         worker_id, num_workers = 0, 1
+
+    if num_workers <= 0:
+        raise ValueError(f"num_workers must be positive, got {num_workers}")
+    if worker_id is None or not (0 <= worker_id < num_workers):
+        raise ValueError(f"worker_id must be in [0, {num_workers}), got {worker_id}")
 
     if num_workers > 1 and args.output.suffix != IndexCheckpointFormat.suffix:
         raise ValueError("Multi-worker merge requires an .index output path (e.g. merged.ckpt.index)")
@@ -274,6 +277,8 @@ def _merge_checkpoint(argv):
             num_workers=num_workers,
         )
     else:
+        if args.max_shard_size is not None:
+            logger.warning("--max-shard-size is ignored for non-.index output: %s", args.output)
         checkpointer = Checkpointer()
         files = _list_rank_files(args.source, checkpointer)
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -172,6 +172,10 @@ class IndexCheckpointFormat:
             "merged.metadata.00000.ckpt"
           ]
         }
+
+    Note:
+        Saving `{stem}.<suffix>.index` removes all other `{stem}.*` files in the same directory
+        that are not referenced by the new index. Do not store unrelated `{stem}.*` files alongside it.
     """
     suffix: str = '.index'
     _SIZE_UNITS: dict[str, int] = {
@@ -184,7 +188,8 @@ class IndexCheckpointFormat:
     def parse_size(cls, spec: int | float | str) -> int:
         """
         Parse a shard size specification into bytes.
-        Numeric values and unitless strings default to MB; supported units are MB/MiB/M and GB/GiB/G.
+        Numeric values and unitless strings default to binary MB (1024**2 bytes);
+        supported units are MB/MiB/M (1024**2) and GB/GiB/G (1024**3).
         """
         if isinstance(spec, (int, float)) and not isinstance(spec, bool):
             size = int(spec * (1 << 20))
@@ -214,8 +219,10 @@ class IndexCheckpointFormat:
 
     @classmethod
     def tensor_bytes(cls, value: Any) -> int:
-        if isinstance(value, (torch.Tensor, LazyTensor)):
-            return math.prod(value.shape) * value.dtype.itemsize
+        if isinstance(value, torch.Tensor):
+            return value.numel() * value.element_size()
+        if isinstance(value, LazyTensor):
+            return math.prod(value.shape) * torch.empty((), dtype=value.dtype).element_size()
         if isinstance(value, dict):
             return sum(cls.tensor_bytes(v) for v in value.values())
         if isinstance(value, (tuple, list)):
@@ -323,13 +330,12 @@ class IndexCheckpointFormat:
     def write_index(path: Path, index: dict[str, list[str]]) -> None:
         path.write_text(json.dumps(index, indent=2), encoding='utf-8')
 
-        # clear old shard files that are no longer referenced in the index
-        inner = path.with_suffix('')
-        keep = {n for files in index.values() for n in files}
-        for section in ('model', 'optimizer', 'metadata'):
-            for f in path.parent.glob(f'{inner.stem}.{section}.*{inner.suffix}'):
-                if f.name not in keep:
-                    f.unlink(missing_ok=True)
+        # Remove all `{stem}.*` files in the same directory that are no longer referenced.
+        stem = path.with_suffix('').stem
+        keep = {path.name} | {n for files in index.values() for n in files}
+        for f in path.parent.iterdir():
+            if f.is_file() and f.name.startswith(f'{stem}.') and f.name not in keep:
+                f.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, f: str | Path, *, device='cpu') -> dict:
@@ -359,6 +365,8 @@ class IndexCheckpointFormat:
         if 'model' in sections:
             state['model'] = sections['model']
         if 'optimizer' in sections:
+            if not isinstance(state.get('optimizer'), dict):
+                raise ValueError(f"Missing optimizer metadata in {path}")
             state['optimizer']['state'] = sections['optimizer']
         return state
 

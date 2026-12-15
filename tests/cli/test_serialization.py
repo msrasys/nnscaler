@@ -54,6 +54,10 @@ def test_index_checkpoint_validation(tmp_path):
             cp.save(state, tmp_path / name)
     with pytest.raises(ValueError, match=r'Expected \.index suffix'):
         IndexCheckpointFormat.save(state, tmp_path / 'model.ckpt.foo')
+    bad_index = tmp_path / 'bad.ckpt.index'
+    bad_index.write_text(json.dumps({'metadata': [], 'optimizer': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match='Missing optimizer metadata'):
+        cp.load(bad_index)
     with pytest.raises(ValueError):
         IndexCheckpointFormat.parse_size(0)
 

@@ -1290,9 +1290,22 @@ worker 0 writes the `.index` entry file. With `torchrun`, replace `--standalone`
 `--nnodes=2 --node-rank=<0-or-1> --master-addr=<host> --master-port=<port>` for multiple nodes.
 The suffix before `.index` selects any registered shard format (e.g., `.ckpt.index` or `.safetensors.index`).
 Use `--model-only` to export model weights without optimizer or training metadata, and
-`--max-shard-size` (default `4GB`; bare numbers default to MB, or specify `MB`/`GB`) to set the target shard size.
+`--max-shard-size` (default `4GB`; bare numbers default to binary MB, `1MB = 1024^2` bytes) to set the target shard size.
+The `.index` merge path reads one copy per replicated shard without cross-checking replica equality.
 The resulting `.index` file can be passed directly to `checkpoint.resume_from.checkpoint`,
 `distribute`, or `Checkpointer().load(...)` without any extra configuration.
+Note that writing `{stem}.<suffix>.index` removes all other `{stem}.*` files in the same directory
+that are not referenced by the new index.
+Because multi-worker merge performs no cross-worker synchronization, always verify all workers
+exit with status 0 and prefer a fresh output path (or unique stem) per run so a failed worker
+cannot leave stale shards from a previous merge behind:
+
+```bash
+# Deterministic token computed identically on every node from the shared source directory:
+TOKEN=$(stat -c '%n %s %Y' last/* | sort | sha256sum | cut -c1-8)
+# Or generate once in your job launcher (e.g. TOKEN=$(uuidgen)) and pass the same value to all nodes.
+torchrun --standalone --nproc-per-node=4 -m nnscaler.cli.checkpoint merge last "merged-${TOKEN}.ckpt.index"
+```
 
 ### Checkpoint Distribution
 

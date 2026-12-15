@@ -17,7 +17,9 @@ from nnscaler import (
     merge_state_dicts,
     parallelize,
 )
+from nnscaler.cli.serialization import IndexCheckpointFormat
 from nnscaler.flags import RuntimeFlag
+from nnscaler.parallel import _merge_state_dicts
 from nnscaler.runtime import checkpoint
 from nnscaler.runtime.module import ParallelModule
 
@@ -63,6 +65,8 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
         models, optimizers = [source.state_dict()], [source_opt.state_dict()]
         snapshot = copy.deepcopy([models, optimizers])
         full_model, full_opt = merge_state_dicts(models, optimizers)
+        lazy_model, lazy_opt = _merge_state_dicts(models, optimizers, lazy=True)
+        assert_equal((full_model, full_opt), IndexCheckpointFormat._materialize((lazy_model, lazy_opt)))
         target = type(source)()
         target_opt = build_optimizer(target, torch.optim.Adam, lr=0.03)
         load_merged_state_dict(target, full_model, target_opt, full_opt, device='cpu')
@@ -183,6 +187,8 @@ def _load_rank_checkpoint_worker(tmp_path, source_zero, target_zero, mixed):
     optimizers = [state['optimizer'] for state in reversed(checkpoints)]
     snapshot = copy.deepcopy([models, optimizers])
     full_model, full_opt = merge_state_dicts(models, optimizers)
+    lazy_model, lazy_opt = _merge_state_dicts(models, optimizers, lazy=True)
+    assert_equal((full_model, full_opt), IndexCheckpointFormat._materialize((lazy_model, lazy_opt)))
 
     target_config = ComputeConfig(
         1 if mixed else 4, 4, use_zero=target_zero, use_end2end=not mixed,
