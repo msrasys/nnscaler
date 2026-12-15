@@ -39,6 +39,42 @@ logger = logging.getLogger(__name__)
 _DIGEST_CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB looks good enough
 
 
+def _rank_file_step(state_dict: Optional[Dict[str, Any]]) -> int:
+    """Encode a missing step as -1 and invalid metadata as -2 for collective validation."""
+    status = state_dict.get('train_status', {}) if state_dict is not None else {}
+    step = -1
+    if not isinstance(status, dict):
+        step = -2
+    elif 'finished_train_steps' in status:
+        step = status['finished_train_steps']
+        if type(step) is not int or not 0 <= step <= torch.iinfo(torch.int64).max:
+            step = -2
+    return step
+
+
+def _rank_files_need_reshard(
+    state_dict: Optional[Dict[str, Any]], directory: Path, *, layout_changed: bool = False,
+) -> bool:
+    """Agree on the load path and validate the update in a single collective."""
+    # Use signed extrema to check equality without pickling or exchanging
+    # variable-size objects. An older checkpoint can omit the update on all
+    # ranks. Report malformed data on every rank, never before the collective.
+    step = _rank_file_step(state_dict)
+    device = 'cuda' if dist.get_backend() == dist.Backend.NCCL else 'cpu'
+    decision = torch.tensor(
+        [int(layout_changed or state_dict is None), step, -step], dtype=torch.int64, device=device,
+    )
+    dist.all_reduce(decision, op=dist.ReduceOp.MAX)
+    reshard, highest, neg_lowest = decision.tolist()
+    if neg_lowest > 1:
+        raise ValueError(f'Invalid training step in rank checkpoints in {directory}')
+    if reshard:
+        return True
+    if highest != -neg_lowest:
+        raise ValueError(f'Inconsistent training steps in rank checkpoints in {directory}')
+    return False
+
+
 def _initialization_digest(
     tensor: torch.Tensor, buffers: List[torch.Tensor],
 ) -> str:
@@ -399,26 +435,35 @@ class Trainer:
         model_only: bool = False,
         checkpointer: Optional[Checkpointer] = None,
         collect_only: bool = False,
+        preloaded: Optional[Dict[Path, Dict[str, Any]]] = None,
     ):
         """
         Combine the per-rank checkpoint files into one state dict.
 
         With `collect_only=True` the model and optimizer state dicts are kept as per-rank
         lists for `nnscaler.load_from_rank_state_dicts` (`save_type` 'reshard'); only the
-        non-tensor entries are combined.
+        non-tensor entries are combined. `preloaded` can supply the original per-rank
+        state already read while deciding whether the layout can be loaded directly.
         """
         checkpointer = checkpointer or Checkpointer()
         state_dicts = []
         for f in checkpoint_files:
-            state_dict = checkpointer.load(f)
+            if preloaded and f in preloaded:
+                state_dict = preloaded[f].copy() if model_only else preloaded[f]
+            else:
+                state_dict = checkpointer.load(f)
             if model_only:
                 # we pop optimizer state to save cpu memory
                 state_dict.pop('optimizer', None)
+            if _rank_file_step(state_dict) == -2:
+                raise ValueError(f'Invalid training step in rank checkpoint {f}')
             state_dicts.append(state_dict)
         for i in range(1, len(state_dicts)):
             # NOTE: train_args can be different in different ranks
             # for example, profiling related args can be different,
             # so we don't want to enforce them to be the same across ranks.
+            if _rank_file_step(state_dicts[i]) != _rank_file_step(state_dicts[0]):
+                raise ValueError(f'Inconsistent training steps in {checkpoint_files[0]} and {checkpoint_files[i]}')
             if state_dicts[i]['train_args']['model'] != state_dicts[0]['train_args']['model']:
                 raise ValueError(f"model config in {checkpoint_files[i]} is different from {checkpoint_files[0]}")
             if state_dicts[i].get('lr_scheduler', None) != state_dicts[0].get('lr_scheduler', None):
@@ -645,11 +690,11 @@ class Trainer:
         else:
             ckpt_files = self.checkpointer.list_checkpoints(resume_from)
             rank_ckpt_files = {int(f.stem): f for f in ckpt_files if f.stem.isdigit()}
-            if set(rank_ckpt_files.keys()) != set(range(len(rank_ckpt_files))):
+            if not rank_ckpt_files or set(rank_ckpt_files) != set(range(len(rank_ckpt_files))):
                 raise ValueError(f"Checkpoint files in {resume_from} are not complete: {rank_ckpt_files.keys()}")
             with_merged = self.train_args.checkpoint.resume_from.with_merged
 
-            def load_merged_rank_files():
+            def load_merged_rank_files(preloaded=None):
                 # merge the checkpoint files from all ranks and broadcast to all ranks
                 torch.distributed.barrier()
                 # normally each node's local rank 0 reads and merges the checkpoint files.
@@ -657,10 +702,14 @@ class Trainer:
                 # then broadcasts the merged state dict to the local rank 0 of every node.
                 if self.rank == 0 or (not slow_fs and self.local_rank == 0):
                     logger.info(f"Merging checkpoint files from {resume_from}")
-                    state_dict = self._merge_checkpoint(list(rank_ckpt_files.values()), checkpointer=self.checkpointer)
+                    state_dict = self._merge_checkpoint(
+                        list(rank_ckpt_files.values()), checkpointer=self.checkpointer, preloaded=preloaded)
                 else:
                     state_dict = None
 
+                # Release the source shard before receiving the merged model.
+                if preloaded:
+                    preloaded.clear()
                 return _broadcast_before_trimmed_broadcast(state_dict, True)
 
             if with_merged:
@@ -670,32 +719,43 @@ class Trainer:
             else:
                 # each rank loads its own file; fall back to assembling its shard from all files
                 # when the files no longer match this run's layout
-                state_dict = None
+                local_state = aligned = None
                 if len(rank_ckpt_files) != self.world_size:
                     logger.warning(f"World size changed from {len(rank_ckpt_files)} to {self.world_size}.")
                 else:
                     # `_align_rank_file` checks everything that makes the file loadable (parallel
                     # layout, ZeRO buckets, parameter order); other compute_config changes are fine.
-                    state_dict = self.checkpointer.load_for_rank(resume_from, self.rank)
-                    state_dict['model'] = self._align_rank_file(state_dict['model'], state_dict.get('optimizer'))
-                    if state_dict['model'] is None:
-                        state_dict = None
+                    # Keep the unmodified source layout until every rank agrees. Even
+                    # if this rank aligns, a peer can still require reassembly.
+                    local_state = self.checkpointer.load_for_rank(resume_from, self.rank)
+                    aligned = self._align_rank_file(local_state['model'], local_state.get('optimizer'))
                 # A layout change may affect only some ranks (e.g. one pipeline stage), but the
                 # sharded loaders synchronize all ranks, so every rank must take the same path.
-                reshard = [None] * self.world_size
-                torch.distributed.all_gather_object(reshard, state_dict is None)
-                if any(reshard):
-                    state_dict = None
-                if state_dict is None:
+                reshard = aligned is None
+                if self.world_size > 1:
+                    reshard = _rank_files_need_reshard(local_state, resume_from, layout_changed=reshard)
+                elif _rank_file_step(local_state) == -2:
+                    raise ValueError(f'Invalid training step in rank checkpoint in {resume_from}')
+                if not reshard:
+                    state_dict = local_state
+                    state_dict['model'] = aligned
+                else:
                     load_from_merged = True
+                    preloaded = {rank_ckpt_files[self.rank]: local_state} if local_state is not None else None
+                    local_state = aligned = None
                     if with_merged is None and not save_memory:
                         # Give hooks the complete source optimizer before adapting it.
                         # A reset hook can discard an incompatible optimizer altogether.
-                        state_dict = load_merged_rank_files()
+                        state_dict = load_merged_rank_files(preloaded)
                     else:
                         logger.info(f"Loading from all rank files in {resume_from}; each rank assembles its own shard.")
                         state_dict = self._merge_checkpoint(
-                            list(rank_ckpt_files.values()), checkpointer=self.checkpointer, collect_only=True)
+                            list(rank_ckpt_files.values()), checkpointer=self.checkpointer, collect_only=True,
+                            preloaded=preloaded,
+                        )
+                    del preloaded
+                # Hooks may replace the installed state and release large storages.
+                del local_state, aligned
 
         if trimmed_broadcast_required:
             logger.info("Broadcasting trimmed checkpoint to all ranks.")
