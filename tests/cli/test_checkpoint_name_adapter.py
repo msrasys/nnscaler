@@ -18,11 +18,11 @@ from ..parallel_module.common import assert_equal
 
 
 class RetracedModel(nn.Module):
-    def __init__(self, extra_op=False):
+    def __init__(self, extra_op=False, bias=True):
         super().__init__()
         self.extra_op = extra_op
-        self.fc1 = nn.Linear(4, 4)
-        self.fc2 = nn.Linear(4, 4)
+        self.fc1 = nn.Linear(4, 4, bias=bias)
+        self.fc2 = nn.Linear(4, 4, bias=bias)
         self.scale = nn.Parameter(torch.tensor(1.0))
         self.register_buffer('offset', torch.ones(4))
         self.register_buffer('scalar_offset', torch.tensor(0.5))
@@ -49,6 +49,7 @@ def capture_resume_state(trainer, checkpoint):
     trainer.resumed_model_state = copy.deepcopy(trainer.model.state_dict())
     trainer.resumed_optimizer_state = copy.deepcopy(trainer.optimizer.state_dict())
     trainer.resumed_train_steps = trainer.train_status.finished_train_steps
+    trainer.resumed_save_type = checkpoint['train_args']['checkpoint']['save_type']
 
 
 def _assert_model_state_equal(expected, actual):
@@ -70,16 +71,21 @@ def _assert_optimizer_state_equal(expected, actual):
     assert_equal(expected['param_groups'], actual['param_groups'])
 
 
-def _train(savedir, plan_ngpus, use_zero, save_type, instance_name, max_steps, *, extra_op=False, resume_from=None):
+def _train(
+    savedir, plan_ngpus, use_zero, save_type, instance_name, max_steps, *,
+    extra_op=False, bias=True, resume_from=None, with_merged=False, save_memory=True,
+    policy='tests.cli.test_checkpoint_name_adapter.stable_tp',
+):
     argv = [
         '--model.type', 'tests.cli.test_checkpoint_name_adapter.RetracedModel',
         '--model.args.extra_op', str(extra_op).lower(),
+        '--model.args.bias', str(bias).lower(),
         '--dataset.type', 'tests.cli.common.SimpleDataset',
         '--dataset.train_args.dim', '4',
         '--dataset.train_args.size', '16',
         '--optimizer.type', 'torch.optim.Adam',
         '--optimizer.args.lr', '0.01',
-        '--pas_policy', 'tests.cli.test_checkpoint_name_adapter.stable_tp',
+        '--pas_policy', policy,
         '--compute_config.plan_ngpus', str(plan_ngpus),
         '--compute_config.runtime_ngpus', '2',
         '--compute_config.use_zero', str(use_zero),
@@ -98,8 +104,10 @@ def _train(savedir, plan_ngpus, use_zero, save_type, instance_name, max_steps, *
     if resume_from is not None:
         argv.extend([
             '--checkpoint.resume_from.checkpoint', str(resume_from),
-            '--checkpoint.resume_from.with_merged', 'false',
+            '--checkpoint.resume_from.save_memory', str(save_memory).lower(),
         ])
+        if with_merged is not None:
+            argv.extend(['--checkpoint.resume_from.with_merged', str(with_merged).lower()])
     trainer = Trainer(argv)
     trainer.run()
     return trainer
@@ -217,3 +225,44 @@ def _scalar_checkpoint_worker(savedir, save_type):
 @pytest.mark.parametrize('save_type', ['sharded', 'deduped'])
 def test_load_and_merge_scalar_checkpoint(tmp_path, save_type):
     launch_torchrun(2, _scalar_checkpoint_worker, str(tmp_path), save_type)
+
+
+def _resume_changed_layout(savedir, save_type):
+    root = Path(savedir)
+    source = _train(root, 2, 0, save_type, 'source', 1, bias=False)
+    rank_dir = root / 'source' / 'last'
+    merged_file = root / 'merged.ckpt'
+    if source.rank == 0:
+        Trainer.merge_checkpoint(source.checkpointer.list_checkpoints(rank_dir), merged_file)
+    torch.distributed.barrier()
+    # Change the partitioned dimension of both linear layers. All resume
+    # paths must give the same result before and after the next Adam step.
+    reference = None
+    for name, with_merged, save_memory in (
+        ('from_file', None, True),
+        ('merged', True, False),
+        ('auto_local', None, True),
+        ('auto_full', None, False),
+        ('explicit_reshard', False, True),
+    ):
+        resumed = _train(
+            root, 2, 0, save_type, name, 2, bias=False, resume_from=merged_file if name == 'from_file' else rank_dir,
+            with_merged=with_merged, save_memory=save_memory, policy='tests.cli.common.row_tp_policy',
+        )
+        assert resumed.resumed_train_steps == 1
+        assert resumed.train_status.finished_train_steps == 2
+        assert resumed.resumed_save_type == ('reshard' if with_merged is False else 'merged')
+        if reference is None:
+            reference = resumed
+        else:
+            _assert_model_state_equal(reference.resumed_model_state, resumed.resumed_model_state)
+            _assert_optimizer_state_equal(reference.resumed_optimizer_state, resumed.resumed_optimizer_state)
+            _assert_model_state_equal(reference.model.state_dict(), resumed.model.state_dict())
+            _assert_optimizer_state_equal(reference.optimizer.state_dict(), resumed.optimizer.state_dict())
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason='lack of gpu devices')
+@pytest.mark.parametrize('save_type', ['sharded', 'deduped'])
+def test_resume_changed_layout(tmp_path, save_type):
+    launch_torchrun(2, _resume_changed_layout, str(tmp_path), save_type)

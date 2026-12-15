@@ -764,6 +764,9 @@ Where `ResumeOptions` and `SerializerOptions` are:
   to use. If `None`, the default serializer will be used.
   - `name` (`str`): The name of the registered serialization runner.
   - `args` (`Dict[str, Any]`): The arguments for the serialization runner.
+    Set `args.mmap_load` to `false` to request eager PyTorch reads with
+    the default runner or a custom runner that accepts this flag.
+    For a hybrid runner, use `args.load_args.mmap_load`.
   You can also pass a string directly (e.g. `serializer: "runner_name"`)
   as a shorthand.
 - `save_type` (`str`): The type of saving checkpoint. It can be
@@ -801,6 +804,11 @@ Where `ResumeOptions` and `SerializerOptions` are:
     can be `last`/`best`/a specific folder/file. We will not resume (nor
     report error) if `checkpoint` is `last` or `best` but the
     corresponding checkpoint does not exist. Default is `'last'`.
+    To select the newest numbered directory explicitly, call
+    `Checkpointer.find_latest_checkpoint(save_dir)`. It compares the epoch
+    and step numerically and returns a path or `None`. With an initialized
+    process group, call it on every rank. Rank zero scans and broadcasts
+    the result. The trainer checks the directory contents on load.
   - `convert_fn` (`Optional[str]`): The full qualified name of the
     function to convert the checkpoint to nnscaler format. It should be
     `Callable[[Dict[str, Any]], Dict[str, Any]]`. Only applied when
