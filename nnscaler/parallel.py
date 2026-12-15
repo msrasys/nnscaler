@@ -737,6 +737,7 @@ def _prepare_and_check_reusable(
         instance_name: Optional[str] = None,
         reuse: ReuseType = ReuseType.MATCH,
         export_rank_files: bool = False,
+        allow_missing_init_weights: bool = False,
     ) -> Tuple[str, bool]:
     """
     Prepare the output directory for code generation, and also check if the existing code is reusable.
@@ -807,7 +808,15 @@ def _prepare_and_check_reusable(
             and all(outdir / _GENCODE_FILE_TEMPLATE.format(rank) in existing_gencode_files for rank in range(count))
             for count in valid_counts
         )
+        # A staged FILE package may omit initial parameters on checkpoint restore.
+        # Keep the stricter trace_meta_files for graph reuse and regeneration.
         expected_output_files = list(trace_meta_files)
+        first_shard = outdir / FxModuleParser.ATTR_CONTENT_FILE_0
+        trimmed = compute_config.param_init_strategy == ParamInitStrategy.FILE and not first_shard.exists()
+        if allow_missing_init_weights and trimmed:
+            # A missing first file in an otherwise populated package is not a trim.
+            if not any(outdir.glob(f'{FxModuleParser.ATTR_CONTENT_FILE_STEM}.[0-9]*')):
+                expected_output_files.remove(first_shard)
         expected_output_files.append(config_file)
         expected_output_files.append(outdir / _GRAPH_DUMP_FILE)
         expected_output_files.append(outdir / _FORWARD_ARGS_DUMP_FILE)
@@ -839,10 +848,10 @@ def _prepare_and_check_reusable(
             new_attr_map_file = outdir / ParallelModule.ATTR_META_MERGED_FILE
             return (
                     len(existing_attr_map_files) == 1
-                    and new_attr_map_file.exists()
+                    and new_attr_map_file.is_file()
                 ) or (
                     len(existing_attr_map_files) == len(deprecated_attr_map_files)
-                    and all(f.exists() for f in deprecated_attr_map_files)
+                    and all(f.is_file() for f in deprecated_attr_map_files)
                 )
 
         existing_output_files = [
@@ -859,12 +868,13 @@ def _prepare_and_check_reusable(
         if existing_output_files:
             if is_config_match \
                 and is_gencode_complete \
-                and all([output_file.exists() for output_file in expected_output_files]) \
+                and all(output_file.is_file() for output_file in expected_output_files) \
                 and len(existing_output_files) == len(expected_output_files) + len(existing_gencode_files) \
                 and _has_attr_map_file():
                 reusable = True  # everything is matched.
             elif is_config_match \
-                and all(f.suffix != '.py'  for f in existing_output_files):
+                and not (trimmed and existing_attr_map_files) \
+                and all(f.suffix != '.py' for f in existing_output_files):
                 # No python source code is generated.
                 # which means its last generation failed.
                 # in this case, we can reuse the same directory safely.
@@ -1451,6 +1461,7 @@ def parallelize(
     autoset_requires_grad: bool = True,
     max_workers: int = 1,
     export_rank_files: bool = False,
+    allow_missing_init_weights: bool = False,
 ) -> Union[None, ParallelModule, Type[ParallelModule]]:
     """
     Convert a torch.nn.Module object or class to ParallelModule object or class.
@@ -1542,6 +1553,10 @@ def parallelize(
             If true, we will automatically set requires_grad according to compute_config and tensor dtypes.
             Note set requires_grad to True for end2end module is not useful,
             and this argument is mainly for non-end2end module.
+        allow_missing_init_weights (bool): allow reuse of a FILE package without
+            fullmodel.pt.<n> shards when restoring all persistent state from a checkpoint.
+            Construct the returned class with init_params=False, or pass init_module_params=False
+            for a module instance. Non-persistent buffers still require npbuffer.pt.
         export_rank_files (bool): write a gencode<N>.py path for every runtime rank,
             including when multiple scale units share the same source.
         max_workers (int): the maximum number of worker processes to use for code generation.
@@ -1614,6 +1629,9 @@ def parallelize(
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
             outdir, reusable = _prepare_and_check_reusable(
                 gen_savedir, module_class, compute_config, instance_name, reuse, export_rank_files,
+                allow_missing_init_weights=(
+                    allow_missing_init_weights and load_module and (is_module_class or not init_module_params)
+                ),
             )
             if not reusable:
                 config_file = outdir / ParallelModule.COMPUTE_CONFIG_FILE

@@ -262,8 +262,10 @@ class Trainer:
         # When resuming from checkpoint, skip loading the full init weights
         # (fullmodel.pt) since they will be overridden by the checkpoint.
         # Non-persistent buffers are restored using the configured initialization strategy.
-        is_resuming = self.train_args.checkpoint.get_resume_checkpoint() is not None
-        init_params = not is_resuming
+        # Resolve last/best once. If it disappears during construction, loading
+        # must fail rather than continuing with uninitialized parameters.
+        self._resume_checkpoint = None if compile_only else self.train_args.checkpoint.get_resume_checkpoint()
+        init_params = self._resume_checkpoint is None
 
         check_init = self.train_args.debug.param_init_check and not compile_only
         pmodel = parallelize_model(
@@ -546,7 +548,10 @@ class Trainer:
             logger.setup(config)
 
     def _load_checkpoint(self):
-        resume_from = self.train_args.checkpoint.get_resume_checkpoint()
+        if hasattr(self, '_resume_checkpoint'):
+            resume_from = self._resume_checkpoint
+        else:
+            resume_from = self.train_args.checkpoint.get_resume_checkpoint()
         if not resume_from:
             return
         logger.info(f"Resuming from {resume_from}")
@@ -644,7 +649,7 @@ class Trainer:
         else:
             ckpt_files = self.checkpointer.list_checkpoints(resume_from)
             rank_ckpt_files = {int(f.stem): f for f in ckpt_files if f.stem.isdigit()}
-            if set(rank_ckpt_files.keys()) != set(range(len(rank_ckpt_files))):
+            if not rank_ckpt_files or set(rank_ckpt_files) != set(range(len(rank_ckpt_files))):
                 raise ValueError(f"Checkpoint files in {resume_from} are not complete: {rank_ckpt_files.keys()}")
             if self.train_args.checkpoint.resume_from.with_merged:
                 # merge the checkpoint files from all ranks and broadcast to all ranks
