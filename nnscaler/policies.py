@@ -585,11 +585,13 @@ def apply_module_recompute(
 ) -> ModuleRecomputeResult:
     """Recompute each consecutive invocation of the requested module types.
 
-    Operators are grouped by their containing module type, FQN and traced
-    invocation ID. Legacy traces without call IDs use contiguous FQN groups;
-    retrace them to distinguish adjacent calls to the same module. A
-    non-matching or hooked operator terminates the current group, so a group
-    never spans unrelated work or an operator that cannot be replayed.
+    The outermost matching module in the trace determines the group,
+    independent of the order of ``module_types``. Group boundaries follow
+    the module FQN and traced invocation ID. Legacy traces without call IDs
+    use contiguous FQN groups. Retrace them to distinguish adjacent calls
+    to the same module. A non-matching or hooked operator terminates the
+    current group, so a group never spans unrelated work or an operator
+    that cannot be replayed.
 
     This function must be called before graph partition or replication.
     ``IRGraph.recompute`` may trim operators that do not participate in a
@@ -619,8 +621,8 @@ def apply_module_recompute(
         matched_type = next(
             (
                 module_type
-                for module_type in module_types
-                if module_type in node.module_class_chain
+                for module_type in node.module_class_chain
+                if module_type in module_types
             ),
             None,
         )

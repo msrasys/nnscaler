@@ -61,6 +61,44 @@ def test_apply_module_recompute_separates_adjacent_reused_module_calls(tmp_path,
     assert result.applied_group_count == 2
 
 
+class InnerRecomputeModule(nn.Module):
+    def forward(self, x):
+        return x.cos()
+
+
+class OuterRecomputeBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.inner = InnerRecomputeModule()
+
+    def forward(self, x):
+        return self.inner(x.sin()).tanh()
+
+
+@replace_all_device_with('cpu')
+@pytest.mark.parametrize('inner_first', [True, False])
+def test_apply_module_recompute_keeps_nested_matches_in_outer_call(tmp_path, inner_first):
+    from nnscaler.graph.parser.converter import to_fx_graph, to_ir_graph
+    from nnscaler.policies import apply_module_recompute, group_nodes_by_modules
+
+    model = ReusedRecomputeModel()
+    model.block = OuterRecomputeBlock()
+    inputs = {'x': torch.randn(2, 4, requires_grad=True)}
+    traced = to_fx_graph(model, inputs)
+    graph = to_ir_graph(traced, inputs, attr_savedir=tmp_path, constant_folding=False)
+    graph.backward(graph.output(0))
+    types = [InnerRecomputeModule, OuterRecomputeBlock]
+    if not inner_first:
+        types.reverse()
+    expected = group_nodes_by_modules(graph, types)
+    result = apply_module_recompute(graph, types)
+
+    assert [len(group) for group in expected] == [3, 3]
+    assert result.planned_groups == tuple(tuple(group) for group in expected)
+    assert result.applied_group_count == 2
+    assert result.applied_op_count == 6
+
+
 class HookRecomputeBlock(nn.Module):
     def forward(self, x):
         return x.sin().cos().tanh().sin().cos()
