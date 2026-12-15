@@ -7,6 +7,7 @@ from functools import partial
 from types import SimpleNamespace
 
 import dill
+import pytest
 import torch
 
 from nnscaler import register_op
@@ -44,8 +45,15 @@ class _FactoryGraph:
         return self._nodes
 
 
-def test_cached_registered_factories_load_in_fresh_process(tmp_path):
+@pytest.mark.parametrize('inherited_apply', [False, True])
+def test_cached_registered_factories_load_in_fresh_process(tmp_path, monkeypatch, inherited_apply):
     signatures = [f'{__name__}._neg', f'{__name__}._AutogradNeg.apply']
+    if inherited_apply:
+        # After tracing, apply can be the inherited C++ class method.
+        # Exercise that binding without patching torch.autograd.Function globally.
+        apply = super(torch.autograd.Function, _AutogradNeg).apply
+        assert apply.__self__ is _AutogradNeg
+        monkeypatch.setitem(CustomizedOps.kOpRuntime, signatures[1], apply)
     originals = [CustomizedOps.kOpMap[s] for s in signatures]
     restored = [dill.loads(dill.dumps(f)) for f in originals]
     assert all(a is not b for a, b in zip(originals, restored))

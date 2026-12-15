@@ -35,7 +35,9 @@ def _importable_module(obj: Any) -> Optional[str]:
 def _registered_op_module(runtime_fn: Any) -> Optional[str]:
     # Function.apply is inherited from torch.autograd.Function: import the
     # registered subclass's module, not torch.autograd.function.
-    if isinstance(runtime_fn, types.MethodType) and isinstance(runtime_fn.__self__, type):
+    # Depending on the PyTorch version and trace history, apply may be
+    # a Python class method or a bound built-in method of the same subclass.
+    if isinstance(runtime_fn, (types.MethodType, types.BuiltinMethodType)) and isinstance(runtime_fn.__self__, type):
         return _importable_module(runtime_fn.__self__)
     return _importable_module(runtime_fn)
 
