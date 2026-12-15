@@ -27,6 +27,11 @@ class DTypeInfo:
         torch.uint8: 1,
         torch.bool: 1,
     }
+    # FP8 can occur at graph boundaries. Count its storage without adding
+    # promotion rules or requiring a PyTorch build with every FP8 variant.
+    for _name in ('float8_e4m3fn', 'float8_e5m2', 'float8_e4m3fnuz', 'float8_e5m2fnuz'):
+        if hasattr(torch, _name):
+            bytes[getattr(torch, _name)] = 1
 
     priority = [
         torch.float64, torch.float32, torch.bfloat16, torch.float16,
