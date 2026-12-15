@@ -1,18 +1,26 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+from __future__ import annotations
+
 from typing import Any, Callable, Protocol, Type
 from pathlib import Path
+import json
+import math
+import re
 import shutil
 import time
 import logging
 
 import torch
 
+from nnscaler.runtime.checkpoint import LazyTensor
 from nnscaler.runtime.serialization import load, save, torch_load, torch_save
+from nnscaler.utils import transform_recursively
 
 
 logger = logging.getLogger(__name__)
+DEFAULT_MAX_SHARD_SIZE = '4GB'
 
 
 class _LoadProc(Protocol):
@@ -136,6 +144,235 @@ def _torch_save(obj: Any, f: str | Path) -> None:
     torch_save(obj, f)
 
 
+class IndexCheckpointFormat:
+    """
+    Sharded JSON index format (`*.<registered_suffix>.index`) wrapping any registered checkpoint format.
+    The index file lists per-section shard files (`{stem}.{section}.{i:05d}{inner_suffix}`) stored
+    alongside it and dynamically resolves the shard format's load/save handlers from `Checkpointer`.
+
+    Example layout for `merged.ckpt.index`:
+        merged.ckpt.index
+        merged.model.00000.ckpt
+        merged.model.00001.ckpt
+        merged.optimizer.00000.ckpt
+        merged.optimizer.00001.ckpt
+        merged.metadata.00000.ckpt
+
+    Example JSON content of `merged.ckpt.index`:
+        {
+          "model": [
+            "merged.model.00000.ckpt",
+            "merged.model.00001.ckpt"
+          ],
+          "optimizer": [
+            "merged.optimizer.00000.ckpt",
+            "merged.optimizer.00001.ckpt"
+          ],
+          "metadata": [
+            "merged.metadata.00000.ckpt"
+          ]
+        }
+    """
+    suffix: str = '.index'
+    _SIZE_UNITS: dict[str, int] = {
+        '': 1 << 20,
+        'm': 1 << 20, 'mb': 1 << 20, 'mib': 1 << 20,
+        'g': 1 << 30, 'gb': 1 << 30, 'gib': 1 << 30,
+    }
+
+    @classmethod
+    def parse_size(cls, spec: int | float | str) -> int:
+        """
+        Parse a shard size specification into bytes.
+        Numeric values and unitless strings default to MB; supported units are MB/MiB/M and GB/GiB/G.
+        """
+        if isinstance(spec, (int, float)) and not isinstance(spec, bool):
+            size = int(spec * (1 << 20))
+        else:
+            if not isinstance(spec, str):
+                raise TypeError(f"Invalid size specification: {spec!r}")
+            match = re.fullmatch(r'(\d+(?:\.\d+)?)\s*([a-zA-Z]*)', spec.strip())
+            if not match:
+                raise ValueError(f"Invalid size specification: {spec!r}")
+            num, unit = float(match.group(1)), match.group(2).lower()
+            if unit not in cls._SIZE_UNITS:
+                raise ValueError(f"Unknown size unit in {spec!r}")
+            size = int(num * cls._SIZE_UNITS[unit])
+
+        if size <= 0:
+            raise ValueError(f"Size must be positive, got {spec!r}")
+        return size
+
+    @classmethod
+    def resolve_part_handlers(cls, path: Path) -> tuple[_LoadProc, _SaveProc]:
+        if path.suffix != cls.suffix:
+            raise ValueError(f"Expected {cls.suffix} suffix: {path}")
+        inner = path.with_suffix('').suffix
+        if inner not in Checkpointer.SUFFIX_MAP or inner == cls.suffix:
+            raise ValueError(f"Expected a registered shard suffix before {cls.suffix}: {path}")
+        return Checkpointer.SUFFIX_HANDLERS.get(inner, (_torch_load, _torch_save))
+
+    @classmethod
+    def tensor_bytes(cls, value: Any) -> int:
+        if isinstance(value, (torch.Tensor, LazyTensor)):
+            return math.prod(value.shape) * value.dtype.itemsize
+        if isinstance(value, dict):
+            return sum(cls.tensor_bytes(v) for v in value.values())
+        if isinstance(value, (tuple, list)):
+            return sum(cls.tensor_bytes(v) for v in value)
+        return 0
+
+    @staticmethod
+    def _materialize(value: Any) -> Any:
+        cache: dict[int, torch.Tensor] = {}
+
+        def _to_tensor(v: Any) -> torch.Tensor:
+            vid = id(v)
+            if vid in cache:
+                return cache[vid]
+            if isinstance(v, LazyTensor):
+                t = v.materialize()
+            elif v.is_contiguous() and v.untyped_storage().nbytes() > v.numel() * v.element_size():
+                # Avoid serializing an entire reducer bucket backing a small tensor view.
+                t = v.clone()
+            else:
+                t = v.contiguous()
+            cache[vid] = t
+            return t
+
+        return transform_recursively(value, _to_tensor, (torch.Tensor, LazyTensor))
+
+    @classmethod
+    def _split_dict(cls, data: dict, max_shard_size: int) -> list[tuple[dict, int]]:
+        """
+        Split a dict into shards under `max_shard_size` by top-level keys.
+        Nested structures (e.g., per-parameter optimizer state dicts) are kept intact
+        with their tensor bytes summed recursively; top-level keys aliasing the same
+        object are grouped into the same shard.
+        """
+        groups: list[tuple[list[Any], int]] = []
+        by_value_id: dict[int, int] = {}
+        for key, value in data.items():
+            vid = id(value)
+            if vid in by_value_id:
+                groups[by_value_id[vid]][0].append(key)
+                continue
+            by_value_id[vid] = len(groups)
+            groups.append(([key], cls.tensor_bytes(value)))
+
+        shards: list[tuple[dict, int]] = []
+        part: dict = {}
+        size = 0
+        for keys, nbytes in groups:
+            if size and size + nbytes > max_shard_size:
+                shards.append((part, size))
+                part = {}
+                size = 0
+            for key in keys:
+                part[key] = data[key]
+            size += nbytes
+        if part:
+            shards.append((part, size))
+        return shards
+
+    @classmethod
+    def plan_shards(
+        cls, obj: dict, path: Path, max_shard_size: int,
+    ) -> tuple[dict[str, list[str]], list[tuple[Path, dict, int]]]:
+        """Plan index JSON metadata and per-shard `(file_path, shard_dict, est_bytes)` tasks."""
+        if max_shard_size <= 0:
+            raise ValueError("max_shard_size must be positive")
+        if not isinstance(obj, dict):
+            raise TypeError("An indexed checkpoint must be a dictionary")
+
+        inner_path = path.with_suffix('')
+        stem, inner_suffix = inner_path.stem, inner_path.suffix
+        # shard model and optimizer.state.
+        # all other states go into the metadata section.
+        metadata = dict(obj)
+        sections: dict[str, dict] = {}
+        if isinstance(metadata.get('model'), dict):
+            sections['model'] = metadata.pop('model')
+        optimizer = metadata.get('optimizer')
+        if isinstance(optimizer, dict) and isinstance(optimizer.get('state'), dict):
+            metadata['optimizer'] = dict(optimizer)
+            sections['optimizer'] = metadata['optimizer'].pop('state')
+        sections['metadata'] = metadata
+
+        index: dict[str, list[str]] = {}
+        tasks: list[tuple[Path, dict, int]] = []
+        for section, data in sections.items():
+            index[section] = []
+            for i, (part, est_bytes) in enumerate(cls._split_dict(data, max_shard_size)):
+                shard_path = path.with_name(f'{stem}.{section}.{i:05d}{inner_suffix}')
+                index[section].append(shard_path.name)
+                tasks.append((shard_path, part, est_bytes))
+        return index, tasks
+
+    @classmethod
+    def save_shard(cls, part: dict, shard_path: Path, save_func: _SaveProc, max_shard_size: int) -> None:
+        save_func(cls._materialize(part), shard_path)
+        size = shard_path.stat().st_size
+        if size > max_shard_size:
+            logger.warning(
+                "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
+                shard_path, size, max_shard_size,
+            )
+
+    @staticmethod
+    def write_index(path: Path, index: dict[str, list[str]]) -> None:
+        path.write_text(json.dumps(index, indent=2), encoding='utf-8')
+
+        # clear old shard files that are no longer referenced in the index
+        inner = path.with_suffix('')
+        keep = {n for files in index.values() for n in files}
+        for section in ('model', 'optimizer', 'metadata'):
+            for f in path.parent.glob(f'{inner.stem}.{section}.*{inner.suffix}'):
+                if f.name not in keep:
+                    f.unlink(missing_ok=True)
+
+    @classmethod
+    def load(cls, f: str | Path, *, device='cpu') -> dict:
+        path = Path(f)
+        load_part, _ = cls.resolve_part_handlers(path)
+        inner_suffix = path.with_suffix('').suffix
+        index = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(index, dict) or 'metadata' not in index or index.keys() - {'model', 'optimizer', 'metadata'}:
+            raise ValueError(f"Invalid checkpoint index: {path}")
+
+        sections: dict[str, dict] = {}
+        for section, files in index.items():
+            if not isinstance(files, list):
+                raise ValueError(f"Expected a file list for {section} in {path}")
+            result = sections[section] = {}
+            for name in files:
+                # name should be a file in the same directory (no dir part),
+                # and should end with the inner suffix (so we can use the correct `load`)
+                if not isinstance(name, str) or Path(name).name != name or not name.endswith(inner_suffix):
+                    raise ValueError(f"Invalid shard name {name!r} in {path}")
+                part = load_part(path.with_name(name), device=device)
+                if not isinstance(part, dict) or result.keys() & part.keys():
+                    raise ValueError(f"Invalid or duplicate {section} entries in {name}")
+                result.update(part)
+
+        state = sections['metadata']
+        if 'model' in sections:
+            state['model'] = sections['model']
+        if 'optimizer' in sections:
+            state['optimizer']['state'] = sections['optimizer']
+        return state
+
+    @classmethod
+    def save(cls, obj: Any, f: str | Path, *, max_shard_size: int | float | str = DEFAULT_MAX_SHARD_SIZE) -> None:
+        path = Path(f)
+        _, save_part = cls.resolve_part_handlers(path)
+        limit = cls.parse_size(max_shard_size)
+        index, tasks = cls.plan_shards(obj, path, limit)
+        for shard_path, part, _ in tasks:
+            cls.save_shard(part, shard_path, save_part, limit)
+        cls.write_index(path, index)
+
+
 class Checkpointer:
     # the format of the checkpoint file
     # keys: epoch, step, rank
@@ -156,6 +393,7 @@ class Checkpointer:
     # will use torch.load and torch.save for other suffixes
     SUFFIX_HANDLERS: dict[str, tuple[_LoadProc, _SaveProc]] = {
         '.safetensors': (load, save),
+        IndexCheckpointFormat.suffix: (IndexCheckpointFormat.load, IndexCheckpointFormat.save),
     }
     REGISTERED_RUNNERS: dict[str, Type[SerializationRunner]] = {
         '': _DefaultSerializationRunner,

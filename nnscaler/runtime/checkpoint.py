@@ -230,6 +230,9 @@ class LazyTensor(Protocol):
     def slice_tensor(self, slicers: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         """`full[slicers]`, or `full[slicers].reshape(-1)[flat[0]:flat[1]]` when `flat` is given."""
 
+    def materialize(self) -> torch.Tensor:
+        """Assemble and return the full tensor."""
+
     def __getitem__(self, slicers: Tuple[slice, ...]) -> torch.Tensor: ...
 
 
@@ -259,6 +262,9 @@ class _LazyRegion:
 
     def slice_tensor(self, slicers: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         return self.read_region(slicers, flat)
+
+    def materialize(self) -> torch.Tensor:
+        return self.slice_tensor(tuple(slice(0, n) for n in self.shape))
 
     def __getitem__(self, slicers: Tuple[slice, ...]) -> torch.Tensor:
         return self.slice_tensor(slicers)
@@ -376,6 +382,17 @@ class _ModuleStateReader:
 
     def has_optimizer(self, name: str) -> bool:
         return bool(self._optimizer_sources(name))
+
+    def lazy_merge(self):
+        """Match the local merge's parameter IDs without assembling any tensor payloads."""
+        model = {
+            name: self.read_model(name) for name in self.entries if name in self.model_names
+        }
+        if self.optimizer_states is None:
+            return model, None
+        names = ParallelModule.get_origin_parameter_names([e.param_area_map for e in self.extra_states])
+        states = {i: self.read_optimizer(name) for i, name in enumerate(names) if self.has_optimizer(name)}
+        return model, {'state': states}
 
     def read_optimizer(self, name: str) -> Dict[str, Any]:
         sources = self._optimizer_sources(name)

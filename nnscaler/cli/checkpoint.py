@@ -2,26 +2,35 @@
 #  Licensed under the MIT License.
 
 """
-This script provides functionality to convert a merged checkpoint or directory containing per-rank checkpoints into sharded checkpoints
-suitable for distributed training with multiple GPUs.
-Run this script with:
+This script provides command-line utilities for checkpoint operations:
+1. Merge per-rank checkpoints into a single file or sharded `.index` checkpoint
+   (supports single process, explicit `--num-workers`/`--worker-id`, or `torchrun`):
+    python -m nnscaler.cli.checkpoint merge <source_dir> <output.ckpt.index> [--model-only] [--max-shard-size 4GB]
+    python -m nnscaler.cli.checkpoint merge <source_dir> <output.ckpt.index> --num-workers 4 --worker-id 0
+    torchrun --nproc_per_node=4 -m nnscaler.cli.checkpoint merge <source_dir> <output.ckpt.index>
+2. Distribute a merged checkpoint or directory containing per-rank checkpoints into sharded per-rank checkpoints:
     python -m nnscaler.cli.checkpoint distribute <from> <to> -f <trainer args yml> <optional other trainer args>
-where <from> is the path to the merged checkpoint file or directory containing per-rank checkpoints,
-and <to> is the directory to save the sharded checkpoints.
 
 This script only for command line.
 """
 
+from __future__ import annotations
+
+import argparse
+import heapq
 import logging
 import os
 import sys
 from pathlib import Path
 
+import torch
 import torch.distributed
 
 import nnscaler
 from nnscaler.cli.trainer import Trainer, TrainerArgs
-from nnscaler.parallel import _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
+from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat
+from nnscaler.parallel import _merge_state_dicts, _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
+from nnscaler.runtime.io import MappedTensorDeallocator
 
 
 logger = logging.getLogger(__name__)
@@ -148,11 +157,136 @@ def _distribute_checkpoint(train_args: TrainerArgs, from_: str, to_: str):
     checkpointer.flush()
 
 
+def _list_rank_files(source: Path, checkpointer: Checkpointer) -> list[Path]:
+    ckpt_files = checkpointer.list_checkpoints(source)
+    rank_files = {int(f.stem): f for f in ckpt_files if f.stem.isdigit()}
+    if not rank_files or set(rank_files.keys()) != set(range(len(rank_files))):
+        raise ValueError(f"Checkpoint files in {source} are not complete: {rank_files.keys()}")
+    return [rank_files[r] for r in range(len(rank_files))]
+
+
+def _assign_shards(tasks: list[tuple[Path, dict, int]], world_size: int) -> list[list[int]]:
+    # Assign largest shards first using a (assigned_bytes, rank) min-heap.
+    # Ties break by rank id so every worker computes the exact same schedule.
+    loads = [(0, rank) for rank in range(world_size)]
+    assignments: list[list[int]] = [[] for _ in range(world_size)]
+    for i in sorted(range(len(tasks)), key=lambda idx: tasks[idx][2], reverse=True):
+        used, rank = loads[0]
+        assignments[rank].append(i)
+        heapq.heapreplace(loads, (used + tasks[i][2], rank))
+    return assignments
+
+
+def _evict_tensors(deallocator: MappedTensorDeallocator, obj) -> None:
+    if isinstance(obj, torch.Tensor):
+        deallocator.evict(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _evict_tensors(deallocator, v)
+    elif isinstance(obj, (tuple, list)):
+        for v in obj:
+            _evict_tensors(deallocator, v)
+
+
+@torch.no_grad()
+def _merge_to_index(
+    source: Path,
+    output: Path,
+    *,
+    model_only: bool,
+    max_shard_size: int,
+    worker_id: int,
+    num_workers: int,
+) -> None:
+    _, save_part = IndexCheckpointFormat.resolve_part_handlers(output)
+    checkpointer = Checkpointer()
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    files = _list_rank_files(source, checkpointer)
+    state = Trainer._merge_checkpoint(
+        files, model_only=model_only, checkpointer=checkpointer, collect_only=True,
+    )
+    raw_inputs = (state['model'], state.get('optimizer'))
+    deallocator = MappedTensorDeallocator()
+    deallocator.register(raw_inputs)
+    state['model'], optimizer = _merge_state_dicts(state['model'], state.get('optimizer'), lazy=True)
+    if not model_only:
+        state['optimizer'] = optimizer
+        state['train_args']['checkpoint']['save_type'] = 'merged'
+
+    index, tasks = IndexCheckpointFormat.plan_shards(state, output, max_shard_size)
+    my_indices = _assign_shards(tasks, num_workers)[worker_id] if num_workers > 1 else list(range(len(tasks)))
+    written: list[Path] = []
+    try:
+        for idx in my_indices:
+            shard_path, part, _ = tasks[idx]
+            IndexCheckpointFormat.save_shard(part, shard_path, save_part, max_shard_size)
+            _evict_tensors(deallocator, raw_inputs)
+            written.append(shard_path)
+    except BaseException:
+        for shard_path in written:
+            shard_path.unlink(missing_ok=True)
+        raise
+
+    if worker_id == 0:
+        IndexCheckpointFormat.write_index(output, index)
+
+
+def _merge_checkpoint(argv):
+    parser = argparse.ArgumentParser(
+        description="Merge per-rank checkpoints into a single file or sharded .index checkpoint"
+    )
+    parser.add_argument('source', type=Path, help='Directory containing per-rank checkpoint files')
+    parser.add_argument('output', type=Path, help='Output checkpoint file (use .<suffix>.index for sharded/multi-worker output)')
+    parser.add_argument('--model-only', action='store_true', help='Merge model weights only')
+    parser.add_argument('--max-shard-size', type=str, default='4GB', help='Target shard size (default unit MB, e.g. 256, 512MB, 4GB)')
+    parser.add_argument('--num-workers', type=int, default=None, help='Total number of workers (for standalone multi-process/multi-node merge)')
+    parser.add_argument('--worker-id', type=int, default=None, help='0-based worker index in [0, num-workers)')
+    args = parser.parse_args(argv)
+
+    max_shard_size = IndexCheckpointFormat.parse_size(args.max_shard_size)
+
+    if args.num_workers is not None or args.worker_id is not None:
+        if args.num_workers is None:
+            raise ValueError("--num-workers must be specified when --worker-id is given")
+        if args.num_workers <= 0:
+            raise ValueError("num_workers must be positive")
+        worker_id = 0 if (args.worker_id is None and args.num_workers == 1) else args.worker_id
+        if worker_id is None or not (0 <= worker_id < args.num_workers):
+            raise ValueError(f"--worker-id must be in [0, {args.num_workers}), got {worker_id}")
+        num_workers = args.num_workers
+    elif int(os.environ.get('WORLD_SIZE', 1)) > 1:
+        num_workers = int(os.environ['WORLD_SIZE'])
+        worker_id = int(os.environ['RANK'])
+    else:
+        worker_id, num_workers = 0, 1
+
+    if num_workers > 1 and args.output.suffix != IndexCheckpointFormat.suffix:
+        raise ValueError("Multi-worker merge requires an .index output path (e.g. merged.ckpt.index)")
+
+    if args.output.suffix == IndexCheckpointFormat.suffix:
+        _merge_to_index(
+            args.source,
+            args.output,
+            model_only=args.model_only,
+            max_shard_size=max_shard_size,
+            worker_id=worker_id,
+            num_workers=num_workers,
+        )
+    else:
+        checkpointer = Checkpointer()
+        files = _list_rank_files(args.source, checkpointer)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        Trainer.merge_checkpoint(files, args.output, model_only=args.model_only, checkpointer=checkpointer)
+
+
 if __name__ == '__main__':
     argv = sys.argv[1:]
     if len(argv) == 0:
-        raise ValueError("No command specified. Expected `distribute <from> <to> -f <trainer args yml> <optional other trainer args>`")
-    if argv[0] == 'distribute':
+        raise ValueError("Expected `merge` or `distribute`")
+    if argv[0] == 'merge':
+        _merge_checkpoint(argv[1:])
+    elif argv[0] == 'distribute':
         if len(argv) < 5:
             raise ValueError("Not enough arguments. Expected at least `distribute <from> <to> -f <trainer args yml> <optional other trainer args>`")
         from_ = argv[1]

@@ -1,14 +1,86 @@
+import json
+
 import pytest
 import torch
 from pathlib import Path
 
 from nnscaler.cli.serialization import (
     convert_format, SerializationRunner, register_serialization_runner,
-    Checkpointer
+    Checkpointer, IndexCheckpointFormat, register_format
 )
 from nnscaler.cli.trainer import Trainer
 from tests.launch_torchrun import launch_torchrun
 from tests.parallel_module.common import assert_equal
+
+
+@pytest.mark.parametrize('suffix', ['.ckpt', '.safetensors'])
+def test_index_checkpoint(tmp_path, caplog, suffix):
+    cp = Checkpointer()
+    state = {
+        'model': {'a': torch.randn(3000), 'b': torch.randn(1024)},
+        'optimizer': {
+            'state': {i: {'step': torch.tensor(5), 'exp_avg': torch.randn(1200)} for i in (0, 2)},
+            'param_groups': [{'params': [0, 1, 2]}],
+        },
+        'train_status': {'step': 5},
+    }
+    path = tmp_path / f'merged{suffix}.index'
+    IndexCheckpointFormat.save(state, path, max_shard_size=8192 / (1 << 20))
+    assert 'exceeding max_shard_size=8192' in caplog.text
+    index = json.loads(path.read_text())
+    assert len(index['model']) == len(index['optimizer']) == 2
+    assert all(name.endswith(suffix) for files in index.values() for name in files)
+
+    loaded = cp.load(path)
+    assert_equal(state, loaded)
+
+    # Default Checkpointer().save(..., '*.index') uses default 4GB shard size and cleans up old extra shards
+    cp.save(state, path)
+    assert_equal(loaded, state)
+    new_index = json.loads(path.read_text())
+    assert len(new_index['model']) == len(new_index['optimizer']) == 1
+    assert not (tmp_path / index['model'][1]).exists()
+    assert not (tmp_path / index['optimizer'][1]).exists()
+    (tmp_path / new_index['optimizer'][0]).unlink()
+    with pytest.raises(FileNotFoundError):
+        cp.load(path)
+
+
+def test_index_checkpoint_validation(tmp_path):
+    cp = Checkpointer()
+    state = {'model': {}, 'optimizer': {'state': {}, 'param_groups': []}}
+    for name in ('model.index', 'model.unknown.index', 'model.index.index'):
+        with pytest.raises(ValueError, match='registered shard suffix'):
+            cp.save(state, tmp_path / name)
+    with pytest.raises(ValueError, match=r'Expected \.index suffix'):
+        IndexCheckpointFormat.save(state, tmp_path / 'model.ckpt.foo')
+    with pytest.raises(ValueError):
+        IndexCheckpointFormat.parse_size(0)
+
+
+def test_index_checkpoint_custom_format(tmp_path, monkeypatch):
+    class CustomFormat:
+        name = 'custom'
+        suffix = '.custom'
+
+        @staticmethod
+        def save(obj, f):
+            Path(f).write_text(json.dumps(obj), encoding='utf-8')
+
+        @staticmethod
+        def load(f, *, device='cpu'):
+            return json.loads(Path(f).read_text(encoding='utf-8'))
+
+    for name in ('NAME_MAP', 'SUFFIX_MAP', 'SUFFIX_HANDLERS'):
+        monkeypatch.setattr(Checkpointer, name, getattr(Checkpointer, name).copy())
+    register_format(CustomFormat)
+    cp = Checkpointer()
+    state = {'model': {'weight': [1, 2]}}
+    path = tmp_path / 'merged.custom.index'
+    cp.save(state, path)
+    part = tmp_path / json.loads(path.read_text())['model'][0]
+    assert json.loads(part.read_text()) == state['model']
+    assert cp.load(path) == state
 
 
 def test_runner(tmp_path):
