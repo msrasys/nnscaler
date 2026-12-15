@@ -4,6 +4,7 @@
 """State reconstruction must agree for merged files and direct policy changes."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -122,3 +123,26 @@ def test_zero3_aggregate_size_must_still_cover_parameter(method):
     zero = [({0: (0, 2, 4, (2,))}, {0: ([0, 1], 4)}, 3, None)] * 2
     with pytest.raises(ValueError, match='Invalid ZeRO-3 optimizer state range'):
         _read(method, maps, [_state([1., 2.]), _state([3., 4.])], zero)
+
+
+def test_merge_zero_scratch_preserves_workspace_allocation(monkeypatch):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    maps = [{'p': _meta()}] * 2
+    zero = [({0: (0, 0, 4, (4,))}, {0: ([0, 1], 4)}, 1, None)] * 2
+    states = [_state([1., 2.]), _state([3., 4.])]
+    expected = torch.arange(1., 5.)
+    zeros = Mock(wraps=torch.zeros)
+    monkeypatch.setattr(torch, 'zeros', zeros)
+    normal = _read('merge', maps, states, zero)
+    zeros.assert_not_called()
+    assert torch.equal(normal['exp_avg'], expected)
+
+    class Workspace(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            return func(*args, **(kwargs or {}))
+
+    with Workspace():
+        workspace = _read('merge', maps, states, zero)
+    zeros.assert_called_once_with((4,), dtype=torch.float32, device='cpu')
+    assert torch.equal(workspace['exp_avg'], expected)

@@ -12,6 +12,7 @@ import sys
 import importlib
 import importlib.util
 import multiprocessing
+import threading
 from dataclasses import dataclass, asdict, field, replace
 from contextlib import contextmanager
 import logging
@@ -2765,7 +2766,56 @@ def merge_state_dicts(
     return ret_state_dict, ret_opt_state_dict
 
 
+_merged_load_lock = threading.RLock()
+
+
+def _checkpoint_load_num_threads():
+    """Bound the restore pool by CPU affinity and visible cgroup-v2 quotas."""
+    cpus = (len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity')
+            else os.cpu_count() or 1)
+    root = Path('/sys/fs/cgroup')
+    directories = {root}
+    try:
+        for entry in Path('/proc/self/cgroup').read_text().splitlines():
+            if entry.startswith('0::'):
+                group = root / entry[3:].lstrip('/')
+                directories.update(p for p in (group, *group.parents)
+                                   if p.is_relative_to(root))
+    except OSError:
+        pass
+    # The mount root covers cgroup namespaces; ancestors can impose a tighter
+    # quota than the process's own group. Missing quotas leave affinity intact.
+    for directory in directories:
+        try:
+            quota, period = (directory / 'cpu.max').read_text().split()
+        except OSError:
+            continue
+        if quota != 'max':
+            cpus = min(cpus, max(1, int(quota) // int(period)))
+    local_ranks = max(1, int(os.environ.get('LOCAL_WORLD_SIZE', '1')))
+    return max(1, min(8, cpus // local_ranks))
+
+
+@contextmanager
+def _merged_load_cpu_threads():
+    # torchrun usually sets one CPU thread. Restoration benefits from a small
+    # pool, shared across this node's ranks; training keeps its original pool.
+    # Serialize restores within a process because set_num_threads is global.
+    with _merged_load_lock:
+        requested = _checkpoint_load_num_threads()
+        previous = torch.get_num_threads()
+        changed = requested != previous
+        if changed:
+            torch.set_num_threads(requested)
+        try:
+            yield
+        finally:
+            if changed:
+                torch.set_num_threads(previous)
+
+
 @torch.no_grad()
+@_merged_load_cpu_threads()
 def load_merged_state_dict(
     module: torch.nn.Module,
     module_state_dict: Dict[str, Any],
@@ -3052,6 +3102,45 @@ def _construct_optim_state_zero3(
     return state_dict
 
 
+def _copy_optim_state_slice(destination: torch.Tensor, source: torch.Tensor,
+                           offset: int, val_chunks: int):
+    """Divide a logical flat slice into owned storage without flattening a copy."""
+    count = destination.numel()
+    if count == 0:
+        return
+    if offset == 0 and count == source.numel():
+        destination = destination.view(source.shape)
+    elif source.is_contiguous():
+        source = source.view(-1)[offset:offset + count]
+    else:
+        # Split a strided range into at most two partial edge rows and one
+        # complete middle block. All source slices remain views; recursion is
+        # needed only at the edges, not once for every row of a large tensor.
+        row_size = source.numel() // source.shape[0]
+        row, start = divmod(offset, row_size)
+        copied = 0
+        if start:
+            copied = min(row_size - start, count)
+            _copy_optim_state_slice(destination[:copied], source[row], start, val_chunks)
+            row += 1
+        rows, tail = divmod(count - copied, row_size)
+        if rows:
+            end = copied + rows * row_size
+            _copy_optim_state_slice(destination[copied:end], source[row:row + rows], 0, val_chunks)
+            copied = end
+        if tail:
+            _copy_optim_state_slice(destination[copied:], source[row + rows], 0, val_chunks)
+        return
+
+    # Keep the original division, including /1. A device/dtype conversion must
+    # happen after source arithmetic to preserve its rounding.
+    if (source.device == destination.device
+            and torch.result_type(source, 1.0) == destination.dtype):
+        torch.div(source, val_chunks, out=destination)
+    else:
+        destination.copy_(source / val_chunks)
+
+
 def _construct_optim_state_zero(
         module: ParallelModule,
         orig_param_dict: Mapping[str, Dict[str, Any]],
@@ -3064,86 +3153,91 @@ def _construct_optim_state_zero(
             key: original parameter name
             value: the state dict for each attribute, e.g. 'step', 'exp_avg', 'exp_avg_sq' are keys
     """
-    dist_param_map = module.dist_param_map  # name in parallel module (without tid suffix) -> name in origin module
-    param_area_map = module.fullmap         # str -> AttrMeta
-    def _get_optimizer_state_of_param(param, param_ids, local_names, flat=None):
-        # find the parameter's optimizer state and pick the slices induced by tensor parallelism
-        param_idx = param_ids.index(id(param))
-        local_name = local_names[param_idx]
-        return _extract_new_state(local_name, orig_param_dict, dist_param_map, param_area_map, flat=flat)
-
-    def _orig_name_of_param(param, param_ids, local_names):
-        local_name = local_names[param_ids.index(id(param))]
-        return dist_param_map['_'.join(local_name.split('_')[:-1])]
-
-    # prepare param ids and corresponding local param names
-    param_ids, local_names = [], []
-    for local_name, param in module.named_parameters():
-        param_ids.append(id(param))
-        local_names.append(local_name)
+    # Resolve identity once instead of scanning all parameters for each bucket.
+    local_names = {id(param): name for name, param in module.named_parameters()}
     state_dict, opt_param_idx = {}, 0
     opt_param = module.parameters_for_optimizer()
-    # first load the params' optimizer state for the reducers's flattened params
     for reducer in module.reducers:
         rank_idx, sub_ranks = module._get_zero_subranks(reducer)
         for bucket in reducer.buckets:
-            # one bucket corresponds to one flattened param
             assert len(opt_param[opt_param_idx].shape) == 1
-            orig_names = [_orig_name_of_param(param, param_ids, local_names) for param in bucket.params]
-            state_presence = [orig_name in orig_param_dict for orig_name in orig_names]
-            if not any(state_presence):
+            original_names = [module.dist_param_map[local_names[id(p)].rsplit('_', 1)[0]]
+                              for p in bucket.params]
+            present = [name in orig_param_dict for name in original_names]
+            if not any(present):
                 opt_param_idx += 1
                 continue
-            if not all(state_presence):
-                raise ValueError("Inconsistent optimizer state within one reducer bucket")
+            if not all(present):
+                raise ValueError('Inconsistent optimizer state within one reducer bucket')
             assert bucket._contiguous_params.shape[0] % len(sub_ranks) == 0
             chunk_size = bucket._contiguous_params.shape[0] // len(sub_ranks)
-            # the flattened param is in the range [bucket_chunk_start, bucket_chunk_end)
-            bucket_chunk_start = rank_idx * chunk_size
-            bucket_chunk_end = (rank_idx + 1) * chunk_size
-            # keys, dtypes and step are shared by the bucket (its params belong to one optimizer
-            # param group); take them from the first param without reading its data
-            # (a lazy checkpoint reader exposes dtype)
-            first_state = orig_param_dict[orig_names[0]]
+            chunk_start = rank_idx * chunk_size
+            chunk_end = chunk_start + chunk_size
+            first_state = orig_param_dict[original_names[0]]
             step = first_state.get('step')
-            opt_state_keys = [key for key in first_state if key != 'step']
-            for orig_name in orig_names[1:]:
-                _check_optimizer_state(first_state, orig_param_dict[orig_name], 'within one reducer bucket', same_slot=False)
-            opt_states = {
-                key: torch.zeros([chunk_size], dtype=first_state[key].dtype, device='cpu', requires_grad=False)
-                for key in opt_state_keys
-            }
-            # NOTE: assume the traverse order of params is consistent
-            # with them in contiguous buffer.
-            for param in bucket.params:
-                # param_offset: the param's start offset in the contiguous buffer
-                param_offset = reducer.get_param_info(param).bucket_param_buffer_start
-                # overlap of the param (its padding excluded) with this rank's chunk
-                lo = max(param_offset, bucket_chunk_start)
-                hi = min(param_offset + param.numel(), bucket_chunk_end)
-                if lo >= hi:
-                    continue
-                # read only the overlapping range of the param's flattened shard
-                sliced_new_val = _get_optimizer_state_of_param(
-                    param, param_ids, local_names, flat=(lo - param_offset, hi - param_offset))
-                chunk_offset = lo - bucket_chunk_start
-                for key in opt_state_keys:
-                    opt_states[key][chunk_offset:chunk_offset + hi - lo] = sliced_new_val[key]
+            # A fully covered chunk can use the result of the division as
+            # its owned CPU storage. Keep the zero-filled fallback for
+            # padding, split buckets, strided sources and lazy rank files.
+            whole_chunk = False
+            if len(bucket.params) == 1:
+                param = bucket.params[0]
+                offset = chunk_start - reducer.get_param_info(param).bucket_param_buffer_start
+                whole_chunk = 0 <= offset and offset + chunk_size <= param.numel()
 
+            opt_states = {}
+            pending = {}
+            for key, value in first_state.items():
+                if key == 'step':
+                    continue
+                if whole_chunk and isinstance(value, torch.Tensor) and value.device.type == 'cpu':
+                    meta = module.fullmap[local_names[id(param)]]
+                    part = value[meta.slicers]
+                    if part.is_contiguous() and part.numel() == param.numel():
+                        opt_states[key] = part.view(-1).narrow(0, offset, chunk_size) / meta.val_chunks
+                        continue
+                # True division promotes integer state. Lazy regions expose
+                # their dtype without materializing the full source tensor.
+                dtype = value.dtype
+                if not (dtype.is_floating_point or dtype.is_complex):
+                    dtype = torch.get_default_dtype()
+                opt_states[key] = pending[key] = torch.zeros(chunk_size, dtype=dtype, device='cpu')
+
+            for param, original_name in zip(bucket.params, original_names):
+                meta = module.fullmap[local_names[id(param)]]
+                source_state = orig_param_dict[original_name]
+                if original_name != original_names[0]:
+                    _check_optimizer_state(first_state, source_state, 'within one reducer bucket', same_slot=False)
+                param_start = reducer.get_param_info(param).bucket_param_buffer_start
+                # Intersect only real parameter data. Padding stays zero, even
+                # when this rank's chunk starts or ends entirely inside padding.
+                start = max(param_start, chunk_start)
+                end = min(param_start + param.numel(), chunk_end)
+                if start >= end:
+                    continue
+                for key, target in pending.items():
+                    source = source_state[key]
+                    destination = target[start - chunk_start:end - chunk_start]
+                    if isinstance(source, torch.Tensor):
+                        _copy_optim_state_slice(destination, source[meta.slicers], start - param_start, meta.val_chunks)
+                    else:
+                        # Read only the requested interval on direct reshard.
+                        flat = start - param_start, end - param_start
+                        piece = slice_tensor(source, meta.slicers, flat)
+                        _copy_optim_state_slice(destination, piece, 0, meta.val_chunks)
+
+            # Preserve the original field order as well as its values.
             if step is not None:
                 opt_states['step'] = step
             state_dict[opt_param_idx] = opt_states
             opt_param_idx += 1
-    # load the params' optimizer state that are not in reducers
-    # this part corresponds to nnscaler/runtime/module.py: parameters_for_optimizer
-    reducer_pids = set()
-    for reducer in module.reducers:
-        reducer_pids.update(id(p) for p in reducer.params)
+
+    reducer_pids = {id(param) for reducer in module.reducers for param in reducer.params}
     for param in module.parameters():
         if id(param) not in reducer_pids:
-            sliced_new_val = _get_optimizer_state_of_param(param, param_ids, local_names)
-            if sliced_new_val is not None:
-                state_dict[opt_param_idx] = sliced_new_val
+            state = _extract_new_state(
+                local_names[id(param)], orig_param_dict, module.dist_param_map, module.fullmap)
+            if state is not None:
+                state_dict[opt_param_idx] = state
             opt_param_idx += 1
     return state_dict
 
@@ -3464,7 +3558,8 @@ def load_deduped_state_dict(
         None
     """
     module_state_dict = align_state_dict_names(module, module_state_dict, optimizer, optimizer_state_dict)
-    device = device or torch.cuda.current_device()
+    if device is None:
+        device = 'cpu' if torch.distributed.get_backend() == 'gloo' else torch.cuda.current_device()
     cur_rank = torch.distributed.get_rank()
 
     module.to(device)
@@ -3593,15 +3688,20 @@ def load_deduped_state_dict(
             # sorted, so that the list follows the same parameter order on every rank
             opt_broadcast_groups.insert(0, (sorted(non_parallel_module_locs), 1))
 
+        # Do not replace entries in the caller's CPU checkpoint while restoring.
+        optimizer_state_dict = {**optimizer_state_dict, 'state': optimizer_state_dict['state'].copy()}
         for bg in opt_broadcast_groups:
-            _broadcast_opt_state(optimizer_state_dict, *bg)
+            _broadcast_opt_state(optimizer_state_dict, *bg, device=device)
 
         optimizer.load_state_dict(optimizer_state_dict)
 
     torch.distributed.barrier()
 
 
-def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List[int], dedup_group_size: int):
+def _broadcast_opt_state(
+    optimizer_state_dict: OptStateDict, state_indexes: List[int], dedup_group_size: int,
+    *, device: Optional[Union[str, torch.device]] = None,
+):
     """
     Broadcast optimizer states inside each stride group.
 
@@ -3610,98 +3710,80 @@ def _broadcast_opt_state(optimizer_state_dict: OptStateDict, state_indexes: List
     (e.g. non-parallel parameters after a module that is inactive on some ranks),
     so states are matched by their position in `state_indexes`.
     """
-    # Group creation is world-wide when the stride groups are not cached yet
-    # (e.g. ZeRO cross groups at plan ranks where a module is inactive),
-    # so every rank must take part before skipping empty shards.
-    broadcast_group = setup_stride_broadcast_group(dedup_group_size)
+    from nnscaler.runtime.checkpoint_broadcast import broadcast_checkpoint_tensors
+
+    # All ranks participate in group creation and in the trailing world barrier,
+    # even if a pipeline stage has no slots on this rank.
+    stride = setup_stride_broadcast_group(dedup_group_size)
     if not state_indexes:
-        # A module that is inactive on this rank has no local optimizer states,
-        # but the trailing barrier is world-wide,
-        # so skipping it would pair later barriers with the wrong peers and hang.
         torch.distributed.barrier()
         return
 
-    rank = torch.distributed.get_rank()
-    src_rank, curr_parallel_group, curr_parallel_group_ranks = broadcast_group.src_rank, broadcast_group.group, broadcast_group.ranks
-
-    logger.info(f'Rank-{rank} is broadcasting optimizer states to ranks {curr_parallel_group_ranks}, broadcast source: {src_rank}...')
-
-    # broadcast state keys/shapes/dtypes via broadcast_object_list,
-    # keyed by the position in `state_indexes`
-    if rank == src_rank:
-        state_info = {}
-        for pos, idx in enumerate(state_indexes):
-            if idx in optimizer_state_dict['state']:
-                state_info[pos] = {
-                    key: (value.shape, value.dtype)
-                    for key, value in optimizer_state_dict['state'][idx].items()
-                }
-        sent = [state_info]
-    else:
-        sent = [None]
-    torch.distributed.broadcast_object_list(
-            sent,
-            src=src_rank,
-            group=curr_parallel_group,
-    )
-    if sent[0] and max(sent[0]) >= len(state_indexes):
-        raise RuntimeError(
-            f'Rank {rank} has {len(state_indexes)} optimizer states to load, '
-            f'but the broadcast source rank {src_rank} has more.'
-        )
-    if rank != src_rank:
-        for pos, v in sent[0].items():
-            optimizer_state_dict['state'][state_indexes[pos]] = {
-                key: torch.zeros(value[0], dtype=value[1], device=torch.cuda.current_device())
-                for key, value in v.items()
-            }
-    # from now on, only the local indices of the states that the source rank has
-    state_indexes = [state_indexes[pos] for pos in sent[0]]
-    if rank == src_rank:
+    if device is None:
+        device = 'cpu' if torch.distributed.get_backend(stride.group) == 'gloo' else 'cuda'
+    device = torch.device(device)
+    if device.type == 'cuda' and device.index is None:
+        device = torch.device('cuda', torch.cuda.current_device())
+    state = optimizer_state_dict['state']
+    if len(stride.ranks) == 1:
         for idx in state_indexes:
-           for key, value in optimizer_state_dict['state'][idx].items():
-               optimizer_state_dict['state'][idx][key] = optimizer_state_dict['state'][idx][key].cuda()
+            if idx in state:
+                state[idx] = {key: value.to(device) for key, value in state[idx].items()}
+        torch.distributed.barrier()
+        return
 
-    # broadcast step
-    # step is too small, so we can just broadcast all of them all together
-    # some adam/adamw optimizers may not have step in their state dict
-    # so we need to check if 'step' is in the state dict
-    step_state_indexes = [k for k in state_indexes if 'step' in optimizer_state_dict['state'][k]]
-    if step_state_indexes:
-        assert all(
-            optimizer_state_dict['state'][k]['step'].dtype ==
-            optimizer_state_dict['state'][step_state_indexes[0]]['step'].dtype and
-            optimizer_state_dict['state'][k]['step'].shape ==
-            optimizer_state_dict['state'][step_state_indexes[0]]['step'].shape
-            for k in step_state_indexes
-        )
-        if rank == src_rank:
-            step_stack = torch.stack(
-                [optimizer_state_dict['state'][k]['step'] for k in step_state_indexes]
-            )
+    source = torch.distributed.get_rank() == stride.src_rank
+    metadata = None
+    if source:
+        # Receivers must use the same collective schedule as the sender.
+        # Carry the in-place decision in the existing metadata broadcast.
+        metadata = {
+            pos: {
+                key: (value.shape, value.dtype, value.is_cuda and value.device == device and value.is_contiguous())
+                for key, value in state[idx].items()
+            }
+            for pos, idx in enumerate(state_indexes) if idx in state
+        }
+    metadata = _broadcast_single_value(stride.src_rank, stride.group, metadata)
+    if metadata and max(metadata) >= len(state_indexes):
+        raise RuntimeError('Broadcast source has more optimizer states than this rank can load')
+
+    # Preserve local IDs and dictionary order, including empty states. Pack
+    # scalar step counters separately so many AdamW slots need one collective.
+    restored = {}
+    steps = defaultdict(list)
+    entries = []
+    for pos, fields in metadata.items():
+        idx = state_indexes[pos]
+        restored[idx] = dict.fromkeys(fields)
+        for key, (shape, dtype, direct) in fields.items():
+            if key == 'step' and shape.numel() == 1:
+                steps[shape, dtype].append(idx)
+            else:
+                entries.append((idx, key, shape, dtype, direct))
+
+    for (shape, dtype), indices in steps.items():
+        if source:
+            values = [state[idx]['step'] for idx in indices]
+            if any(v.device != values[0].device for v in values):
+                values = [v.to(device) for v in values]
+            stacked = torch.stack(values).to(device)
         else:
-            step_stack = torch.zeros(
-                len(step_state_indexes),
-                dtype=optimizer_state_dict['state'][step_state_indexes[0]]['step'].dtype,
-                device=torch.cuda.current_device()
-            )
-        torch.distributed.broadcast(step_stack, src=src_rank, group=curr_parallel_group)
-        if rank != src_rank:
-            for k, v in zip(step_state_indexes, step_stack):
-                optimizer_state_dict['state'][k]['step'].copy_(v)
+            stacked = torch.empty((len(indices), *shape), dtype=dtype, device=device)
+        torch.distributed.broadcast(stacked, src=stride.src_rank, group=stride.group)
+        for idx, step in zip(indices, stacked):
+            restored[idx]['step'] = step.clone()
 
-    # broadcast other states
-    # TODO: can be slow?
-    for k in state_indexes:
-        keys = sorted(optimizer_state_dict['state'][k].keys())
-        # for mixed precision f16 optimizer, we will add custom keys
-        # assert set(keys) == {'step', 'exp_avg', 'exp_avg_sq'}
-        if 'step' in keys:
-            keys.remove('step')  # we have done step in previous.
-        for key in keys:
-            value = optimizer_state_dict['state'][k][key]
-            torch.distributed.broadcast(value.data, src=src_rank, group=curr_parallel_group)
-
+    if entries:
+        values = broadcast_checkpoint_tensors(
+            [state[idx][key] for idx, key, _, _, _ in entries] if source else None,
+            [(shape, dtype) for _, _, shape, dtype, _ in entries],
+            direct_cuda=[direct for _, _, _, _, direct in entries],
+            src=stride.src_rank, group=stride.group, device=device,
+        )
+        for (idx, key, _, _, _), value in zip(entries, values):
+            restored[idx][key] = value
+    state.update(restored)
     torch.distributed.barrier()
 
 
