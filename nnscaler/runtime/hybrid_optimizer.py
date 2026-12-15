@@ -208,8 +208,12 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
         self._param_map: dict[int, tuple[int, int]] = {}
         # map from (optimizer_idx, param_idx) to param global idx
         self._reverse_param_map: dict[tuple[int, int], int] = {}
+        # Keep the serialized group membership separately. A child's live tensors
+        # may be unflattened (Muon), and exporting its whole state can be expensive.
+        self._child_param_ids: dict[int, list[list[int]]] = {}
         for opt_idx, optimizer in enumerate(self.optimizers):
             state_dict: OptStateDict = optimizer.state_dict()
+            self._child_param_ids[opt_idx] = [list(pg['params']) for pg in state_dict['param_groups']]
             for pg_idx, pg in enumerate(state_dict['param_groups']):
                 for param_idx_in_pg, param_idx in enumerate(pg['params']):
                     # param_idx_in_pg is the index in this param group
@@ -322,8 +326,8 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
             merged_state_dict['param_groups'][0]['children'][opt_idx] = sd['param_groups']
 
         merged_state_dict['param_groups'][0]['params'] = list(range(len(self._param_map)))
-        merged_state_dict['param_groups'][0]['param_map'] = self._param_map
-        merged_state_dict['param_groups'][0]['reverse_param_map'] = self._reverse_param_map
+        merged_state_dict['param_groups'][0]['param_map'] = self._param_map.copy()
+        merged_state_dict['param_groups'][0]['reverse_param_map'] = self._reverse_param_map.copy()
         merged_state_dict['state'] = dict(sorted(merged_state_dict['state'].items()))
 
         return merged_state_dict
@@ -345,7 +349,7 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
 
         for idx, sd in enumerate(child_state_dicts):
             # copy param groups from state dict
-            sd['param_groups'] = state_dict['param_groups'][0]['children'][idx]
+            sd['param_groups'] = [dict(pg) for pg in state_dict['param_groups'][0]['children'][idx]]
             if len(sd['param_groups']) != len(self.optimizers[idx].param_groups):
                 raise ValueError(f"Number of param groups mismatch. Expected {len(self.optimizers[idx].param_groups)} got {len(sd['param_groups'])}")
             # param groups can be changed (for example, the compute config is changed)

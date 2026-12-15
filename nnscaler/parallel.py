@@ -51,7 +51,11 @@ from nnscaler.ir.unique import IDGenerator
 
 from nnscaler.runtime.adapter.reducer import Bucket, Reducer, ParamBucketConfig
 from nnscaler.runtime.device import DeviceGroup
-from nnscaler.runtime.checkpoint import align_state_dict_names, load_from_rank_state_dicts, slice_tensor  # re-exported by nnscaler, except slice_tensor
+from nnscaler.runtime.checkpoint import (
+    _OPTIMIZER_NON_PARALLEL_NAMES_KEY, _check_non_parallel_param_order, _finalize_optimizer_layout,
+    _named_optimizer_state_dict, _save_merged_optimizer_layout, _align_merged_optimizer_state,
+    align_state_dict_names, load_from_rank_state_dicts, slice_tensor,
+)
 from nnscaler.runtime.initialization import (
     create_init_module, create_shard_init_weights, DeferredInitialization,
 )
@@ -65,6 +69,7 @@ from nnscaler.runtime.module import (
     ExtraState,
     dedup_attrs,
     NonParallelModule,
+    _check_optimizer_state,
 )
 
 from nnscaler.flags import CompileFlag, RuntimeFlag
@@ -2126,12 +2131,19 @@ def build_optimizer(
             param_clss,
             **kwargs
         )
+        # Resharding changes the local slot IDs. Keep the logical routing that
+        # produced them so the rank-file reader can compare by original name.
+        optimizer._param_routes = {
+            name: tuple(param_clss[p][:2]) for p, name in param_original_names.items() if p.requires_grad
+        }
     else:
         optimizer: torch.optim.Optimizer = optimizer_fn(_local_parameters(module), **kwargs)
     if not isinstance(module, ParallelModule):
         object.__setattr__(module, _SYNC_GRAD_REQUIRED_ATTR, False)
         module.register_forward_hook(_mark_sync_grad_required)
     optimizer._non_parallel_module_reducer = non_parallel_module_reducer
+    optimizer._non_parallel_param_names = [param_original_names[p] for p in non_parallel_parameters]
+    optimizer._merged_non_parallel_locs = list(non_parallel_parameter_locs.values())
     optimizer._extra_state = OptimizerExtraState(
             rank=torch.distributed.get_rank(),
             name=type(optimizer).__name__,
@@ -2185,6 +2197,9 @@ def build_optimizer(
     optimizer.zero_grad = types.MethodType(_patched_zero_grad, optimizer)
 
     orig_state_dict = optimizer.state_dict
+    if optimizer._non_parallel_param_names:
+        orig_state_dict = partial(_named_optimizer_state_dict, orig_state_dict, optimizer._non_parallel_param_names)
+
     def _patched_state_dict(self):
         state_dict = orig_state_dict()
         state_dict[ParallelModule.EXTRA_STATE_KEY] = asdict(optimizer._extra_state)
@@ -2193,7 +2208,10 @@ def build_optimizer(
 
     orig_load_state_dict = optimizer.load_state_dict
     def _patched_load_state_dict(self, state_dict):
+        _check_non_parallel_param_order(self, state_dict)
+        state_dict = dict(state_dict)
         state_dict.pop(ParallelModule.EXTRA_STATE_KEY, None)
+        state_dict.pop(_OPTIMIZER_NON_PARALLEL_NAMES_KEY, None)
         orig_load_state_dict(state_dict)
     optimizer.load_state_dict = types.MethodType(_patched_load_state_dict, optimizer)
 
@@ -2442,7 +2460,12 @@ def _get_optimizer_state_dict_info(
             ]
         ]
     ] = {}
+    names = optimizer_state_dicts[0].get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+    if names is not None and len(set(names)) != len(names):
+        raise ValueError('Duplicate non-parallel optimizer parameter names')
     for opt_state_dict in optimizer_state_dicts:
+        if opt_state_dict.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY) != names:
+            raise ValueError('Inconsistent non-parallel optimizer parameter names across ranks')
         opt_extra_state = OptimizerExtraState(**opt_state_dict[ParallelModule.EXTRA_STATE_KEY])
         if not _is_supported_optimizer(opt_extra_state.name):
             raise ValueError("Only Adam-like or Muon-like optimizers are supported.")
@@ -2465,7 +2488,7 @@ def _get_optimizer_state_dict_info(
                 opt_state_dicts[module_prefix][opt_extra_state.rank]['param_groups'] = copy.deepcopy(opt_state_dict['param_groups'])
 
         for k, v in opt_state_dict.items():
-            if k == ParallelModule.EXTRA_STATE_KEY or k == 'state':
+            if k in (ParallelModule.EXTRA_STATE_KEY, _OPTIMIZER_NON_PARALLEL_NAMES_KEY, 'state'):
                 continue
             # no further processing
             # here we assume values from all ranks are the same
@@ -2640,6 +2663,7 @@ def merge_state_dicts(
         sorted_pm_locs = sorted(opt_extra_states[0].parallel_module_locs.items(), key=lambda item: item[1].offset)
         assert len(optimizer_state_dicts[0]['param_groups']) == 1
         orig_effective_state_len = len(optimizer_state_dicts[0]['param_groups'][0]['params'])
+        non_parallel_locs = []
         orig_cur_index = 0        # index of orig_states
         ret_states_cur_index = 0  # index of ret_state_dict
         sorted_pm_locs_cur_index = 0 # index of sorted_pm_locs
@@ -2648,7 +2672,8 @@ def merge_state_dicts(
                 sorted_pm_locs_cur_index >= len(sorted_pm_locs)  # after all parallel module parameters
                 or orig_cur_index < sorted_pm_locs[sorted_pm_locs_cur_index][1].offset
             ):
-                # non parallel module paramters
+                # Include positions without state, e.g. parameters unused so far.
+                non_parallel_locs.append(ret_states_cur_index)
                 if orig_cur_index in orig_states:
                     ret_states[ret_states_cur_index] = orig_states[orig_cur_index]
                 orig_cur_index += 1
@@ -2679,6 +2704,7 @@ def merge_state_dicts(
         if opt_state_dicts is not None and _NON_PARALLEL_MODULE_ATTR_NAME in opt_state_dicts:
             # all ranks should have the same non_parallel_param_locs
             npp_locs = opt_extra_states[0].non_parallel_param_locs
+            non_parallel_locs = npp_locs
             assert all(e.non_parallel_param_locs == npp_locs for e in opt_extra_states), \
                 "All ranks should have the same non_parallel_param_locs in optimizer extra state."
 
@@ -2706,6 +2732,9 @@ def merge_state_dicts(
 
         ret_opt_state_dict['state'] = ret_states
         ret_opt_state_dict['param_groups'][0]['params'] = list(range(ret_states_cur_index))
+        _save_merged_optimizer_layout(
+            ret_opt_state_dict, non_parallel_locs, optimizer_state_dicts, opt_extra_states, pm_extra_states,
+        )
 
     return ret_state_dict, ret_opt_state_dict
 
@@ -2727,6 +2756,10 @@ def load_merged_state_dict(
     Every ParallelModule must find all its parameters and persistent buffers;
     otherwise a RuntimeError is raised.
 
+    Merged checkpoints with non-parallel optimizer names can restore these
+    parameters in a different registration order. Older merged checkpoints
+    store only positional IDs and require the original registration order.
+
     Args:
         module (torch.nn.Module): the module to be loaded
         module_state_dict (Dict[str, Any]): the merged model state dict
@@ -2739,6 +2772,9 @@ def load_merged_state_dict(
         None
     """
     device = device or torch.cuda.current_device()
+
+    if optimizer is not None and optimizer_state_dict is not None:
+        optimizer_state_dict = _align_merged_optimizer_state(optimizer, optimizer_state_dict)
 
     module.to(device)
 
@@ -2935,6 +2971,9 @@ def _construct_optim_state_zero3(
             if not all(state_presence):
                 raise ValueError("Inconsistent optimizer state within one reducer bucket")
             chunk_size = bucket._contiguous_params.shape[0]
+            first_state = param_state_map[bucket.params[0]]
+            for param in bucket.params[1:]:
+                _check_optimizer_state(first_state, param_state_map[param], 'within one reducer bucket', same_slot=False)
             opt_states = {}
             for param in bucket.params:
                 sliced_new_val = param_state_map[param]
@@ -3027,9 +3066,7 @@ def _construct_optim_state_zero(
             step = first_state.get('step')
             opt_state_keys = [key for key in first_state if key != 'step']
             for orig_name in orig_names[1:]:
-                if set(orig_param_dict[orig_name]) != set(first_state):
-                    raise ValueError(
-                        f"Optimizer state keys of {orig_name} differ from {orig_names[0]} within one reducer bucket.")
+                _check_optimizer_state(first_state, orig_param_dict[orig_name], 'within one reducer bucket', same_slot=False)
             opt_states = {
                 key: torch.zeros([chunk_size], dtype=first_state[key].dtype, device='cpu', requires_grad=False)
                 for key in opt_state_keys
@@ -3121,7 +3158,7 @@ def _extract_new_state(
     if zero3_info is not None:
         if flat is not None:
             raise ValueError("`flat` and `zero3_info` are mutually exclusive.")
-        flat = (zero3_info.start, zero3_info.end)
+        flat = (min(zero3_info.start, zero3_info.end), zero3_info.end)
     sliced_new_val = {}
     for key in new_val:
         if key in ('step',):
@@ -4016,6 +4053,8 @@ def trimmed_broadcast_merged_state_dict(
     if cur_rank == src_rank:
         if optimizer_state_dict and not optimizer:
             raise ValueError("Optimizer must be provided when loading optimizer state dict.")
+        if optimizer_state_dict is not None:
+            optimizer_state_dict = _align_merged_optimizer_state(optimizer, optimizer_state_dict)
     else:
         if optimizer_state_dict or module_state_dict:
             raise ValueError("Only the source rank can provide the merged state dicts.")
@@ -4115,6 +4154,8 @@ def trimmed_broadcast_merged_state_dict(
         prefix = module_path + '.' if module_path else ''
         if isinstance(m, ParallelModule):
             m._add_extra_state(ret[0], prefix)
+    if ret[1] is not None:
+        _finalize_optimizer_layout(optimizer, ret[1])
     return ret
 
 

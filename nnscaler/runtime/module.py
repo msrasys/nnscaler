@@ -1,6 +1,7 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+import copy
 import functools
 import pickle
 from contextlib import closing, contextmanager
@@ -137,6 +138,134 @@ class Zero3AttrMeta:
             for name, meta in metadata.items()
             if meta is not None
         }
+
+
+def _check_optimizer_state(first: Mapping, other: Mapping, context: str, *, same_slot: bool = True) -> None:
+    """Check metadata shared by shards of a parameter or parameters sharing a bucket.
+
+    Values may be lazy regions. Only the scalar step is compared by value.
+    Pieces of a stored slot must share a dtype. Distinct parameters being
+    repacked into a new target bucket may require dtype conversion.
+    """
+    if first.keys() != other.keys():
+        raise ValueError(f'Inconsistent optimizer state keys {context}')
+    for key, value in first.items():
+        if key == 'step':
+            if not CubeModule._safe_tensor_equal(value, other[key]):
+                raise ValueError(f'Conflicting optimizer state step {context}')
+        elif same_slot and getattr(value, 'dtype', None) != getattr(other[key], 'dtype', None):
+            raise ValueError(f'Conflicting optimizer state dtype for {key} {context}')
+
+
+class _OptimizerBuckets:
+    """Locate and validate stored bucket pieces for both merging and direct resharding."""
+
+    def __init__(self, fullmaps, states, zero3_metadata):
+        self.fullmaps = fullmaps
+        self.states = states
+        self.zero3_metadata = zero3_metadata
+        self._buckets = {}
+        self._layouts = {}
+
+    def _bucket(self, index, ranks, bucket_size, zero):
+        # Many parameters share a bucket. Validate its state once, including
+        # ranks that contribute no elements to the current parameter.
+        key = index, tuple(ranks), bucket_size, zero
+        if key not in self._buckets:
+            parts = [
+                self.states[r].get('state', {}).get(index) if 0 <= r < len(self.states) else None
+                for r in ranks
+            ]
+            size = bucket_size // len(ranks) if zero == 1 else bucket_size
+            if not any(parts):
+                parts = []  # optimizer has not created state for this bucket yet
+            elif not all(parts):
+                raise ValueError(f'Inconsistent optimizer state for bucket {index}: expected ranks {ranks}')
+            else:
+                # ZeRO-3 normally stores the rank-local bucket width, but some
+                # writers record its sum across the group. Accept that exact
+                # ratio only. Validate every slot and every range against the
+                # actual local width, including slices at the end of the bucket.
+                if zero > 1:
+                    sample = next((v for k, v in parts[0].items() if k != 'step'), None)
+                    if torch.is_tensor(sample) and sample.numel() * len(ranks) == bucket_size:
+                        size = sample.numel()
+                for rank, part in zip(ranks, parts):
+                    if part is not parts[0]:
+                        _check_optimizer_state(parts[0], part, f'within ZeRO bucket {index} on rank {rank}')
+                    if any(not torch.is_tensor(v) or v.shape != (size,) for k, v in part.items() if k != 'step'):
+                        raise ValueError(f'Invalid optimizer state shape for bucket {index} on rank {rank}')
+            self._buckets[key] = parts, size
+        return self._buckets[key]
+
+    @staticmethod
+    def _identity(meta: AttrMeta):
+        return meta.orig_name, tuple((s.start, s.stop, s.step) for s in meta.slicers)
+
+    def _layout(self, rank):
+        if rank not in self._layouts:
+            metadata = Zero3AttrMeta.normalize_mapping(self.zero3_metadata[rank])
+            self._layouts[rank] = None if not metadata else {
+                self._identity(meta): metadata[name]
+                for name, meta in self.fullmaps[rank].items() if name in metadata
+            }
+        return self._layouts[rank]
+
+    def pieces(
+        self, meta: AttrMeta, index: int, start: int, end: int,
+        ranks: List[int], bucket_size: int, zero: int,
+    ) -> Generator[Tuple[int, int, int, Dict[str, Any]], None, None]:
+        """Yield (parameter start, parameter end, offset in local bucket, state)."""
+        parts, local_size = self._bucket(index, ranks, bucket_size, zero)
+        if not parts:
+            return
+        total = math.prod(meta.sub_shape)
+        if zero == 1:
+            chunk, remainder = divmod(bucket_size, len(parts))
+            if remainder or not 0 <= start <= end <= bucket_size or end - start != total:
+                raise ValueError(f'Invalid ZeRO-1 optimizer state range for {meta.orig_name}')
+            for i, part in enumerate(parts):
+                lo, hi = max(start, i * chunk), min(end, (i + 1) * chunk)
+                if lo < hi:
+                    yield lo - start, hi - start, lo - i * chunk, part
+            return
+
+        # ZeRO-3 pads each parameter separately. Use stored parameter ranges
+        # when available, and subgroup order for older checkpoints.
+        width = end - start
+        layouts = [self._layout(r) for r in ranks]
+        if all(layout is None for layout in layouts):
+            ranges = [(i * width, min((i + 1) * width, total)) for i in range(len(parts))]
+        else:
+            identity = self._identity(meta)
+            ranges = []
+            for layout in layouts:
+                info = layout.get(identity) if layout is not None else None
+                if info is None or info.chunk_size != width:
+                    raise ValueError(f'Inconsistent ZeRO-3 optimizer state metadata for {meta.orig_name}')
+                ranges.append((info.start, info.end))
+        covered = 0
+        previous = None
+        for (lo, hi), part in sorted(zip(ranges, parts), key=lambda item: item[0]):
+            if lo < 0 or hi != min(lo + width, total) or not 0 <= start <= end <= local_size:
+                raise ValueError(f'Invalid ZeRO-3 optimizer state range for {meta.orig_name}')
+            if lo >= total:
+                continue  # this rank is entirely padding
+            if lo < covered and previous is not None:
+                last_lo, last_hi, last_part = previous
+                if (lo, hi) != (last_lo, last_hi) or any(
+                    not CubeModule._safe_tensor_equal(part[k][start:start + hi - lo], last_part[k][start:start + hi - lo])
+                    for k in part if k != 'step'
+                ):
+                    raise ValueError(f'Conflict in merging optimizer state for {meta.orig_name}')
+                continue
+            if lo != covered:
+                raise ValueError(f'Incomplete optimizer state for {meta.orig_name}')
+            yield lo, hi, start, part
+            previous = lo, hi, part
+            covered = hi
+        if covered != total:
+            raise ValueError(f'Incomplete optimizer state for {meta.orig_name}')
 
 
 def dedup_attrs(rank2attr_area_map: Dict[int, Dict[str, Dict[str, AttrMeta]]]) -> Dict[int, Dict[str, Dict[str, AttrMeta]]]:
@@ -606,7 +735,7 @@ class CubeModule(torch.nn.Module):
         #  used to track how many elements have been filled for each zero3 parameter
         zero3_current_filled: Dict[str, Dict[Tuple[Tuple[int, int, int], ...], List[Tuple[int, int]]]] = {}
         zero3_param_metadatas = [
-            Zero3AttrMeta.normalize_mapping(info[-1])
+            Zero3AttrMeta.normalize_mapping(info[3]) if len(info) > 3 else None
             for info in zero_idx_maps
         ] if zero_idx_maps is not None else [None] * len(state_dicts)
         # gather param/buffer full tensor
@@ -629,45 +758,51 @@ class CubeModule(torch.nn.Module):
 
                 state_dict_merge_track_id = tuple((i.start, i.step, i.stop) for i in meta.slicers)
                 dest_tensor = full_model_state_dict[meta.orig_name][meta.slicers]
-                if dest_tensor.shape == partial_tensor.shape and state_dict_merge_track_id in state_dict_merge_track[meta.orig_name]:
-                    if not cls._safe_tensor_equal(dest_tensor, partial_tensor):
+                # Even an entirely padded ZeRO-3 shard may have the same shape
+                # as the full parameter (e.g. one element on two ranks).
+                info = (zero3_param_metadata or {}).get(local_name)
+                if info is None:
+                    if dest_tensor.shape != partial_tensor.shape:
+                        raise ValueError(f'Missing ZeRO-3 metadata or invalid shape for {meta.orig_name}')
+                    if state_dict_merge_track_id in state_dict_merge_track[meta.orig_name]:
+                        if not cls._safe_tensor_equal(dest_tensor, partial_tensor):
                             raise ValueError(f"Conflict in merging {meta.orig_name} from rank {rank}")
-                    _logger.debug(f'rank {rank}: skip merging duplicated model state for param {meta.orig_name} with slicers {meta.slicers}')
-                else:
-                    state_dict_merge_track[meta.orig_name].add(state_dict_merge_track_id)
-                    if dest_tensor.shape == partial_tensor.shape:
-                        dest_tensor.copy_(partial_tensor)
+                        _logger.debug('rank %d: skip merging duplicated model state for param %s with slicers %s',
+                                      rank, meta.orig_name, meta.slicers)
                     else:
-                        # we assume zero3 is on when dest_tensor.shape != partial_tensor.shape
-                        if len(partial_tensor.shape) != 1:
-                            raise ValueError("Invalid tensor as a ZeRO3 parameter, expected a 1D tensor.")
-                        curr_filled = zero3_current_filled.setdefault(meta.orig_name, {}).setdefault(state_dict_merge_track_id, [])
-                        curr_z3_info = zero3_param_metadata[local_name]
-                        curr_start, curr_end = curr_z3_info.start, curr_z3_info.end
-                        fill_len = curr_end - curr_start
-                        if (curr_start, curr_end) in curr_filled:
-                            # already filled, let's check consistency
-                            if not cls._safe_tensor_equal(dest_tensor.view(-1)[curr_start: curr_end], partial_tensor[0:fill_len]):
-                                raise ValueError(f"Conflict in merging {meta.orig_name} from rank {rank}")
-                        else:
-                            old_shape = dest_tensor.shape
-                            dest_tensor = dest_tensor.reshape(-1)
-                            dest_tensor[curr_start: curr_end] = partial_tensor[0: fill_len]
-                            full_model_state_dict[meta.orig_name][meta.slicers] = dest_tensor.view(old_shape)
-                            zero3_current_filled[meta.orig_name][state_dict_merge_track_id].append((curr_start, curr_end))
+                        state_dict_merge_track[meta.orig_name].add(state_dict_merge_track_id)
+                        dest_tensor.copy_(partial_tensor)
+                    continue
 
-        if zero3_current_filled:
-            # verify all zero3 parameters are fully filled
-            for param_name, slicers2filled in zero3_current_filled.items():
-                for slicers, filled_chunks in slicers2filled.items():
-                    full_size = 1
-                    for s in slicers:
-                        full_size *= s[-1] - s[0]
-                    covered_size = 0
-                    for start, end in filled_chunks:
-                        covered_size += end - start
-                    if full_size != covered_size:
-                        raise ValueError(f'Uncovered ZeRO3 parameter {param_name} with slicers {slicers}, full size {full_size}, covered size {covered_size}')
+                start, end = info.start, info.end
+                if (partial_tensor.shape != (info.chunk_size,) or start < 0
+                        or end != min(start + info.chunk_size, dest_tensor.numel())):
+                    raise ValueError(f'Invalid ZeRO-3 shard for {meta.orig_name} from rank {rank}')
+                filled = zero3_current_filled.setdefault(meta.orig_name, {}).setdefault(state_dict_merge_track_id, [])
+                if start >= end:
+                    continue
+                data = partial_tensor[:end - start]
+                flat = dest_tensor.reshape(-1)
+                if (start, end) in filled:
+                    if not cls._safe_tensor_equal(flat[start:end], data):
+                        raise ValueError(f"Conflict in merging {meta.orig_name} from rank {rank}")
+                else:
+                    flat[start:end].copy_(data)
+                    if not dest_tensor.is_contiguous():
+                        dest_tensor.copy_(flat.view(dest_tensor.shape))
+                    filled.append((start, end))
+
+        for param_name, slicers2filled in zero3_current_filled.items():
+            for slicers, filled_chunks in slicers2filled.items():
+                full_size = math.prod(stop - start for start, _, stop in slicers)
+                covered = 0
+                for start, end in sorted(filled_chunks):
+                    if start != covered:
+                        raise ValueError(f'Invalid ZeRO-3 coverage for {param_name} with slicers {slicers}')
+                    covered = end
+                if full_size != covered:
+                    raise ValueError(f'Uncovered ZeRO3 parameter {param_name} with slicers {slicers}, '
+                                     f'full size {full_size}, covered size {covered}')
         return full_model_state_dict
 
     @classmethod
@@ -813,12 +948,15 @@ class CubeModule(torch.nn.Module):
         # parameter in the local model state, and assign the slice to the position.
         param_entries: Dict[str, List[Tuple[int, int, AttrMeta]]] = {}
         expected_state_tracks: Dict[str, Set[Tuple[Tuple[Any, Any, Any], ...]]] = {}
-        for worker_idx, fullmap in enumerate(fullmaps[0 : plan_ngpus]):
+        # A deduplicated list can omit replicas, never unique TP slices.
+        # Derive coverage from every rank, not just the supplied optimizer files.
+        for worker_idx, fullmap in enumerate(fullmaps):
             local_index = 0
             for meta in fullmap.values():
                 if not meta.is_param:
                     continue
-                param_entries.setdefault(meta.orig_name, []).append((worker_idx, local_index, meta))
+                if worker_idx < plan_ngpus:
+                    param_entries.setdefault(meta.orig_name, []).append((worker_idx, local_index, meta))
                 track_id = tuple((slicer.start, slicer.step, slicer.stop) for slicer in meta.slicers)
                 expected_state_tracks.setdefault(meta.orig_name, set()).add(track_id)
                 local_index += 1
@@ -826,120 +964,30 @@ class CubeModule(torch.nn.Module):
         full_optim_state_dict['state'] = {}
         full_states = full_optim_state_dict['state']
 
-        def _check_state_size(opt_state_keys, bucket_state):
-            """
-            Check that all the keys except the scalar step for a
-            parameter in optimizer states have the same shaped tensor.
+        if zero_idx_maps is not None:
+            buckets = _OptimizerBuckets(
+                fullmaps, optim_state_dicts, [m[3] if len(m) > 3 else None for m in zero_idx_maps])
 
-            For example, exp_avg, exp_avg_sq in Adam.
-            """
-            if len(opt_state_keys) <= 1:
-                return True
-            return all(bucket_state[key].shape == bucket_state[opt_state_keys[0]].shape
-                        for key in opt_state_keys)
-
-        def _retrieve_param_opt_state(bucket_states, pstart, pend, pshape, bucket_size, zero_version):
-            assert bucket_size % len(bucket_states) == 0
-            opt_state_keys = list(bucket_states[0].keys())
-            if 'step' in bucket_states[0]:
-                opt_state_keys.remove('step')
-            assert _check_state_size(opt_state_keys, bucket_states[0]), f'the keys {opt_state_keys} have different shape'
-
-            opt_states, opt_states_1d = {}, {}
-            for key in opt_state_keys:
-                opt_states[key] = torch.zeros(pshape, dtype=bucket_states[0][key].dtype,
-                                                device='cpu', requires_grad=False)
-                opt_states_1d[key] = opt_states[key].view(-1)
-
-            if zero_version == 1:
-                chunk_size = bucket_size // len(bucket_states)
-                start_rank_id, start_offset = pstart // chunk_size, pstart % chunk_size
-                end_rank_id, end_offset = pend // chunk_size, pend % chunk_size
-                if start_rank_id == end_rank_id:
-                    for key in opt_state_keys:
-                        opt_states_1d[key][:] = bucket_states[start_rank_id][key][start_offset:end_offset]
-                else:
-                    offset = chunk_size-start_offset
-                    for key in opt_state_keys:
-                        opt_states_1d[key][:offset] = bucket_states[start_rank_id][key][start_offset:]
-                    for i in range(start_rank_id+1, end_rank_id):
-                        for key in opt_state_keys:
-                            opt_states_1d[key][offset:offset+chunk_size] = bucket_states[i][key][:]
-                        offset += chunk_size
-                    if end_offset:  # skip if end_offset == 0, because it is a no-op
-                        for key in opt_state_keys:
-                            opt_states_1d[key][offset:] = bucket_states[end_rank_id][key][:end_offset]
-            else:  # zero_version == 3
-                assert zero_version > 1, f'unsupported zero version {zero_version}'
-                for key in opt_state_keys:
-                    fill_start = 0
-                    fill_len = pend - pstart
-                    param_numel = opt_states_1d[key].numel()
-                    for bstate in bucket_states:
-                        if fill_start >= param_numel:
-                            # from current implementation, code never goes here
-                            # because we have used model_idx2opt_idx to filter out unnecessary ranks
-                            # but let's keep the logic here for safety
-                            fill_start = fill_start % param_numel
-                            if fill_start + fill_len > param_numel:
-                                fill_len = param_numel - fill_start
-                            # check consistency for the already filled part
-                            if not cls._safe_tensor_equal(
-                                opt_states_1d[key][fill_start: fill_start + fill_len],
-                                bstate[key][pstart: pstart+fill_len]
-                            ):
-                                raise ValueError(f"Conflict in merging optimizer state for param with shape {pshape}")
+        def _merge_opt_zero(meta, worker_idx, param_idx):
+            model_idx2opt_idx, opt_idx2ranks, *version_info = zero_idx_maps[worker_idx]
+            zero = version_info[0] if version_info else 1
+            entry = model_idx2opt_idx[param_idx]
+            if isinstance(entry, int):
+                return optim_state_dicts[worker_idx]['state'].get(entry)
+            index, start, end, _ = entry
+            ranks, bucket_size = opt_idx2ranks[index]
+            result = {}
+            for lo, hi, offset, part in buckets.pieces(meta, index, start, end, ranks, bucket_size, zero):
+                if not result:
+                    for key, value in part.items():
+                        if key == 'step':
+                            result[key] = value.cpu().clone() if isinstance(value, torch.Tensor) else value
                         else:
-                            if fill_start + fill_len > param_numel:
-                                fill_len = param_numel - fill_start
-                            # remove padding part
-                            opt_states_1d[key][fill_start: fill_start + fill_len] = bstate[key][pstart: pstart+fill_len]
-                        fill_start += fill_len
-
-            if 'step' in bucket_states[0]:
-                # make sure all steps are different tensors (with same value)
-                opt_states['step'] = bucket_states[0]['step'].cpu().clone()
-            return opt_states
-
-        def _merge_opt_zero(param_shape, worker_idx, param_idx):
-            if len(zero_idx_maps[worker_idx]) == 4:
-                model_idx2opt_idx, opt_idx2ranks, zero_version, _ = zero_idx_maps[worker_idx]
-            elif len(zero_idx_maps[worker_idx]) == 3:  # backward compatibility
-                model_idx2opt_idx, opt_idx2ranks, zero_version = zero_idx_maps[worker_idx]
-            else:  # backward compatibility
-                assert len(zero_idx_maps[worker_idx]) == 2
-                model_idx2opt_idx, opt_idx2ranks = zero_idx_maps[worker_idx]
-                zero_version = 1  # default to ZeRO-1
-            opt_idx = model_idx2opt_idx[param_idx]
-            if isinstance(opt_idx, int):
-                # the param without reducer
-                assert opt_idx2ranks[opt_idx] is None
-                return optim_state_dicts[worker_idx]['state'].get(opt_idx)
-            else:
-                # the param in reducer bucket
-                opt_idx, pstart, pend, pshape = opt_idx
-                if zero_version == 1:
-                    assert param_shape == pshape, f'param shape {param_shape} vs pshape {pshape}'
-                ranks, bucket_size = opt_idx2ranks[opt_idx]
-                # parameters in reducer come first, so we can directly use opt_idx to index.
-                state_presence = [opt_idx in optim_state_dicts[rank]['state'] for rank in ranks]
-                if not any(state_presence):
-                    return None
-                if not all(state_presence):
-                    raise ValueError(
-                        f'Inconsistent optimizer state for bucket {opt_idx}: '
-                        f'present on ranks {[rank for rank, present in zip(ranks, state_presence) if present]}, '
-                        f'expected ranks {ranks}'
-                    )
-                bucket_states = [optim_state_dicts[rank]['state'][opt_idx] for rank in ranks]
-                return _retrieve_param_opt_state(
-                    bucket_states,
-                    pstart,
-                    pend,
-                    param_shape,
-                    bucket_size,
-                    zero_version
-                )
+                            result[key] = torch.empty(meta.sub_shape, dtype=value.dtype, device='cpu')
+                for key, tensor in result.items():
+                    if key != 'step':
+                        tensor.view(-1)[lo:hi].copy_(part[key][offset:offset + hi - lo])
+            return result
 
         # full_index: param IDs in the full optimizer state
         for full_index, param_name in enumerate(origin_parameter_names):
@@ -978,7 +1026,7 @@ class CubeModule(torch.nn.Module):
                         # As ZeRO is applied, the optimizer state of this parameter (a shard)
                         # may not be stored locally in its optimizer state.
                         # _merge_opt_zero is for recovering the optimizer state corresponding to this parameter shard.
-                        states: Dict[str, torch.Tensor] = _merge_opt_zero(meta.sub_shape, work_idx, local_index)
+                        states: Dict[str, torch.Tensor] = _merge_opt_zero(meta, work_idx, local_index)
                         if states is None:
                             continue
                     else:
@@ -993,16 +1041,15 @@ class CubeModule(torch.nn.Module):
                 # delay the creation of full_states[full_index]
                 # until we have a valid optimizer state for this parameter
                 # so we don't leave empty dict for parameters without optimizer state
+                if full_index in full_states:
+                    _check_optimizer_state(full_states[full_index], states, f'for parameter {param_name}')
                 full_states.setdefault(full_index, {})
                 for state_name in states.keys():
                     value = states[state_name]
                     # special handle for step: scalar tensor type
                     if state_name == 'step':
-                        if state_name in full_states[full_index]:
-                            if not cls._safe_tensor_equal(full_states[full_index][state_name], value):
-                                raise ValueError(f"Conflict in merging {param_name}.{state_name} from rank {work_idx}")
-                        else:
-                            full_states[full_index][state_name] = value.cpu()
+                        if state_name not in full_states[full_index]:
+                            full_states[full_index][state_name] = value.cpu() if isinstance(value, torch.Tensor) else value
                         continue
 
                     # for non-tensor states
@@ -1015,6 +1062,8 @@ class CubeModule(torch.nn.Module):
                             _logger.debug(f'non-tensor state {state_name} is merged for {full_index}')
                     # for tensor states, like 'exp_avg'
                     else:
+                        if tuple(value.shape) != tuple(meta.sub_shape):
+                            raise ValueError(f'Invalid optimizer state shape for {param_name}.{state_name}')
                         # create optimizer state tensor
                         if state_name not in full_states[full_index]:
                             full_states[full_index][state_name] = torch.empty(meta.shape, dtype=value.dtype, device='cpu')
@@ -1048,6 +1097,7 @@ class CubeModule(torch.nn.Module):
 
         # reset the param_groups params to the full parameter list
         if 'param_groups' in full_optim_state_dict:  # for backward compatibility
+            full_optim_state_dict['param_groups'] = copy.deepcopy(full_optim_state_dict['param_groups'])
             full_optim_state_dict['param_groups'][0]['params'] = list(range(len(origin_parameter_names)))
 
         return full_optim_state_dict
@@ -2268,14 +2318,14 @@ class ParallelModule(CubeModule):
                 for attr, slicer, nchunks in tid_info[tid]:
                     z3_info = self._zero3_param_metadata.get(attr) if self.compute_config.use_zero > 1 else None
                     # ZeRO-3: read only this rank's chunk of the (possibly tensor-parallel) region
-                    content: torch.Tensor = slice_tensor(
-                        param_value, slicer, None if z3_info is None else (z3_info.start, z3_info.end))
+                    flat = None if z3_info is None else (min(z3_info.start, z3_info.end), z3_info.end)
+                    content: torch.Tensor = slice_tensor(param_value, slicer, flat)
                     if nchunks != 1:
                         content = content / nchunks
                     content = content.to(device)
-                    if z3_info is not None and z3_info.end - z3_info.start < z3_info.chunk_size:
+                    if z3_info is not None and content.numel() < z3_info.chunk_size:
                         # need padding
-                        padding = z3_info.chunk_size - (z3_info.end - z3_info.start)
+                        padding = z3_info.chunk_size - content.numel()
                         content = torch.nn.functional.pad(content, (0, padding), mode='constant', value=0.0)
                     trimmed_state_dict[prefix + attr] = content
 
