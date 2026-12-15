@@ -111,11 +111,12 @@ def assert_parity(baseline_fn: Callable, compile_fn: Callable, atol: float=1e-3)
 
 
 @contextmanager
-def replace_all_device_with(device='cpu', force=False):
+def replace_all_device_with(device='cpu', force=False, *, mock_is_cuda=True):
     """Redirect tensor allocation, CUDA contexts and RNG to the test device.
 
     Meta allocations are preserved at dispatch so deferred capture stays symbolic.
     CPU/meta replacements emulate CUDA RNG using the CPU generator.
+    Set mock_is_cuda=False for real CPU collectives that inspect tensor.is_cuda.
     """
     if not force and torch.cuda.is_available():
         # do not replace device if cuda is available
@@ -231,7 +232,8 @@ def replace_all_device_with(device='cpu', force=False):
         torch.Tensor.to = patched_to
         torch.Tensor.cuda = patched_cuda
         torch.Tensor.cpu = patched_cpu
-        torch.Tensor.is_cuda = property(lambda self: True)
+        if mock_is_cuda:
+            torch.Tensor.is_cuda = property(lambda self: True)
         # patch tensor constructors
         for tf_name, fn in old_tensor_constructors.items():
             setattr(torch, tf_name, patched_tensor_constructors[tf_name])
