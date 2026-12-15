@@ -3,6 +3,7 @@
 
 from typing import Any, Callable, Protocol, Type
 from pathlib import Path
+from functools import partial
 import shutil
 import time
 import logging
@@ -10,7 +11,7 @@ import re
 
 import torch
 
-from nnscaler.runtime.serialization import load, save, torch_load, torch_save
+from nnscaler.runtime.serialization import _torch_load_supports_mmap, load, save, torch_load, torch_save
 
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,10 @@ class SerializationRunner(Protocol):
 class _DefaultSerializationRunner:
     name: str = ''
 
+    def __init__(self, *, mmap_load: bool | None = None):
+        # Checkpointer passes this setting to the torch callback.
+        self.mmap_load = mmap_load
+
     def run_load(
         self,
         load_func: _LoadProc,
@@ -129,8 +134,11 @@ def make_hybrid_serialization_runner(
     return HybridSerializationRunner
 
 
-def _torch_load(f: str | Path, *, device='cpu') -> Any:
-    return torch_load(f, map_location=device, weights_only=False)
+def _torch_load(f: str | Path, *, device='cpu', mmap=None) -> Any:
+    # An omitted flag keeps the runtime's format-aware default. Older PyTorch
+    # versions always read eagerly and do not accept the mmap keyword.
+    options = {} if mmap is None or not _torch_load_supports_mmap(torch.__version__) else {'mmap': mmap}
+    return torch_load(f, map_location=device, weights_only=False, **options)
 
 
 def _torch_save(obj: Any, f: str | Path) -> None:
@@ -176,7 +184,9 @@ class Checkpointer:
                 You can also specify a hybrid runner by using the format `load_serializer:save_serializer`,
                 e.g., `"split:async"`.
             serializer_args (`dict`, *optional*):
-                args for the serialization runner.
+                args for the serialization runner. If a runner explicitly opts
+                out via `mmap_load=False`, the PyTorch callback it receives
+                also reads eagerly. For a hybrid runner this belongs in `load_args`.
         """
         if format not in self.NAME_MAP:
             raise ValueError(f"Unsupported checkpoint format: {format}")
@@ -186,7 +196,9 @@ class Checkpointer:
         self.runner: SerializationRunner
         serializer = serializer or ''
 
+        load_args = serializer_args or {}
         if ':' in serializer:
+            load_args = load_args.get('load_args') or {}
             parts = serializer.split(':')
             if len(parts) != 2:
                 raise ValueError(f"Invalid hybrid serialization runner: {serializer}")
@@ -208,6 +220,9 @@ class Checkpointer:
             runner_cls = self.REGISTERED_RUNNERS[serializer]
 
         self.runner = runner_cls(**(serializer_args or {}))
+        # A split runner can delegate all three payloads to this callback
+        # when mmap is disabled. Do not re-enable it inside torch_load.
+        self._disable_mmap = load_args.get('mmap_load') is False
 
     def get_checkpoint_file_path(self, epoch: int, step: int, rank: int) -> str:
         return self.CHECKPOINT_FILE_FORMAT.format(epoch=epoch, step=step, rank=rank, suffix=self.suffix)
@@ -277,7 +292,7 @@ class Checkpointer:
         if suffix in self.SUFFIX_HANDLERS:
             load_func, _ = self.SUFFIX_HANDLERS[suffix]
         else:
-            load_func = _torch_load
+            load_func = partial(_torch_load, mmap=False) if self._disable_mmap else _torch_load
 
         return self.runner.run_load(load_func, f, device=device)
 
