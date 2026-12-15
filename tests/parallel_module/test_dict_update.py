@@ -1,10 +1,14 @@
 """Dynamic dictionary updates must survive FX DCE and IR constant folding."""
 
+import copy
+
 import pytest
 import torch
 
+import nnscaler
 from nnscaler import ComputeConfig, parallelize
 from nnscaler.parallel import _load_parallel_module_class
+from ..launch_torchrun import launch_torchrun
 from ..utils import replace_all_device_with, new_empty
 
 
@@ -98,3 +102,86 @@ def test_positional_update_reads_all_runtime_keys(tmp_path):
                           device='cpu', init_params=True)
     inputs = dict(x=torch.ones(2, 4), source={'a': 7., 'b': 11.}, key='b')
     torch.testing.assert_close(generated(**inputs), model(**inputs))
+
+
+class OverrideDefault(torch.nn.Module):
+    def forward(self, x, source):
+        d = dict(x=x, scale=2)
+        d.update(source)
+        return x * d['scale']
+
+
+@replace_all_device_with('cpu', force=True)
+def test_dynamic_update_can_override_unseen_key(tmp_path):
+    model = OverrideDefault()
+    x = torch.ones(2, 4)
+    parallelize(model, dict(x=x, source={'other': 3}), 'dp',
+                ComputeConfig(1, 1, constant_folding=True), gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(OverrideDefault, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    for source in ({'other': 3, 'scale': 7}, {'other': 11}):
+        torch.testing.assert_close(generated(x, source), model(x, source))
+
+
+class PipelineUpdate(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Linear(4, 4, bias=False)
+        self.output = torch.nn.Linear(4, 1, bias=False)
+
+    def forward(self, x):
+        scale = self.scale(x)
+        table = dict(a=x)
+        table.update({'a': scale})
+        y = table['a']
+        return self.output(y).sum()
+
+
+def pipeline_update_policy(graph, cfg):
+    from nnscaler.policies import OpPlan, get_pas_ops
+
+    stage = 0
+    for node in get_pas_ops(graph):
+        if node.signature.endswith('.getitem') or node.get_module_fqn(torch.nn.Linear) == 'output':
+            stage = 1
+        yield OpPlan(node, stage_id=stage, partition=None)
+
+
+def pipeline_update_config():
+    return ComputeConfig(2, 2, use_end2end=True, constant_folding=True,
+                         pas_config={'pipeline_nmicros': 2, 'pipeline_scheduler': '1f1b'})
+
+
+@replace_all_device_with('cpu', force=True)
+def test_pipeline_update_transports_tensor_edge(tmp_path):
+    from .test_gencode import _gencode_contains
+
+    parallelize(PipelineUpdate(), {'x': torch.ones(2, 4)}, pipeline_update_policy,
+                pipeline_update_config(), gen_savedir=tmp_path, load_module=False)
+    for rank in (0, 1):
+        # Both the forward activation and its gradient must cross the stage boundary.
+        for src, dst in [(0, 1), (1, 0)]:
+            assert _gencode_contains(tmp_path, PipelineUpdate, rank,
+                                     rf'nnscaler\.runtime\.adapter\.move\(.*shape=\(2, 4\).*src={src}, dst={dst}')
+        assert not _gencode_contains(tmp_path, PipelineUpdate, rank, r'nnscaler\.runtime\.adapter\.move_object\(')
+
+
+def _pipeline_update_worker(tmp_path):
+    nnscaler.init()
+    torch.manual_seed(23)
+    source = PipelineUpdate().double()
+    eager = copy.deepcopy(source).cuda()
+    model = parallelize(source, {'x': torch.ones(2, 4, dtype=torch.float64)}, pipeline_update_policy,
+                        pipeline_update_config(), gen_savedir=tmp_path, reuse='override').cuda()
+    samples = [torch.arange(8, device='cuda', dtype=torch.float64).reshape(2, 4) + i for i in range(2)]
+    expected = [eager(sample) for sample in samples]
+    torch.stack(expected).sum().backward()
+    torch.testing.assert_close(model.train_step(samples), expected)
+    for name, meta in model.fullmap.items():
+        expected_grad = eager.get_parameter(meta.orig_name).grad[meta.slicers]
+        torch.testing.assert_close(getattr(model, name).grad, expected_grad)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires 2 GPUs')
+def test_pipeline_update_gradients_match_eager(tmp_path):
+    launch_torchrun(2, _pipeline_update_worker, tmp_path)
