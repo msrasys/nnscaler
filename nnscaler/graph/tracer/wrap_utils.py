@@ -249,6 +249,7 @@ def create_wrapped_leaf_func(func: Callable, *, replace_func: Optional[Callable]
                         args,
                         kwargs,
                         node_target=method_name if replace_func is not None else None,
+                        method_descriptor=func,
                     )
                 elif replace_func is None:
                     return tracer.create_proxy('call_function', func, args, kwargs)
