@@ -210,29 +210,38 @@ def test_deployed_executor_explicit_stream_tracking():
 
 
 @pytest.mark.skipif(not executor._release_storage_enabled, reason='Storage release unavailable')
+@pytest.mark.parametrize('async_op', [False, True])
 @pytest.mark.parametrize('holder', ['sole', 'python', 'autograd', 'separate_buffer'])
-def test_sync_move_releases_only_unshared_backward_root(monkeypatch, holder):
+def test_move_releases_only_unshared_backward_root(monkeypatch, holder, async_op):
+    handler = executor._AsyncCommHandler()
+    monkeypatch.setattr(executor, '_instance', handler)
     monkeypatch.setattr(collectives, 'DeviceGroup', lambda: SimpleNamespace(get_p2p_group=lambda src, dst: None))
     monkeypatch.setattr(dist, 'get_rank', lambda: 0)
     x = torch.arange(24, dtype=torch.float32, requires_grad=True)
-    output = Executor.fexecute('sync_output', lambda t: 3 * t, x)
+    output = Executor.fexecute('sent_output', lambda t: 3 * t, x)
     other = output if holder == 'python' else None
     saved = output.square() if holder == 'autograd' else None
     expected = 3 * x.detach()
 
     def send(tensor, dst, group):
         torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+        return SendWork()
 
-    monkeypatch.setattr(dist, 'send', send)
+    monkeypatch.setattr(dist, 'isend' if async_op else 'send', send)
     if holder == 'separate_buffer':
         buffer = output.detach().clone()
-        result = collectives.move(buffer, buffer.shape, buffer.dtype, 0, 1, release_after_send=output)
+        result = collectives.move(buffer, buffer.shape, buffer.dtype, 0, 1, async_op=async_op, release_after_send=output)
         assert result is buffer
         torch.testing.assert_close(result, expected, rtol=0, atol=0)
     else:
-        result = collectives.move(output, output.shape, output.dtype, 0, 1, release_after_send=output)
+        result = collectives.move(output, output.shape, output.dtype, 0, 1, async_op=async_op, release_after_send=output)
         assert result is output
-    gradient = Executor.backward('sync_output', [x], [output], [torch.ones_like(x)])
+    del result
+    if async_op:
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        handler.drain_sends()
+    handler.check_clear()
+    gradient = Executor.backward('sent_output', [x], [output], [torch.ones_like(x)])
     if other is not None or saved is not None:
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
     else:

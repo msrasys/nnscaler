@@ -31,7 +31,7 @@ _ALLOW_GRAD_DTYPES = (torch.double, torch.float32, torch.float16, torch.bfloat16
 _use_count = torch.Tensor._use_count if torch.__version__ >= (2, 4, 0) else None
 
 
-def _sole_owner_refcounts() -> Tuple[int, int]:
+def _sole_owner_refcounts() -> Tuple[int, int, Tuple[int, int, int]]:
     """
     Python references `release_storage` sees for a stage output held only by its
     `_train_step` local, and for that output's view base, which outlives its last
@@ -44,26 +44,35 @@ def _sole_owner_refcounts() -> Tuple[int, int]:
         # hook produces; the base loses its only Python name when the segment returns
         return (data * 2.0).view(2)
 
-    def _send(tensor):
-        # a sync send keeps no reference; an async one holds a `detach()` alias,
-        # which is another Python object and does not count either
-        pass
-
-    def _release_storage(*tensors):
+    def _measure(tensors):
         # the loop of `Executor.release_storage`, measuring instead of releasing
         for t in tensors:
             base = t._base
             return sys.getrefcount(t), sys.getrefcount(base)
 
+    def _release_storage(*tensors):
+        return _measure(tensors)
+
+    def _sync_move(tensor, *, release_after_send):
+        # Mirror move() dropping its locals before the completion callback.
+        tensors = (release_after_send,)
+        del tensor, release_after_send
+        return _measure(tensors)[0]
+
     # the generated step; under inference mode (if this module is first imported
     # inside one) the probe would be an inference tensor whose view has no `_base`
     with torch.inference_mode(False):
         x = _fexecute(torch.ones(2))
-        _send(x)
-        return _release_storage(x)
+        refs, base_refs = _release_storage(x)
+        # CPython 3.10 keeps call arguments on the caller's stack. An async
+        # completion runs after move() returns. A sync completion still has
+        # one root argument (separate buffer) or two (sending the root).
+        send_refs = (_measure((x,))[0], _sync_move(None, release_after_send=x),
+                     _sync_move(x, release_after_send=x))
+        return refs, base_refs, send_refs
 
 
-_SOLE_OWNER_REFS, _SOLE_OWNER_BASE_REFS = _sole_owner_refcounts()
+_SOLE_OWNER_REFS, _SOLE_OWNER_BASE_REFS, _SEND_OWNER_REFS = _sole_owner_refcounts()
 # Set by `_check_release_storage` at import; False disables `release_storage`.
 _release_storage_enabled = _use_count is not None
 # Attribute `release_storage` sets on a tensor it released.
@@ -87,7 +96,7 @@ class _SendRelease:
         self.tensor = tensor
         self.remaining = 0
 
-    def __call__(self):
+    def __call__(self, *, root_args: int = 0):
         self.remaining -= 1
         if self.remaining or self.tensor is None:
             return self.tensor
@@ -97,7 +106,7 @@ class _SendRelease:
         tensors = (self.tensor,)
         del self.tensor._nnscaler_send_release
         self.tensor = None
-        Executor._release_storage(tensors)
+        Executor._release_storage(tensors, _SEND_OWNER_REFS[root_args])
         return tensors[0]
 
 
@@ -815,16 +824,16 @@ class Executor:
         are verified on the running interpreter at import, see
         `_check_release_storage`.
         """
-        Executor._release_storage(tensors)
+        Executor._release_storage(tensors, _SOLE_OWNER_REFS)
 
     @staticmethod
-    def _release_storage(tensors: Tuple[torch.Tensor, ...]):
+    def _release_storage(tensors: Tuple[torch.Tensor, ...], sole_owner_refs: int):
         if not _release_storage_enabled:
             return
         for t in tensors:
             if not (torch.is_tensor(t) and t.grad_fn is not None and t.layout == torch.strided):
                 continue
-            if _use_count(t) != 1 or sys.getrefcount(t) != _SOLE_OWNER_REFS:
+            if _use_count(t) != 1 or sys.getrefcount(t) != sole_owner_refs:
                 continue
             base = t._base
             if base is None:

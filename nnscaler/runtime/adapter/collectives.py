@@ -69,6 +69,8 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
     work = None
     group = DeviceGroup().get_p2p_group(src, dst)
     if rank == src:
+        # Count the caller's root arguments before contiguous() can replace the buffer.
+        root_args = 2 if tensor is release_after_send else 1
         tensor = tensor.contiguous() if not tensor.is_contiguous() else tensor
         assert torch.is_tensor(tensor)
         # Some backends keep the TensorImpl in their Work even after wait().
@@ -88,9 +90,9 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
                     # Keep only the caller's root and the completion handle
                     # during the executor's ownership check.
                     del tensor
-                    tensor = release()
+                    tensor = release(root_args=root_args)
                 else:
-                    release()
+                    release(root_args=root_args)
     else:
         assert rank == dst
         tensor = torch.empty(shape, dtype=dtype,
