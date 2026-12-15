@@ -29,6 +29,25 @@ _A2A_CACHE_MAXSIZE = 128
 _A2A_CACHE = OrderedDict()
 
 
+def profile_cu_seqlens(total: int, shape, max_seqlen, device) -> Tensor:
+    """Build packed offsets for an isolated attention profiling call.
+
+    The token axis can concatenate several samples. Treating it as a single
+    sequence can exceed the kernel's explicit per-sequence bound. Split the
+    rows evenly over the number of sequences specified by the IR.
+    """
+    if len(shape) != 1 or shape[0] < 2:
+        raise ValueError(f"Expected a non-empty cu_seqlens vector, got {shape}")
+    count = shape[0] - 1
+    width, remainder = divmod(total, count)
+    # Keyword arguments may still be wrapped IR constants.
+    limit = getattr(max_seqlen, 'value', max_seqlen)
+    if isinstance(limit, int) and total > count * limit:
+        raise ValueError(f"Cannot profile {total} tokens in {count} sequences with max_seqlen={limit}")
+    offsets = [i * width + min(i, remainder) for i in range(count + 1)]
+    return torch.tensor(offsets, dtype=torch.int32, device=device)
+
+
 def select_sequence_group_cu_seqlens(
     cu_seqlens: Tensor,
     process_group: List[int],
