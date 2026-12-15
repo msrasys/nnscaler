@@ -24,6 +24,19 @@ def mock_add(x: torch.Tensor, y: torch.Tensor):
 nnscaler.register_op('*, * -> *')(mock_add)
 
 
+@nnscaler.register_op('a b, ? -> a b')
+def optional_reference(x, reference=None):
+    return x if reference is None else x + reference
+
+
+def test_annotated_optional_input_uses_python_default():
+    from nnscaler.graph.parser.register import CustomizedOps
+    from nnscaler.ir.tensor import IRFullTensor
+    x = IRFullTensor((2, 4), dtype=torch.float32).tosub()
+    op = CustomizedOps.map(__name__ + '.optional_reference')(x)
+    assert op.input(1) is None
+
+
 @nnscaler.register_op('*, * -> *')
 def mock_add2(x: torch.Tensor, y: torch.Tensor):
     return x + y
@@ -477,6 +490,8 @@ def _remove_updated_op(signature):
             CustomizedOps.kOpMap,
             CustomizedOps.kOpRuntime,
             CustomizedOps.kOpFakeRuntime,
+            CustomizedOps.kOpFakeRuntimeCPU,
+            CustomizedOps.kOpFakeRuntimeCacheable,
             CustomizedOps.kOpCodeDef,
             CustomizedOps.kOpEmit,
             CustomizedOps.kOpInputGen,
@@ -703,6 +718,32 @@ def test_update_builtin_descriptor_fake_fn():
     node = next(node for node in traced.graph.nodes if node.op == 'call_method')
     assert len(calls) == 1
     assert node.target == 'add'
+
+
+@pytest.mark.parametrize('model,strategy', [
+    (BuiltinDescriptorFakeFnModel, 'cuda_run_cpu_offload'),
+    (BuiltinMethodFakeFnModel, 'cpu'),
+])
+def test_updated_method_uses_declared_cpu_fake(model, strategy, monkeypatch):
+    from nnscaler.flags import CompileFlag
+    from nnscaler.graph.tracer.trace_strategy import BaseTraceStrategy
+
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
+    cpu_calls = []
+    original = BaseTraceStrategy.run_cpu_fake
+    def record(self, target, args, kwargs, **options):
+        cpu_calls.append(target)
+        return original(self, target, args, kwargs, **options)
+    monkeypatch.setattr(BaseTraceStrategy, 'run_cpu_fake', record)
+    def fake_add(x, y):
+        return torch.zeros_like(x)
+    nnscaler.update_op(torch.Tensor.add, fake_fn=fake_add, fake_fn_on_cpu=True)
+    try:
+        traced = to_fx_graph(model(), {'x': torch.ones(3), 'y': torch.ones(3)})
+    finally:
+        _remove_updated_op('torch.Tensor.add')
+    assert cpu_calls == [fake_add]
+    assert any(node.op == 'call_method' and node.target == 'add' for node in traced.graph.nodes)
 
 
 @replace_all_device_with('cpu')

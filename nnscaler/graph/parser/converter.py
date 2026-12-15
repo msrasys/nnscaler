@@ -40,6 +40,8 @@ def _customized_leaf_functions() -> Dict[Any, LeafWrapInfo]:
             leaf_info = LeafWrapInfo([], True, None, replace_traced_code=False)
             leaf_functions[runtime_fn] = leaf_info
         leaf_info.replacement = CustomizedOps.kOpFakeRuntime.get(signature)
+        leaf_info.fake_fn_on_cpu = CustomizedOps.kOpFakeRuntimeCPU.get(signature, False)
+        leaf_info.fake_fn_cacheable = CustomizedOps.kOpFakeRuntimeCacheable.get(signature, False)
 
         # find the location of the function in its namespace
         # Note if a function has multiple aliases
@@ -88,7 +90,7 @@ def _rewrite_inplace_ops(traced_model: torch.fx.GraphModule):
         if (
             (n.op == "call_method" and n.target.endswith("_") and not n.target.endswith("__"))
             and n.args[0].meta.get('type', None) == torch.Tensor
-        ) or (n.op == "call_function" and n.target in side_effectful_inplace_ops):
+        ) or (n.op == "call_function" and (n.target in side_effectful_inplace_ops or n.target is cube_rt_function.dict_update)):
             # setitem is a special inplace operator that returns None instead of the first modified argument,
             # to make it align with SSA format, we use cube runtime function to return the first argument
             if n.op == "call_function" and n.target == operator.setitem:
