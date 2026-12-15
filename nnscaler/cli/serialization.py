@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import time
 import logging
+import re
 
 import torch
 
@@ -143,6 +144,7 @@ class Checkpointer:
     # TODO: make it configurable
     CHECKPOINT_FILE_NAME_FORMAT: str = '{rank}{suffix}'
     CHECKPOINT_FILE_FORMAT: str = '{epoch:04d}-{step:04d}/' + CHECKPOINT_FILE_NAME_FORMAT
+    _CHECKPOINT_DIR_PATTERN = re.compile(r'(?:epoch)?([0-9]+)-(?:step)?([0-9]+)')
     CHECKPOINT_LAST_DIR_NAME: str = 'last'
     CHECKPOINT_BEST_DIR_NAME: str = 'best'
     CHECKPOINT_MERGED_FILE_NAME: str = 'merged{suffix}'
@@ -224,6 +226,41 @@ class Checkpointer:
 
     def get_best_dir_name(self) -> str:
         return self.CHECKPOINT_BEST_DIR_NAME
+
+    @classmethod
+    def find_latest_checkpoint(cls, directory: str | Path) -> str | None:
+        """Return the newest numbered checkpoint directory (epoch, step), or None.
+
+        In distributed training rank zero lists the directory once and broadcasts
+        the chosen name or scan error. The caller validates its contents on load.
+        """
+        directory = Path(directory)
+
+        def newest_name():
+            if not directory.exists():
+                return None
+            candidates = []
+            for path in directory.iterdir():
+                match = cls._CHECKPOINT_DIR_PATTERN.fullmatch(path.name)
+                if match and path.is_dir():
+                    candidates.append((int(match[1]), int(match[2]), path.name))
+            return max(candidates)[2] if candidates else None
+
+        dist = torch.distributed
+        if dist.is_available() and dist.is_initialized():
+            reply = [None]
+            if dist.get_rank() == 0:
+                try:
+                    reply[0] = (newest_name(), None)
+                except Exception as exc:
+                    reply[0] = (None, f'{type(exc).__name__}: {exc}')
+            dist.broadcast_object_list(reply, src=0)
+            name, error = reply[0]
+            if error is not None:
+                raise RuntimeError(f'Checkpoint discovery failed on rank zero: {error}')
+        else:
+            name = newest_name()
+        return str(directory / name) if name is not None else None
 
     def load(self, f: str | Path, *, device='cpu') -> Any:
         """
