@@ -122,10 +122,9 @@ def _gpu_worker(tmp_path):
     # because only code is new generated.
     m = p(tempdir, 'all', '_6', load_module=False, reuse='graph')
     if node_rank != 0:
-        # only python files are broadcasted
-        # (plan_ngpus is 1, so one code file is shared by all ranks)
+        # The shared code (plan_ngpus=1), attribute map and config are regenerated together.
         assert set(f.name for f in Path(outdir6).glob('**/*') if f.is_file()) == {
-            'gencode0.py', 'compute_config.pt'
+            'gencode0.py', 'compute_config.pt', 'attr_meta.merged.pkl'
         }
 
     torch.distributed.barrier()
@@ -143,3 +142,30 @@ def test_broadcast(tmp_path):
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4, reason='lack of gpu devices')
 def test_broadcast4(tmp_path):
     launch_torchrun(4, _gpu_worker, tmp_path)
+
+
+def _broadcast_distinct_rank_files(tmp_path):
+    init_distributed()
+    # Two local workers simulate one rank per node with independent packages.
+    os.environ['LOCAL_WORLD_SIZE'] = '1'
+    folder = tmp_path / f'node{torch.distributed.get_rank()}'
+    _to_cube_model(Module(), ComputeConfig(4, 4), folder, broadcast_strategy='code',
+                   export_rank_files=True, reuse='override')
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires two GPUs')
+def test_code_broadcast_replaces_hardlinked_ranks(tmp_path):
+    target = tmp_path / 'node1'
+    _to_cube_model(Module(), ComputeConfig(2, 4), target, export_rank_files=True)
+    _, destination = _prepare_namespace(target, Module)
+    if not (destination / 'gencode0.py').samefile(destination / 'gencode2.py'):
+        pytest.skip('The filesystem used the copy fallback for rank exports')
+
+    # All four runtime ranks now have distinct code. In-place writes to the
+    # old links would make ranks 0 and 2 (and 1 and 3) overwrite each other.
+    launch_torchrun(2, _broadcast_distinct_rank_files, tmp_path)
+    _, source = _prepare_namespace(tmp_path / 'node0', Module)
+    assert (source / 'gencode0.py').read_bytes() != (source / 'gencode2.py').read_bytes()
+    for rank in range(4):
+        name = f'gencode{rank}.py'
+        assert (destination / name).read_bytes() == (source / name).read_bytes()

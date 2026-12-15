@@ -128,8 +128,9 @@ def test_trainer_compile_worker(tmp_path):
     ])
     trainer.run()
 
-    # one file per plan device, shared by both scale units
-    assert set([f.name for f in gen_savedir.glob('**/*.py')]) == set(['gencode0.py', 'gencode1.py'])
+    assert {f.name for f in gen_savedir.glob('**/*.py')} == {f'gencode{rank}.py' for rank in range(4)}
+    for first in gen_savedir.rglob('gencode0.py'):
+        assert first.read_bytes() == first.with_name('gencode2.py').read_bytes()
     shutil.rmtree(gen_savedir)
 
     # mixed compile only
@@ -150,7 +151,9 @@ def test_trainer_compile_worker(tmp_path):
     ])
     trainer.run()
 
-    assert set([f.name for f in gen_savedir.glob('**/*.py')]) == set(['gencode0.py', 'gencode1.py'])
+    assert {f.name for f in gen_savedir.glob('**/*.py')} == {f'gencode{rank}.py' for rank in range(4)}
+    for first in gen_savedir.rglob('gencode0.py'):
+        assert first.read_bytes() == first.with_name('gencode2.py').read_bytes()
     shutil.rmtree(gen_savedir)
 
 
@@ -1448,8 +1451,7 @@ def test_trainer_dynamic_worker(tmp_path):
 
     def check_match(code_dir: Path, should_exist: bool):
         gencode_files = list(code_dir.glob('**/*.py'))
-        # one file per plan device, shared by both scale units
-        assert set(f.name for f in gencode_files) == set(['gencode0.py', 'gencode1.py'])
+        assert {f.name for f in gencode_files} == {f'gencode{rank}.py' for rank in range(4)}
         for gencode_file in gencode_files:
             filecontent = gencode_file.read_text()
             matches = re.findall(r'B, T, C = x\.size\(\)', filecontent)
