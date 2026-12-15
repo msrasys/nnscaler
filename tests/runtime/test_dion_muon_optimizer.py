@@ -215,6 +215,7 @@ def test_padding_only_zero1_chunk_has_stable_checkpoint_layout(
         [flat_param],
         use_triton=False,
         use_polar_express=False,
+        newton_schulz_func=_identity_newton_schulz,
     )
     state_dict = optimizer.state_dict()
     expected_keys = {'momentum'} if optimizer_type is DionMuon else {
@@ -240,6 +241,7 @@ def test_dion_muon_accepts_flattened_param_group():
         }],
         use_triton=False,
         use_polar_express=False,
+        newton_schulz_func=_identity_newton_schulz,
     )
 
     assert optimizer.param_groups[0]['lr'] == 0.02
