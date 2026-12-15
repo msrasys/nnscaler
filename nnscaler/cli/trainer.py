@@ -56,23 +56,27 @@ def _rank_files_need_reshard(
     state_dict: Optional[Dict[str, Any]], directory: Path, *, layout_changed: bool = False,
 ) -> bool:
     """Agree on the load path and validate the update in a single collective."""
-    # Use signed extrema to check equality without pickling or exchanging
-    # variable-size objects. An older checkpoint can omit the update on all
-    # ranks. Report malformed data on every rank, never before the collective.
+    # MAX gives migration priority over missing local metadata. Direct loads
+    # require either a step on every rank or legacy metadata on every rank.
+    direct, missing_step, reshard = range(3)
     step = _rank_file_step(state_dict)
+    route = missing_step if step == -1 else direct
+    if layout_changed or state_dict is None:
+        route = reshard
+    # Ignore missing steps in the extrema so one absent rank cannot hide
+    # disagreement between two known updates. A malformed step (-2) still
+    # makes the third value positive and is reported by every rank.
+    neg_step = torch.iinfo(torch.int64).min if step == -1 else -step
     device = 'cuda' if dist.get_backend() == dist.Backend.NCCL else 'cpu'
-    decision = torch.tensor(
-        [int(layout_changed or state_dict is None), step, -step], dtype=torch.int64, device=device,
-    )
+    decision = torch.tensor([route, step, neg_step], dtype=torch.int64, device=device)
     dist.all_reduce(decision, op=dist.ReduceOp.MAX)
-    reshard, highest, neg_lowest = decision.tolist()
-    if neg_lowest > 1:
+    route, highest, neg_lowest = decision.tolist()
+    if neg_lowest > 0:
         raise ValueError(f'Invalid training step in rank checkpoints in {directory}')
-    if reshard:
-        return True
-    if highest != -neg_lowest:
+    # Check before the leader starts merging and its peers enter a broadcast.
+    if highest >= 0 and (route == missing_step or highest != -neg_lowest):
         raise ValueError(f'Inconsistent training steps in rank checkpoints in {directory}')
-    return False
+    return route == reshard
 
 
 def _initialization_digest(

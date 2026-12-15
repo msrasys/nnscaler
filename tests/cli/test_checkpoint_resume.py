@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -44,17 +45,21 @@ def test_direct_resume_rejects_different_updates_before_installing_weights(tmp_p
 
 
 @pytest.mark.parametrize('local,peer,expected', [
-    ({}, [0, -1, 1], False),
+    ({}, [1, -1, -(2**63)], False),
     ({}, [0, 0, 0], ValueError),
     (None, [0, 12, -12], True),
-    ({'finished_train_steps': 12}, [1, -1, 1], True),
+    ({'finished_train_steps': 12}, [2, -1, -(2**63)], True),
     ({'finished_train_steps': 0}, [0, 0, 0], False),
     ({'finished_train_steps': 2**62}, [0, 2**62, -(2**62)], False),
+    ({'finished_train_steps': 2**63 - 1}, [2, -1, -(2**63)], True),
     ({'finished_train_steps': 12}, [0, 11, -11], ValueError),
+    ({'finished_train_steps': 12}, [2, 13, -13], ValueError),
+    ({'finished_train_steps': 12}, [2, 12, -12], True),
+    ({}, [2, -1, -(2**63)], True),
     ({'finished_train_steps': 2**63}, [0, 12, -12], ValueError),
     ({'finished_train_steps': True}, [0, 1, -1], ValueError),
-    ({'finished_train_steps': None}, [0, -1, 1], ValueError),
-    ('broken', [1, -1, 1], ValueError),
+    ({'finished_train_steps': None}, [1, -1, -(2**63)], ValueError),
+    ('broken', [2, -1, -(2**63)], ValueError),
     ({'finished_train_steps': 8}, [0, -2, 2], ValueError),
 ])
 def test_rank_file_decision(monkeypatch, local, peer, expected):
@@ -70,6 +75,44 @@ def test_rank_file_decision(monkeypatch, local, peer, expected):
             _rank_files_need_reshard(state, 'test')
     else:
         assert _rank_files_need_reshard(state, 'test') is expected
+
+
+def _verify_migration_progress(rank, directory, world_size):
+    dist = torch.distributed
+    dist.init_process_group('gloo', init_method=(directory / 'gloo').as_uri(),
+                            rank=rank, world_size=world_size, timeout=timedelta(seconds=30))
+    try:
+        trainer = object.__new__(Trainer)
+        trainer.rank, trainer.local_rank, trainer.world_size = rank, rank, world_size
+        trainer.train_args = Mock()
+        checkpoint = trainer.train_args.checkpoint
+        checkpoint.get_resume_checkpoint.return_value = directory
+        checkpoint.resume_from.with_merged = None
+        checkpoint.resume_from.save_memory = False
+        checkpoint.resume_from.slow_fs = True
+        trainer.checkpointer = Mock()
+        trainer.checkpointer.list_checkpoints.return_value = [directory / f'{r}.ckpt' for r in range(world_size)]
+        trainer.checkpointer.load_for_rank.return_value = {
+            'model': {}, 'train_status': {'finished_train_steps': 12 + rank} if rank < 2 else {},
+        }
+        # Rank 1 needs migration. A third rank with no step must not hide
+        # the disagreement between ranks 0 and 1.
+        trainer._align_rank_file = Mock(return_value=None if rank == 1 else {})
+        trainer._merge_checkpoint = Mock(side_effect=AssertionError('unexpected leader merge'))
+        trainer._broadcast_merged_state_dict = Mock(side_effect=AssertionError('unexpected broadcast'))
+        with pytest.raises(ValueError, match='Inconsistent training steps'):
+            trainer._load_checkpoint()
+
+        # Legacy shards without progress metadata still allow reassembly.
+        assert _rank_files_need_reshard({'train_status': {}}, directory, layout_changed=rank == 1)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason='Gloo unavailable')
+@pytest.mark.parametrize('world_size', [2, 3])
+def test_automatic_migration_rejects_inconsistent_updates_on_all_ranks(tmp_path, world_size):
+    torch.multiprocessing.spawn(_verify_migration_progress, args=(tmp_path, world_size), nprocs=world_size)
 
 
 @pytest.mark.parametrize('local_matches', [True, False])
