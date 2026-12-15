@@ -70,7 +70,7 @@ def _broadcast_worker(rank, directory):
     dist.init_process_group('gloo', rank=rank, world_size=2, timeout=timedelta(seconds=45),
                             init_method=(directory / 'gloo').as_uri())
     try:
-        with replace_all_device_with('cpu', force=True), mock_cube_env(rank, 2):
+        with replace_all_device_with('cpu', force=True, mock_is_cuda=False), mock_cube_env(rank, 2):
             _check_broadcast(rank, directory)
     finally:
         dist.destroy_process_group()
