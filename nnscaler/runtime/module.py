@@ -2426,7 +2426,7 @@ class ParallelModule(CubeModule):
         param_map: dict[torch.nn.Parameter, torch.nn.Parameter] = {}
         for p in self.parameters():
             param_map[p] = torch.nn.Parameter(
-                torch.empty_like(p, device='meta')) if p is not None else None
+                torch.empty_like(p, device='meta'), requires_grad=p.requires_grad) if p is not None else None
         for b in self.buffers():
             param_map[b] = torch.empty_like(
                 b, device='meta') if b is not None else None

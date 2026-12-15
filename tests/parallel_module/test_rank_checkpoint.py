@@ -374,3 +374,35 @@ def _load_rank_checkpoint_worker(tmp_path, source_zero, target_zero, mixed):
 ])
 def test_load_from_rank_state_dicts(tmp_path, source_zero, target_zero, mixed):
     launch_torchrun(4, _load_rank_checkpoint_worker, tmp_path, source_zero, target_zero, mixed)
+
+
+def test_direct_optimizer_load_checks_offsets_even_with_unchanged_names(tmp_path, monkeypatch):
+    for flag in ('skip_reducer', 'skip_zero_grad'):
+        monkeypatch.setattr(RuntimeFlag, flag, getattr(RuntimeFlag, flag))
+
+    with mock_reducer_env(0, 1), patch('torch.distributed.barrier'), patch('torch.distributed.broadcast_object_list'):
+        block = parallelize(
+            torch.nn.Linear(2, 2, bias=False), {'input': torch.ones(1, 2)}, 'dp',
+            ComputeConfig(1, 1, trace_strategy='cpu'), gen_savedir=tmp_path,
+        )
+
+        def build(order):
+            model = torch.nn.Module()
+            for name in order:
+                layer = type(block)() if name == 'block' else torch.nn.Linear(2, 2, bias=False)
+                model.add_module(name, layer)
+            return model, build_optimizer(model, torch.optim.AdamW, lr=0.01)
+
+        source, src_opt = build(['left', 'block', 'right'])
+        for i, p in enumerate(source.parameters(), 1):
+            p.grad = torch.full_like(p, float(i))
+        src_opt.step()
+        target, dst_opt = build(['block', 'left', 'right'])
+        assert src_opt._non_parallel_param_names == dst_opt._non_parallel_param_names
+        saved = src_opt.state_dict()
+        with pytest.raises(ValueError, match='parallel_module_locs'):
+            dst_opt.load_state_dict(saved)
+        assert not dst_opt.state
+        load_from_rank_state_dicts(target, [source.state_dict()], dst_opt, [saved], device='cpu')
+        assert_equal(src_opt.state[source.left.weight], dst_opt.state[target.left.weight])
+        assert_equal(src_opt.state[source.right.weight], dst_opt.state[target.right.weight])

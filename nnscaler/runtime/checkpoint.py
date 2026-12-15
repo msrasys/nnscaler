@@ -26,17 +26,25 @@ logger = logging.getLogger(__name__)
 # Keep this optional rank-local identity metadata outside OptimizerExtraState so
 # readers of the earlier dataclass can still deserialize the checkpoint.
 _OPTIMIZER_NON_PARALLEL_NAMES_KEY = '_nnscaler_non_parallel_param_names'
+_OPTIMIZER_PARALLEL_SLOTS_KEY = '_nnscaler_parallel_optimizer_slots'
 _MERGED_NON_PARALLEL_LOCS_KEY = '_nnscaler_non_parallel_param_locs'
 _MERGED_HYBRID_ROUTES_KEY = '_nnscaler_hybrid_param_routes'
 
 
-def _named_optimizer_state_dict(state_dict_fn, names):
+def _save_optimizer_slots(optimizer, state):
+    if optimizer._non_parallel_param_names:
+        state[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
+    if optimizer._parallel_slots:
+        state[_OPTIMIZER_PARALLEL_SLOTS_KEY] = copy.deepcopy(optimizer._parallel_slots)
+
+
+def _preserve_optimizer_slots(state_dict_fn, optimizer):
     state = state_dict_fn()
-    state[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(names)
+    _save_optimizer_slots(optimizer, state)
     return state
 
 
-def _save_merged_optimizer_layout(merged, locations, sources, layouts, extras):
+def _save_merged_optimizer_layout(merged, locations, sources, layouts, extras, ordinary_keys):
     names = sources[0].get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
     if layouts[0].non_parallel_extra_state is not None:
         # ZeRO stores its original order separately from its flattened slots.
@@ -44,6 +52,8 @@ def _save_merged_optimizer_layout(merged, locations, sources, layouts, extras):
         if names is not None and names != original:
             raise ValueError('Inconsistent non-parallel optimizer parameter names in ZeRO metadata')
         names = original
+    if names is None and locations and 'children' in merged['param_groups'][0]:
+        names = _legacy_hybrid_names(ordinary_keys, len(locations))
     if names is not None:
         if len(names) != len(locations):
             raise ValueError('Invalid non-parallel optimizer parameter names')
@@ -52,14 +62,14 @@ def _save_merged_optimizer_layout(merged, locations, sources, layouts, extras):
     if 'children' in merged['param_groups'][0]:
         routes = {}
         for source, layout in zip(sources, layouts):
-            _collect_hybrid_routes(routes, source, layout, extras)
+            _collect_hybrid_routes(routes, source, layout, extras, ordinary_keys)
         merged[_MERGED_HYBRID_ROUTES_KEY] = routes
 
 
 def _align_merged_optimizer_state(optimizer, saved):
     """Reindex sparse slots before trimming them to the target layout."""
     if _MERGED_HYBRID_ROUTES_KEY in saved:
-        _check_hybrid_routes(optimizer, saved[_MERGED_HYBRID_ROUTES_KEY])
+        _check_hybrid_routes(getattr(optimizer, '_param_routes', None), saved[_MERGED_HYBRID_ROUTES_KEY])
     names = saved.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
     if names is None:
         # Old merged files have only positional IDs. Preserve their original convention.
@@ -96,8 +106,7 @@ def _check_non_parallel_param_order(optimizer, state_dict):
 
 def _finalize_optimizer_layout(optimizer, state_dict, total=None):
     """Set local identities on a newly trimmed shard. Never rewrite an input rank file."""
-    if optimizer._non_parallel_param_names:
-        state_dict[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
+    _save_optimizer_slots(optimizer, state_dict)
     if not getattr(optimizer, 'is_hybrid', False):
         return
 
@@ -118,16 +127,36 @@ def _finalize_optimizer_layout(optimizer, state_dict, total=None):
     group['reverse_param_map'] = optimizer._reverse_param_map.copy()
 
 
-def _check_hybrid_routes(optimizer, routes):
-    if not getattr(optimizer, 'is_hybrid', False):
+def _validate_broadcast_layouts(saved, metadata):
+    """Validate every destination stage on the sender before any peer starts receiving."""
+    ordinary = metadata[0][3]
+    for _, layout, target_routes, names_and_positions in metadata:
+        if layout is None:
+            raise ValueError('Optimizer must be provided when loading optimizer state dict.')
+        if names_and_positions != ordinary:
+            raise ValueError('Non-parallel optimizer layout differs across destination ranks')
+        if _MERGED_HYBRID_ROUTES_KEY in saved:
+            _check_hybrid_routes(target_routes, saved[_MERGED_HYBRID_ROUTES_KEY])
+
+
+def _check_hybrid_routes(target_routes, routes):
+    if target_routes is None:
         raise ValueError('Cannot load Hybrid optimizer layout into another optimizer type')
-    for name, route in routes.items():
-        target = optimizer._param_routes.get(name)
-        if target is not None and target != route:
+    for name, target in target_routes.items():
+        route = routes.get(name)
+        if route is not None and target != route:
             raise ValueError(f'Hybrid optimizer layout changed for {name}')
 
 
-def _collect_hybrid_routes(routes, source, layout, extras):
+def _legacy_hybrid_names(ordinary_keys, count):
+    # Old files used model registration order. Buffers or frozen parameters
+    # leave more possible names than slots, so ownership cannot be verified.
+    if len(ordinary_keys) != count:
+        raise ValueError('Cannot verify legacy Hybrid optimizer layout for non-parallel parameters')
+    return list(ordinary_keys)
+
+
+def _collect_hybrid_routes(routes, source, layout, extras, ordinary_keys):
     """Check logical child/group membership even when rank-local IDs must change."""
     from nnscaler.parallel import _NON_PARALLEL_MODULE_ATTR_NAME
 
@@ -151,21 +180,40 @@ def _collect_hybrid_routes(routes, source, layout, extras):
     for prefix, loc in layout.parallel_module_locs.items():
         if not loc.count:
             continue
+        slots = source.get(_OPTIMIZER_PARALLEL_SLOTS_KEY, {}).get(prefix)
         if prefix == _NON_PARALLEL_MODULE_ATTR_NAME:
             extra = layout.non_parallel_extra_state
             prefix = ''
         else:
             extra = extras[tuple(prefix.split('.')) if prefix else ()][layout.rank]
+        # cube_param_names includes frozen parameters. Only the slots
+        # supplied to the optimizer have a child and group assignment.
+        active = {slot: i for i, slot in enumerate(slots)} if slots is not None else None
+        covered = set()
         for i, name in enumerate(extra.cube_param_names):
             local = extra.model_idx2opt_idx[i] if extra.zero else i
             slot = local if isinstance(local, int) else local[0]
+            if active is not None:
+                if slot not in active:
+                    continue
+                slot = active[slot]
+            if not 0 <= slot < loc.count:
+                raise ValueError(f'Cannot verify Hybrid optimizer layout for {name} on source rank {layout.rank}')
+            covered.add(slot)
             original = extra.param_area_map[name].orig_name
             check(f'{prefix}.{original}' if prefix else original, loc.offset + slot)
+        if len(covered) != loc.count:
+            raise ValueError(f'Incomplete Hybrid optimizer layout for {prefix} on source rank {layout.rank}')
 
     if layout.non_parallel_extra_state is None:
         parallel = {i for loc in layout.parallel_module_locs.values() for i in range(loc.offset, loc.offset + loc.count)}
-        slots = (i for i in group['params'] if i not in parallel)
-        for name, slot in zip(source.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY, ()), slots):
+        slots = [i for i in group['params'] if i not in parallel]
+        names = source.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+        if names is None:
+            names = _legacy_hybrid_names(ordinary_keys, len(slots)) if slots else []
+        if len(names) != len(slots):
+            raise ValueError('Incomplete Hybrid optimizer layout for non-parallel parameters')
+        for name, slot in zip(names, slots):
             check(name, slot)
 
 
@@ -630,8 +678,8 @@ def load_from_rank_state_dicts(
         if getattr(optimizer, 'is_hybrid', False):
             routes = {}
             for state, layout in zip(optimizer_state_dicts, opt_extra_states):
-                _collect_hybrid_routes(routes, state, layout, extra_states)
-            _check_hybrid_routes(optimizer, routes)
+                _collect_hybrid_routes(routes, state, layout, extra_states, non_parallel_states)
+            _check_hybrid_routes(optimizer._param_routes, routes)
 
     # non-parallel modules
     model_getters = {
@@ -828,7 +876,9 @@ def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'modul
     return name_map
 
 
-def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_dict: Dict[str, Any]) -> None:
+def _check_optimizer_layout(
+    optimizer: torch.optim.Optimizer, optimizer_state_dict: Dict[str, Any], *, allow_legacy: bool = False,
+) -> None:
     """
     Raise ValueError unless the per-rank optimizer state dict fits the optimizer built by
     `build_optimizer`. The model's extra states do not cover the optimizer side: the parameter
@@ -844,13 +894,15 @@ def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_di
         raise ValueError(f"Cannot check the optimizer state dict: missing {ParallelModule.EXTRA_STATE_KEY}")
     _check_non_parallel_param_order(optimizer, optimizer_state_dict)
     saved = OptimizerExtraState(**optimizer_state_dict[ParallelModule.EXTRA_STATE_KEY])
-    if (optimizer._non_parallel_param_names and _OPTIMIZER_NON_PARALLEL_NAMES_KEY not in optimizer_state_dict
+    if optimizer_state_dict.get(_OPTIMIZER_PARALLEL_SLOTS_KEY, {}) != optimizer._parallel_slots:
+        raise ValueError('Cannot load optimizer: trainable parallel parameter slots changed')
+    if (not allow_legacy and optimizer._non_parallel_param_names and _OPTIMIZER_NON_PARALLEL_NAMES_KEY not in optimizer_state_dict
             and saved.non_parallel_extra_state is None):
         # Positional loading cannot tell which ordinary parameter owned a legacy
         # optimizer slot. The trainer can rebuild these slots from the rank files.
         raise ValueError('Cannot verify the order of legacy non-parallel optimizer parameters')
     for field_name in ('parallel_module_locs', 'non_parallel_param_locs'):
-        if asdict(saved)[field_name] != asdict(current)[field_name]:
+        if getattr(saved, field_name) != getattr(current, field_name):
             raise ValueError(f"Cannot load the optimizer state dict: {field_name} changed")
     if (saved.non_parallel_extra_state is None) != (current.non_parallel_extra_state is None):
         raise ValueError("Cannot load the optimizer state dict: ZeRO for non-parallel parameters was turned on or off")
