@@ -194,13 +194,13 @@ class ComputeConfig:
     use_end2end: bool = False
     # whether to use FBW schedules or FB schedules. Default is False (FB schedules).
     # only effective when `use_end2end` is True and `inference_only` is False.
-    # Only useful for pipeline training with multi-stream scheduling or `use_async_common` is True.
+    # Only useful for pipeline training with multi-stream scheduling or `use_async_comm` is True.
     # This flag is not necessary when you explicitly use FBW-aware schedulers (e.g. zero_bubble).
     # Not supported together with ZeRO-3.
     use_fbw: bool = False
     # whether to use async communication for cross-stage collective operations.
     # This option only works for pipeline.
-    use_async_comm: bool = False
+    use_async_comm: bool = True
     # whether to free a pipeline stage output's storage once it has been sent to the
     # next stage. The tensor stays alive only as a backward root, so this saves one
     # boundary activation per in-flight micro-batch.
@@ -481,6 +481,16 @@ class ComputeConfig:
         torch.save(asdict(cfg), file)
 
     @classmethod
+    def _from_saved_dict(cls, config: Dict[str, Any]) -> 'ComputeConfig':
+        # Before the flag was stored the generator used synchronous transfers.
+        # An old package must not silently match a newly requested async one.
+        return cls(**{'use_async_comm': False, **config})
+
+    def __setstate__(self, state):
+        # Legacy generated modules could pickle ComputeConfig itself.
+        self.__dict__.update({'use_async_comm': False, **state})
+
+    @classmethod
     def safe_load_from_file(cls, file: Union[str, Path], return_none_on_error=True) -> Optional['ComputeConfig']:
         """
         Load the config from file.
@@ -495,7 +505,7 @@ class ComputeConfig:
                     # this can raise if cfg has extra keys.
                     # which means some fields of ComputeConfig has been removed(we should avoid this).
                     # in this case, we just return None.
-                    return cls(**cfg)
+                    return cls._from_saved_dict(cfg)
                 return cfg
             except Exception as e:
                 if not return_none_on_error:
@@ -1723,7 +1733,7 @@ class OptimizerExtraState:
             for k, v in self.parallel_module_locs.items()
         }
         self.parallel_module_configs = {
-            k: ComputeConfig(**v) if isinstance(v, dict) else v
+            k: ComputeConfig._from_saved_dict(v) if isinstance(v, dict) else v
             for k, v in self.parallel_module_configs.items()
         }
         if self.non_parallel_extra_state is not None and isinstance(self.non_parallel_extra_state, dict):

@@ -373,3 +373,53 @@ def test_trainer_args_precision_with_grad():
     assert args.grad_dtype == torch.float32
     assert args.param_dtype == torch.bfloat16
     assert args.buffer_dtype == torch.bfloat16
+
+
+def test_pipeline_comm_default_and_submodule_overrides():
+    from nnscaler.flags import CompileFlag
+    from nnscaler.parallel import _compile_flags
+
+    default = ComputeConfig(1, 1)
+    assert default.use_async_comm is True
+    assert default.use_async_reducer is False
+    assert OptionalComputeConfig().resolve(default).use_async_comm is True
+    sync = OptionalComputeConfig(use_async_comm=False).resolve(default)
+    assert sync.use_async_comm is False
+    assert OptionalComputeConfig().resolve(sync).use_async_comm is False
+    with _compile_flags(default):
+        assert CompileFlag.async_comm is True
+        with _compile_flags(sync):
+            assert CompileFlag.async_comm is False
+        assert CompileFlag.async_comm is True
+
+
+@pytest.mark.parametrize('as_object', [False, True])
+@pytest.mark.parametrize('saved', [False, True, None])
+def test_pipeline_comm_saved_config(tmp_path, as_object, saved):
+    from dataclasses import asdict
+
+    cfg = ComputeConfig(1, 1, use_async_comm=saved is True)
+    fields = asdict(cfg)
+    if saved is None:
+        del fields['use_async_comm']
+        del vars(cfg)['use_async_comm']
+    path = tmp_path / 'compute_config.pt'
+    torch.save(cfg if as_object else fields, path)
+    loaded = ComputeConfig.safe_load_from_file(path, return_none_on_error=False)
+    assert loaded.use_async_comm is (saved is True)
+    assert ComputeConfig.safe_equals(loaded, ComputeConfig(1, 1)) is (saved is True)
+
+
+@pytest.mark.parametrize('saved', [False, True, None])
+def test_saved_pipeline_comm_in_checkpoint_metadata(saved):
+    from dataclasses import asdict
+    from nnscaler.parallel import OptimizerExtraState
+    from nnscaler.runtime.module import ParallelModuleConfig
+
+    fields = asdict(ComputeConfig(1, 1, use_async_comm=saved is True))
+    if saved is None:
+        del fields['use_async_comm']
+    module = ParallelModuleConfig(0, fields, {}, {}, [])
+    optimizer = OptimizerExtraState(0, 'AdamW', {}, {'model': fields})
+    assert module.compute_config.use_async_comm is (saved is True)
+    assert optimizer.parallel_module_configs['model'].use_async_comm is (saved is True)

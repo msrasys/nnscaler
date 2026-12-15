@@ -11,7 +11,7 @@ from nnscaler.ir.cten import IRCell, IRTensor, IRObject
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
-from nnscaler.ir.adapter.prim import CommPrim
+from nnscaler.ir.adapter.prim import CommPrim, ObjectBroadcastPrim, ObjectMovePrim
 
 from nnscaler.graph.segment import IRSegment
 
@@ -389,7 +389,8 @@ class FuncEmission(CodeEmission):
             if is_autograd_adapter and autograd_extra_args:
                 itensors = ', '.join(autograd_extra_args + [itensors])
             prim_kwargs = dict(prim.kwargs)
-            if async_op and isinstance(prim, CommPrim):
+            # Object-list transports are synchronous and have no tensor handle to wait on.
+            if async_op and isinstance(prim, CommPrim) and not isinstance(prim, (ObjectMovePrim, ObjectBroadcastPrim)):
                 prim_kwargs['async_op'] = True
                 pending.update(out.tid for out in prim.outputs() if isinstance(out, IRTensor))
             kwargs = self.kwargs_name(**prim_kwargs)
