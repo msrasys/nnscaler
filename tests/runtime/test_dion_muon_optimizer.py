@@ -338,3 +338,24 @@ def test_resume_next_step_matches_uninterrupted_training():
             restored.state[actual]['momentum'],
             optimizer.state[expected]['momentum'],
         )
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA required'))])
+def test_flat_momentum_restored_to_owned_storage(device):
+    flat, parameters = _make_flattened_param(
+        [torch.zeros(2, 4), torch.zeros(2, 2)], dtype=torch.float32, device=device, padding=4,
+    )
+    optimizer = DionMuon([flat], newton_schulz_func=_identity_newton_schulz,
+                         use_triton=False, use_polar_express=False)
+    saved = optimizer.state_dict()
+    momentum = torch.arange(16, dtype=torch.float32)
+    saved['state'][0]['momentum'] = momentum
+    optimizer.load_state_dict(saved)
+    for p, start in zip(parameters, (0, 8)):
+        restored = optimizer.state[p]['momentum']
+        assert restored.device.type == device
+        assert torch.equal(restored.cpu().flatten(), momentum[start:start + p.numel()])
+        restored.zero_()
+    assert torch.equal(momentum, torch.arange(16, dtype=torch.float32))
+    assert saved['state'][0]['momentum'] is momentum

@@ -4,7 +4,7 @@
 import copy
 import logging
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from collections import defaultdict
 from collections.abc import Mapping
 from functools import partial
@@ -760,17 +760,13 @@ def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'modul
     differ. Return the mapping from old to current local names, or raise ValueError.
     """
     def attr_meta_identity(meta: AttrMeta) -> tuple:
-        key = asdict(meta)
-        # Remove tensor ID from the key as it is not used for identity
-        key.pop('tid', None)
-        # slice is not hashable in old versions of Python
-        key['slicers'] = tuple((s.start, s.stop, s.step) for s in meta.slicers)
-        return tuple(key.values())
+        # Exclude the generated tensor ID. These values are immutable, so
+        # comparing them requires no deep copy of the checkpoint metadata.
+        return (meta.is_param, meta.orig_name, meta.shape, _track_id(meta.slicers),
+                meta.val_chunks, meta.dtype, meta.sub_shape)
 
     def zero3_attr_meta_identity(meta: Zero3AttrMeta) -> tuple:
-        key = asdict(meta)
-        key.pop('attr_name', None)
-        return tuple(key.values())
+        return meta.orig_name, meta.start, meta.end, meta.chunk_size
 
     if old.rank != current.rank:
         raise ValueError(f"Cannot align {label}: checkpoint rank changed")
@@ -850,7 +846,7 @@ def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_di
         # optimizer slot. The trainer can rebuild these slots from the rank files.
         raise ValueError('Cannot verify the order of legacy non-parallel optimizer parameters')
     for field_name in ('parallel_module_locs', 'non_parallel_param_locs'):
-        if asdict(saved)[field_name] != asdict(current)[field_name]:
+        if getattr(saved, field_name) != getattr(current, field_name):
             raise ValueError(f"Cannot load the optimizer state dict: {field_name} changed")
     if (saved.non_parallel_extra_state is None) != (current.non_parallel_extra_state is None):
         raise ValueError("Cannot load the optimizer state dict: ZeRO for non-parallel parameters was turned on or off")

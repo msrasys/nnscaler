@@ -355,9 +355,11 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
             # param groups can be changed (for example, the compute config is changed)
             # state_dict for HybridOptimizer is already well organized,
             # here we will carefully dispatch parameters to each optimizer.
-            current_state_dict = self.optimizers[idx].state_dict()
-            for pg, current_pg in zip(sd['param_groups'], current_state_dict['param_groups']):
-                pg['params'] = current_pg['params'][:]  # make a copy
+            # These serialized IDs were recorded when building _param_map.
+            # Calling state_dict() just to recover them would also flatten
+            # the entire live Muon state into temporary CPU buffers.
+            for pg, ids in zip(sd['param_groups'], self._child_param_ids[idx]):
+                pg['params'] = ids.copy()
 
         for param_idx, param_state in state_dict['state'].items():
             opt_idx, param_state_idx = self._param_map[param_idx]

@@ -144,7 +144,16 @@ class MuonMixin:
             tensor = flat_state[key]
             if dtype is not None:
                 tensor = tensor.to(dtype=dtype)
-            embeded_states = fpi.unflatten(tensor, device='cpu')
+            # Optimizer.load_state_dict moves momentum to the parameter's
+            # device. Borrow CPU slices only when it must copy them to CUDA.
+            # Preserve independent storage for CPU optimizers and custom hooks.
+            params = self.param_groups[0]['params']
+            borrow = (
+                tensor.device.type == 'cpu' and tensor.is_contiguous()
+                and not getattr(self, '_optimizer_load_state_dict_pre_hooks', None)
+                and all(params[i].is_cuda for i in param_indices)
+            )
+            embeded_states = fpi.unflatten(tensor, device='cpu', copy=not borrow)
             for param_idx, embeded_state in zip(param_indices, embeded_states):
                 new_state_dict[param_idx] = {key: embeded_state}
 
@@ -170,6 +179,8 @@ class MuonMixin:
         This is necessary to be compatible with other state dict related functions
         such as merge_state_dict
         """
+        state_dict = dict(state_dict)
+        state_dict['param_groups'] = [dict(pg) for pg in state_dict['param_groups']]
         state_dict['state'] = self._unflatten_state(
             state_dict['state'],
             self.momentum_buffer_name,
