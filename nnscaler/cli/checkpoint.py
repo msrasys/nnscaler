@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import heapq
+import importlib
+import json
 import logging
 import os
 import sys
@@ -28,9 +30,10 @@ import torch.distributed
 
 import nnscaler
 from nnscaler.cli.trainer import Trainer, TrainerArgs
-from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat
+from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat, register_serialization_runner
 from nnscaler.parallel import _merge_state_dicts, _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
 from nnscaler.runtime.io import MappedTensorDeallocator
+from nnscaler.utils import load_type
 
 
 logger = logging.getLogger(__name__)
@@ -188,18 +191,40 @@ def _evict_tensors(deallocator: MappedTensorDeallocator, obj) -> None:
             _evict_tensors(deallocator, v)
 
 
+def _build_checkpointer(
+    serializer: str | None, serializer_args: str | None, init_module: str | None,
+) -> Checkpointer:
+    if init_module:
+        importlib.import_module(init_module)
+    if serializer:
+        parts = []
+        for part in serializer.split(':'):
+            if part and '.' in part and part not in Checkpointer.REGISTERED_RUNNERS:
+                runner_cls = load_type(part)
+                register_serialization_runner(runner_cls)
+                part = runner_cls.name
+            parts.append(part)
+        serializer = ':'.join(parts)
+    parsed_args = None
+    if serializer_args is not None:
+        parsed_args = json.loads(serializer_args)
+        if not isinstance(parsed_args, dict):
+            raise ValueError("--serializer-args must be a JSON object")
+    return Checkpointer(serializer=serializer, serializer_args=parsed_args)
+
+
 @torch.no_grad()
 def _merge_to_index(
     source: Path,
     output: Path,
     *,
+    checkpointer: Checkpointer,
     model_only: bool,
     max_shard_size: int,
     worker_id: int,
     num_workers: int,
 ) -> None:
     _, save_part = IndexCheckpointFormat.resolve_part_handlers(output)
-    checkpointer = Checkpointer()
 
     output.parent.mkdir(parents=True, exist_ok=True)
     files = _list_rank_files(source, checkpointer)
@@ -219,10 +244,18 @@ def _merge_to_index(
     written: list[Path] = []
     try:
         for idx in my_indices:
-            shard_path, part, _ = tasks[idx]
+            shard_path, part, est_bytes = tasks[idx]
+            if est_bytes > max_shard_size:
+                logger.warning(
+                    "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
+                    shard_path, est_bytes, max_shard_size,
+                )
             written.append(shard_path)
-            IndexCheckpointFormat.save_shard(part, shard_path, save_part, max_shard_size)
+            IndexCheckpointFormat.save_shard(
+                part, shard_path, lambda obj, f: checkpointer.runner.run_save(save_part, obj, f),
+            )
             _evict_tensors(deallocator, raw_inputs)
+        checkpointer.flush()
     except BaseException:
         for shard_path in written:
             shard_path.unlink(missing_ok=True)
@@ -240,11 +273,15 @@ def _merge_checkpoint(argv):
     parser.add_argument('output', type=Path, help='Output checkpoint file (use .<suffix>.index for sharded/multi-worker output)')
     parser.add_argument('--model-only', action='store_true', help='Merge model weights only')
     parser.add_argument('--max-shard-size', type=str, default=None, help='Target shard size for .index output (default 4GB; bare numbers default to binary MB)')
+    parser.add_argument('--serializer', type=str, default=None, help='SerializationRunner name/class path (supports load:save hybrid syntax, e.g. split:)')
+    parser.add_argument('--serializer-args', type=str, default=None, help='JSON dict of keyword arguments for --serializer')
+    parser.add_argument('--init-module', type=str, default=None, help='Module to import before loading checkpoints (e.g. to register custom formats/runners)')
     parser.add_argument('--num-workers', type=int, default=None, help='Total number of workers (for standalone multi-process/multi-node merge)')
     parser.add_argument('--worker-id', type=int, default=None, help='0-based worker index in [0, num-workers)')
     args = parser.parse_args(argv)
 
     max_shard_size = IndexCheckpointFormat.parse_size(args.max_shard_size or '4GB')
+    checkpointer = _build_checkpointer(args.serializer, args.serializer_args, args.init_module)
 
     if args.num_workers is not None or args.worker_id is not None:
         if args.num_workers is None:
@@ -271,6 +308,7 @@ def _merge_checkpoint(argv):
         _merge_to_index(
             args.source,
             args.output,
+            checkpointer=checkpointer,
             model_only=args.model_only,
             max_shard_size=max_shard_size,
             worker_id=worker_id,
@@ -279,7 +317,6 @@ def _merge_checkpoint(argv):
     else:
         if args.max_shard_size is not None:
             logger.warning("--max-shard-size is ignored for non-.index output: %s", args.output)
-        checkpointer = Checkpointer()
         files = _list_rank_files(args.source, checkpointer)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         Trainer.merge_checkpoint(files, args.output, model_only=args.model_only, checkpointer=checkpointer)

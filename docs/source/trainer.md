@@ -1289,6 +1289,9 @@ With `--num-workers` / `--worker-id`, workers need no network coordination—onl
 worker 0 writes the `.index` entry file. With `torchrun`, replace `--standalone` with
 `--nnodes=2 --node-rank=<0-or-1> --master-addr=<host> --master-port=<port>` for multiple nodes.
 The suffix before `.index` selects any registered shard format (e.g., `.ckpt.index` or `.safetensors.index`).
+If the checkpoints use a custom `SerializationRunner`, pass `--serializer`
+(a registered name or fully-qualified class path, supporting `load:save` hybrid syntax such as
+`ckpt.SplitSerializationRunner:`), `--serializer-args` (JSON dict), and/or `--init-module`.
 Use `--model-only` to export model weights without optimizer or training metadata, and
 `--max-shard-size` (default `4GB`; bare numbers default to binary MB, `1MB = 1024^2` bytes) to set the target shard size.
 The `.index` merge path reads one copy per replicated shard without cross-checking replica equality.

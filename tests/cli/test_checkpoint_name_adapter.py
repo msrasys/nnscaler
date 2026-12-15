@@ -220,6 +220,32 @@ def test_load_and_merge_scalar_checkpoint(tmp_path, save_type):
     launch_torchrun(2, _scalar_checkpoint_worker, str(tmp_path), save_type)
 
 
+class SplitRankRunner:
+    name: str = 'split_rank_test'
+
+    def __init__(self, require_opt: bool = False):
+        self.require_opt = require_opt
+
+    def run_load(self, load_func, f, *, device='cpu'):
+        other = load_func(f, device=device)
+        model = load_func(str(f) + '.model', device=device)
+        opt_path = Path(str(f) + '.opt')
+        if self.require_opt and not opt_path.exists():
+            raise FileNotFoundError(opt_path)
+        opt = load_func(opt_path, device=device) if opt_path.exists() else None
+        return {'model': model, 'optimizer': opt, **other}
+
+    def run_save(self, save_func, obj, f):
+        other = {k: v for k, v in obj.items() if k not in ('model', 'optimizer')}
+        save_func(obj['model'], str(f) + '.model')
+        if obj.get('optimizer') is not None:
+            save_func(obj['optimizer'], str(f) + '.opt')
+        save_func(other, f)
+
+    def flush(self):
+        pass
+
+
 def _merge_cli_source_worker(savedir):
     savedir = Path(savedir)
     trainer = _train(savedir, 2, 1, 'deduped', 'source', 1)
@@ -302,3 +328,26 @@ def test_checkpoint_merge_cli(tmp_path):
     st_loaded = checkpointer.load(st_ckpt)
     assert set(st_loaded.keys()) == {'model'}
     assert_equal(loaded['model'], st_loaded['model'])
+
+    # Custom SerializationRunner via --serializer / --serializer-args (hybrid `load:save` syntax)
+    from nnscaler.cli.serialization import register_serialization_runner
+    register_serialization_runner(SplitRankRunner)
+    split_src = tmp_path / 'split_source'
+    split_src.mkdir()
+    split_cp = Checkpointer(serializer=SplitRankRunner.name)
+    for rank_file in sorted(source_dir.glob('*.ckpt')):
+        split_cp.save(checkpointer.load(rank_file), split_src / rank_file.name)
+    split_out = tmp_path / 'merged_from_split' / 'merged.ckpt.index'
+    subprocess.run(
+        [
+            sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(split_src), str(split_out),
+            '--serializer', 'tests.cli.test_checkpoint_name_adapter.SplitRankRunner:',
+            '--serializer-args', '{"load_args": {"require_opt": true}}',
+            '--max-shard-size', '0.00002MB',
+        ],
+        check=True,
+    )
+    split_loaded = checkpointer.load(split_out)
+    assert_equal(loaded['model'], split_loaded['model'])
+    assert_equal(loaded['optimizer'], split_loaded['optimizer'])

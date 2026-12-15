@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Protocol, Type
+from itertools import takewhile
 from pathlib import Path
 import json
 import math
@@ -317,14 +318,8 @@ class IndexCheckpointFormat:
         return index, tasks
 
     @classmethod
-    def save_shard(cls, part: dict, shard_path: Path, save_func: _SaveProc, max_shard_size: int) -> None:
+    def save_shard(cls, part: dict, shard_path: Path, save_func: _SaveProc) -> None:
         save_func(cls._materialize(part), shard_path)
-        size = shard_path.stat().st_size
-        if size > max_shard_size:
-            logger.warning(
-                "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
-                shard_path, size, max_shard_size,
-            )
 
     @staticmethod
     def write_index(path: Path, index: dict[str, list[str]]) -> None:
@@ -376,8 +371,13 @@ class IndexCheckpointFormat:
         _, save_part = cls.resolve_part_handlers(path)
         limit = cls.parse_size(max_shard_size)
         index, tasks = cls.plan_shards(obj, path, limit)
-        for shard_path, part, _ in tasks:
-            cls.save_shard(part, shard_path, save_part, limit)
+        for shard_path, part, est_bytes in tasks:
+            if est_bytes > limit:
+                logger.warning(
+                    "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
+                    shard_path, est_bytes, limit,
+                )
+            cls.save_shard(part, shard_path, save_part)
         cls.write_index(path, index)
 
 
@@ -715,14 +715,19 @@ def convert_format(
         device (`str`, *optional*, defaults to `"cpu"`):
             The device on which you want the tensors.
     """
-    src_format = Checkpointer.get_format(Path(src).suffix)
-    dst_format = Checkpointer.get_format(Path(dst).suffix)
+    known = set(Checkpointer.SUFFIX_MAP) | set(Checkpointer.SUFFIX_HANDLERS)
 
-    if src_format == dst_format and src_serializer == dst_serializer:
+    def _format_suffixes(p: Path) -> tuple[str, ...]:
+        suffixes = tuple(takewhile(known.__contains__, reversed(p.suffixes)))
+        if not suffixes:
+            raise ValueError(f"Unsupported checkpoint suffix: {p.suffix}")
+        return suffixes
+
+    if _format_suffixes(Path(src)) == _format_suffixes(Path(dst)) and src_serializer == dst_serializer:
         raise ValueError("Input and output formats and serializers are the same, no conversion needed.")
 
-    src_checkpointer = Checkpointer(format=src_format, serializer=src_serializer, serializer_args=src_serializer_args)
-    dst_checkpointer = Checkpointer(format=dst_format, serializer=dst_serializer, serializer_args=dst_serializer_args)
+    src_checkpointer = Checkpointer(serializer=src_serializer, serializer_args=src_serializer_args)
+    dst_checkpointer = Checkpointer(serializer=dst_serializer, serializer_args=dst_serializer_args)
 
     obj = src_checkpointer.load(src, device=device)
     dst_checkpointer.save(obj, dst)
