@@ -20,7 +20,7 @@ import contextlib
 import _operator # required by eval()
 import nnscaler  # required by eval()
 from nnscaler.graph.function.dimops import IRDimops
-from nnscaler.ir.cten import IRTensor, IRObject
+from nnscaler.ir.cten import IRTensor, IRObject, IRExpr
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.graph.parser.register import CustomizedOps
 from nnscaler.graph.tracer.metadata import AutocastInfo
@@ -92,7 +92,7 @@ def get_func(node: IRFwOperation) -> Tuple[Callable, Shapes, DTypes, Dict]:
 
     # TODO: this function should rewrite with pytree
     def extract_val(val: Union[IRObject, Any]) -> Any:
-        if isinstance(val, IRObject):
+        if isinstance(val, (IRObject, IRExpr)):
             return extract_val(val.value)
         elif isinstance(val, tuple):
             return tuple([extract_val(v) for v in val])

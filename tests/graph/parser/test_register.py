@@ -9,7 +9,7 @@ from nnscaler.graph.function.dimops import DimopSplit, TransformRule
 from nnscaler.graph.parser.mapping import SignFx2Op
 from nnscaler.graph.parser.register import CustomizedOps, _get_torch_op_aliases
 from nnscaler.utils import get_full_qualified_name, load_type
-from nnscaler.ir.cten import IRObject
+from nnscaler.ir.cten import IRObject, IRExpr
 import tempfile
 import torch
 import torch.nn.functional as F
@@ -171,17 +171,17 @@ def test_register_partition_const_kwarg_identifier():
     with tempfile.TemporaryDirectory() as tempdir:
         ir_graph = convert_model(model, {'x': torch.rand(40, 10), 'y': torch.rand(4)}, tempdir, False)
 
-        # the default modifier, and a special one that gets the value of the constant IRObject
+        # the default modifier, and a special one that computes h // num on an IRObject without folding
         for name in ('mock_view_with_obj', 'mock_view_with_rule'):
             node = ir_graph.select(name=name)[0]
             assert isinstance(node.kwargs['h'], IRObject) and node.kwargs['h'].is_constant
             assert node.kwargs['h'].value == 4
             sub_nodes = ir_graph.partition(node, node.algorithm('dim'), idx=0, dim=0, num=2)
             for sub_node in sub_nodes:
-                assert sub_node.kwargs['h'] == 2
+                h_arg = sub_node.kwargs['h']
+                assert isinstance(h_arg, IRExpr) and h_arg.value == 2
 
 
-@pytest.mark.xfail(strict=True, reason='partitioning an identifier given by a dynamic argument is not supported')
 @replace_all_device_with('cpu')
 def test_register_partition_dynamic_kwarg_identifier():
     model = MockModelObj()
@@ -194,8 +194,94 @@ def test_register_partition_dynamic_kwarg_identifier():
         sub_nodes = ir_graph.partition(node, node.algorithm('dim'), idx=0, dim=0, num=2)
         assert sub_nodes is not None
         for sub_node in sub_nodes:
-            # the partitioned h must be computed from the runtime h, instead of a traced number
-            assert not isinstance(sub_node.kwargs['h'], int)
+            # the partitioned h is a runtime IRExpr computed from h, instead of a traced number
+            h_arg = sub_node.kwargs['h']
+            assert isinstance(h_arg, IRExpr) and h_arg.value == 2
+        # nested partitioning chains IRExpr cleanly: ((h // 2) // 2)
+        nested = ir_graph.partition(sub_nodes[0], sub_nodes[0].algorithm('dim'), idx=0, dim=0, num=2)
+        for sub_node in nested:
+            h_arg = sub_node.kwargs['h']
+            assert isinstance(h_arg, IRExpr) and h_arg.value == 1
+
+
+@replace_all_device_with('cpu')
+def test_register_partition_dynamic_kwarg_codegen():
+    import glob
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import OpPlan, OpPartition, get_pas_ops
+
+    class DynViewModel(torch.nn.Module):
+        def forward(self, x: torch.Tensor, h: int):
+            return mock_view_with_obj(x, h=h) + mock_view_with_rule(x, h=h)
+
+    def pas_tp(graph, cfg):
+        for op in get_pas_ops(graph):
+            if op.name in ('mock_view_with_obj', 'mock_view_with_rule'):
+                yield OpPlan(op, partition=OpPartition(input=0, dim=0))
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        parallelize(
+            DynViewModel(),
+            {'x': torch.randn(40, 10), 'h': 4},
+            pas_tp,
+            ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+            gen_savedir=tempdir,
+            load_module=False,
+        )
+        gencodes = sorted(glob.glob(f'{tempdir}/**/gencode*.py', recursive=True))
+        assert len(gencodes) == 2
+        for path in gencodes:
+            code = open(path).read()
+            assert 'mock_view_with_rule(' in code
+            # the default modifier checks the runtime h is divisible, the custom one divides it as written
+            assert 'mock_view_with_obj(' in code and 'h=nnscaler.runtime.function.exact_div(h_' in code
+            assert ' // 2)' in code
+
+
+@replace_all_device_with('cpu')
+def test_creator_partition_container_size_irobject():
+    import glob
+    from nnscaler.graph.function import function as F_op
+    from nnscaler.parallel import ComputeConfig, parallelize
+    from nnscaler.policies import OpPlan, OpPartition, get_pas_ops
+
+    # 1. Constant whole-container IRObject size (e.g. constant_folding=False)
+    for is_const in (True, False):
+        sz_obj = IRObject(name='sz', value=(8, 4), is_constant=is_const)
+        op = F_op.Zeros(sz_obj)
+        op.set_output(0, op.output(0).tosub())
+        subs = op.algorithm('dim').instantiate(idx=0, dim=0, num=2)
+        for sub in subs:
+            assert isinstance(sub.kwargs['size'], IRExpr) and sub.kwargs['size'].value == (4, 4)
+        # nested partition along dim 1
+        nested = subs[0].algorithm('dim').instantiate(idx=0, dim=1, num=2)
+        for sub in nested:
+            assert isinstance(sub.kwargs['size'], IRExpr) and sub.kwargs['size'].value == (4, 2)
+
+    # 2. End-to-end 2-way TP codegen for dynamic whole-container size
+    class DynSizeZerosModel(torch.nn.Module):
+        def forward(self, sz: tuple):
+            return torch.zeros(sz)
+
+    def pas_tp(graph, cfg):
+        for op in get_pas_ops(graph):
+            if op.signature == 'nnscaler.runtime.function.zeros':
+                yield OpPlan(op, partition=OpPartition(input=0, dim=0))
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        parallelize(
+            DynSizeZerosModel(),
+            {'sz': (8, 4)},
+            pas_tp,
+            ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+            gen_savedir=tempdir,
+            load_module=False,
+        )
+        gencodes = sorted(glob.glob(f'{tempdir}/**/gencode*.py', recursive=True))
+        assert len(gencodes) == 2
+        for path in gencodes:
+            code = open(path).read()
+            assert 'size=nnscaler.runtime.function.partition_size(sz_' in code
 
 def test_emit_context():
     from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
@@ -330,6 +416,115 @@ def test_transform_rule():
         sub2, sub3 = ir_graph.partition(add_node1, add_node1.algorithm('dim'), idx=0, dim=1, num=2)
         assert sub2.kwargs['z'] == 10
         assert sub3.kwargs['z'] == 10
+
+
+class _DynViewRuntimeModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = torch.nn.Linear(10, 10)
+
+    def forward(self, x: torch.Tensor, h: int):
+        x = self.fc(x)
+        return mock_view_with_obj(x, h=h) + mock_view_with_rule(x, h=h)
+
+
+class _DynCreatorRuntimeModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.randn(4))
+
+    def forward(self, sz: tuple):
+        return torch.ones(sz, device='cuda') * self.w
+
+
+def _pas_dynamic_kwarg_runtime(graph, cfg):
+    from nnscaler.policies import OpPlan, OpPartition, get_pas_ops
+
+    for op in get_pas_ops(graph):
+        if op.name in ('mock_view_with_obj', 'mock_view_with_rule', 'ones'):
+            yield OpPlan(op, partition=OpPartition(input=0, dim=0))
+
+
+def _worker_dynamic_kwarg_runtime(gen_dir: str):
+    from nnscaler.parallel import ComputeConfig, parallelize
+
+    nnscaler.init()
+    torch.manual_seed(42)
+    m1 = _DynViewRuntimeModel()
+    ref1 = _DynViewRuntimeModel()
+    ref1.load_state_dict(m1.state_dict())
+    ref1.cuda()
+
+    pm1 = parallelize(
+        m1,
+        {'x': torch.randn(40, 10), 'h': 4},
+        _pas_dynamic_kwarg_runtime,
+        ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+        gen_savedir=f'{gen_dir}/view',
+        load_module=True,
+    )
+    pm1.cuda()
+
+    # Run with a different h (4 -> 8) and compare outputs, input grad, and parameter grads against eager.
+    torch.manual_seed(123)
+    x = torch.randn(40, 10, device='cuda', requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    out = pm1(x, 8)
+    out_ref = ref1(x_ref, 8)
+    assert out.shape == out_ref.shape == (8, 50)
+    assert torch.allclose(out, out_ref, atol=1e-5, rtol=1e-5)
+
+    out.sum().backward()
+    out_ref.sum().backward()
+    pm1.sync_grad()
+    assert torch.allclose(x.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    for (n, p), (_, pr) in zip(pm1.named_parameters(), ref1.named_parameters()):
+        assert torch.allclose(p.grad, pr.grad, atol=1e-5, rtol=1e-5), n
+
+    # Non-divisible h must be rejected by exact_div at runtime.
+    with pytest.raises(ValueError, match='not divisible'):
+        pm1(x.detach(), 5)
+
+    # Creator op with whole-container dynamic size tuple (`partition_size`).
+    torch.manual_seed(42)
+    m2 = _DynCreatorRuntimeModel()
+    ref2 = _DynCreatorRuntimeModel()
+    ref2.load_state_dict(m2.state_dict())
+    ref2.cuda()
+
+    pm2 = parallelize(
+        m2,
+        {'sz': (8, 4)},
+        _pas_dynamic_kwarg_runtime,
+        ComputeConfig(plan_ngpus=2, runtime_ngpus=2),
+        gen_savedir=f'{gen_dir}/creator',
+        load_module=True,
+    )
+    pm2.cuda()
+
+    out2 = pm2((12, 4))
+    out2_ref = ref2((12, 4))
+    assert out2.shape == out2_ref.shape == (12, 4)
+    assert torch.allclose(out2, out2_ref, atol=1e-5, rtol=1e-5)
+
+    out2.sum().backward()
+    out2_ref.sum().backward()
+    pm2.sync_grad()
+    pm2_w = next(pm2.parameters())
+    assert torch.allclose(pm2_w.grad, ref2.w.grad, atol=1e-5, rtol=1e-5)
+
+    # Non-divisible size dim must be rejected by partition_size at runtime.
+    with pytest.raises(ValueError, match='not divisible'):
+        pm2((5, 4))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason='requires >= 2 GPUs')
+def test_register_partition_dynamic_kwarg_runtime_2gpu():
+    from ...launch_torchrun import launch_torchrun
+
+    with tempfile.TemporaryDirectory() as tempdir:
+        launch_torchrun(2, _worker_dynamic_kwarg_runtime, tempdir)
+
 
 
 def mock_select(x: torch.Tensor, selected_rows: torch.Tensor):

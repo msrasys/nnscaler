@@ -91,7 +91,7 @@ import string
 import logging
 from itertools import dropwhile
 
-from nnscaler.ir.cten import IRTensor, IRObject, ValueTrack
+from nnscaler.ir.cten import IR, IRTensor, IRObject, ValueTrack
 from nnscaler.ir.operator import IRFwOperation
 
 
@@ -958,8 +958,7 @@ class IRDimops(IRFwOperation):
         # An IRObject argument is kept in kwargs, so the generated code takes its runtime value,
         # and the value tracker relates the dims of this identifier to its track.
         # Replacing it with the traced value would bake that value into the generated code.
-        arg = kwargs[identifier]
-        length = arg.value if isinstance(arg, IRObject) else arg
+        length = IR.try_unwrap(kwargs[identifier])
         if not isinstance(length, int):
             raise ValueError(
                 f"Function {signature}: identifier {identifier} in kwargs "

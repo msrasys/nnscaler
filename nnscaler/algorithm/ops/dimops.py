@@ -8,7 +8,7 @@ from nnscaler.algorithm.generics import GenericDistAlgo
 
 from nnscaler.graph.function.dimops import IRDimops, DimAnno, DimopSplit, TransformRule
 from nnscaler.ir.tensor import IRSubTensor
-from nnscaler.ir.cten import IR, IRTensor, IRObject
+from nnscaler.ir.cten import IR, IRTensor, IRObject, IRExpr
 from nnscaler.ir.operator import IRFwOperation
 from nnscaler.graph import IRGraph
 from collections import deque
@@ -115,14 +115,6 @@ class DimSplitEinops(GenericDistAlgo):
             adim, reduce = self.get_identifier_reduce(idx, dim, num)
             if adim is None: return False
             dimlen = node.anno.getlen(adim)
-            arg = node.kwargs.get(adim)
-            if IR.is_object(arg) and not arg.is_constant:
-                # The rules (default or special) rewrite the argument of the identifier,
-                # but a dynamic argument is a runtime value that cannot be rewritten,
-                # and replacing it with its traced value would bake that value.
-                # TODO: support it by an argument computed at runtime (e.g. `h // num`),
-                # which needs the generated code to emit such expressions.
-                return False
             # first check node special rules first
             for rule in node.transform_rules:
                 splits = rule.inputs() + rule.outputs()
@@ -183,14 +175,22 @@ class DimSplitEinops(GenericDistAlgo):
         for nid in range(num):
             inputs = [t[nid] for t in ins]
             outputs = [t[nid] for t in ous]
-            # Modifiers (including those of registered ops) compute the new arguments from values,
-            # so a constant IRObject argument is given as its value.
-            # A dynamic one of the partitioned identifier is refused by `satisfy`.
+            # Wrap numeric IRObject kwargs in a leaf `IRExpr` so modifiers can compute
+            # runtime expressions (e.g. `kwargs['h'] // num`) without baking traced values
+            # or losing untouched IRObjects under `constant_folding=False`.
+            # An `IRExpr` only supports arithmetic (see `IRExpr`).
             node_kwargs = {
-                k: v.value if IR.is_object(v) and v.is_constant else v
+                k: IRExpr.leaf(v)
+                if IR.is_object(v) and isinstance(v.value, (int, float)) and not isinstance(v.value, bool)
+                else v
                 for k, v in node.kwargs.items()
             }
             kwargs = rule.modifier()(node_kwargs, idx, dim, num, nid)
+            # Extract the actual values from IRExpr leaves after applying the modifier.
+            kwargs = {
+                k: v.operands[0] if isinstance(v, IRExpr) and v.op is None else v
+                for k, v in kwargs.items()
+            }
             sub_node: IRDimops = node.new(inputs, outputs, no_grad_reduce_inputs=rule.no_grad_reduce_inputs, **kwargs)
             sub_node.verify_shape()
             sub_nodes.append(sub_node)
@@ -267,10 +267,9 @@ class DimSplitEinops(GenericDistAlgo):
             updated_kwargs = dict(**kwargs)
             if adim in updated_kwargs:
                 arg = updated_kwargs[adim]
-                # a constant IRObject has a fixed value (a dynamic one is refused by `satisfy`)
-                arg = arg.value if isinstance(arg, IRObject) else arg
-                assert arg % num == 0, f"cannot set kwargs: {adim}: {arg} % num ({num}) != 0"
-                updated_kwargs[adim] = arg // num
+                val = IR.try_unwrap(arg)
+                assert val % num == 0, f"cannot set kwargs: {adim}: {val} % num ({num}) != 0"
+                updated_kwargs[adim] = IRExpr.exact_div(arg, num)
             return updated_kwargs
 
         # collect inputs whose grad should not be reduced when splitting on adim
