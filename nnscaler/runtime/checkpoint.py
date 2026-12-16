@@ -281,6 +281,19 @@ class _ModuleStateReader:
         model_states: List[Dict[str, Any]],
         optimizer_states: Optional[List[Dict[str, Any]]] = None,
     ):
+        if not extra_states:
+            raise ValueError("Expected at least one rank extra state.")
+        cc = extra_states[0].compute_config
+        if model_states and len(extra_states) < cc.module_dedup_group_size:
+            raise ValueError(
+                f"Incomplete model checkpoints: expected at least {cc.module_dedup_group_size} ranks, "
+                f"got {len(extra_states)}"
+            )
+        if optimizer_states is not None and len(extra_states) < cc.optimizer_dedup_group_size:
+            raise ValueError(
+                f"Incomplete optimizer checkpoints: expected at least {cc.optimizer_dedup_group_size} ranks, "
+                f"got {len(extra_states)}"
+            )
         self.extra_states = extra_states
         self.model_states = model_states
         self.optimizer_states = optimizer_states

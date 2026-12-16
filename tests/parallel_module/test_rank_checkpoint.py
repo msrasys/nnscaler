@@ -91,6 +91,9 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
             eager_dup,
             IndexCheckpointFormat._materialize(_merge_state_dicts(dup_models, dup_opts, lazy=True)),
         )
+        # Missing highest-rank checkpoint (only rank 0 of a 2-rank group) must be rejected.
+        with pytest.raises(ValueError, match='Incomplete model checkpoints'):
+            _merge_state_dicts([dup_models[0]], [dup_opts[0]], lazy=True)
         target = type(source)()
         target_opt = build_optimizer(target, torch.optim.Adam, lr=0.03)
         load_merged_state_dict(target, full_model, target_opt, full_opt, device='cpu')
