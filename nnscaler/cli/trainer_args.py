@@ -645,8 +645,10 @@ class CheckpointConfig:
         if self.format not in Checkpointer.NAME_MAP:
             raise ValueError(f"Invalid format {self.format}")
 
-        if self.serializer and self.serializer.name not in Checkpointer.REGISTERED_RUNNERS:
-            raise ValueError(f"Invalid Serialization runner {self.serializer.name}")
+        if self.serializer:
+            names = self.serializer.name.split(':')
+            if len(names) > 2 or any(n not in Checkpointer.REGISTERED_RUNNERS for n in names):
+                raise ValueError(f"Invalid Serialization runner {self.serializer.name}")
 
         if self.every_n_epochs is not None and self.every_n_train_steps is not None:
             raise ValueError("Cannot specify both every_n_epochs and every_n_train_steps")

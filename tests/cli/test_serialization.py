@@ -87,6 +87,31 @@ def test_index_checkpoint_custom_format(tmp_path, monkeypatch):
     assert cp.load(path) == state
 
 
+def test_index_checkpoint_with_hybrid_runner(tmp_path, monkeypatch):
+    from nnscaler.cli.trainer_args import CheckpointConfig, SerializerOptions
+
+    class SaveOnlySplitRunner:
+        name = 'save_split'
+
+        def run_load(self, load_func, f, *, device='cpu'):
+            raise AssertionError("Load side should use default runner via ':save_split'")
+
+        def run_save(self, save_func, obj, f):
+            save_func(obj, f)
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(Checkpointer, 'REGISTERED_RUNNERS', Checkpointer.REGISTERED_RUNNERS.copy())
+    register_serialization_runner(SaveOnlySplitRunner)
+    cfg = CheckpointConfig(serializer=SerializerOptions(name=':save_split'))
+    assert cfg.serializer.name == ':save_split'
+    state = {'model': {'w': torch.randn(4)}}
+    path = tmp_path / 'merged.ckpt.index'
+    Checkpointer().save(state, path)
+    assert_equal(state, Checkpointer(serializer=':save_split').load(path))
+
+
 def test_runner(tmp_path):
 
     class SplitSerializationRunner(SerializationRunner):

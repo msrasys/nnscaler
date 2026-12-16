@@ -1295,7 +1295,8 @@ Use `--model-only` to export model weights without optimizer or training metadat
 `--max-shard-size` (default `4GB`; bare numbers default to binary MB, `1MB = 1024^2` bytes) to set the target shard size.
 The `.index` merge path reads one copy per replicated shard without cross-checking replica equality.
 The resulting `.index` file can be passed directly to `checkpoint.resume_from.checkpoint`,
-`distribute`, or `Checkpointer().load(...)` without any extra configuration.
+`distribute`, or `Checkpointer().load(...)` (if training uses a layout-changing custom
+`serializer` such as `split`, use the hybrid syntax `":<serializer>"` to load with the default runner).
 Note that writing `{stem}.<suffix>.index` removes all other `{stem}.*` files in the same directory
 that are not referenced by the new index.
 Because multi-worker merge performs no cross-worker synchronization, always verify all workers
