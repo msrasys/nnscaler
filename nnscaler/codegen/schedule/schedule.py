@@ -808,8 +808,8 @@ class ScheduleCodeGen(FuncEmission):
         # Record actual resolved inputs inside the executor, after metadata
         # replay and any asynchronous communication callbacks.
         track_stream = bool(stream_context and stream_context.stream) or self.execplan.use_multi_streams
-        # Omitted flags in direct/older callers default to safe tracking.
-        # Only an explicitly single-stream plan may skip it.
+        # Managed module scopes guard their boundaries locally. Older/direct
+        # callers and operators with unmanaged streams retain safe tracking.
         stream_kwarg = f', track_stream={track_stream}'
         prefix_codes = list(sample_reads.codes) if sample_reads else []
         if sample_reads and produced_tids is not None:

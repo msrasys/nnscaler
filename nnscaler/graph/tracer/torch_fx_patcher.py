@@ -11,6 +11,14 @@ from torch.fx.node import _side_effectful_functions, Node
 from . import wrap_utils
 
 
+# Python RNG operators may lack FX's _nondeterministic_seeded flag. Both dead
+# code elimination and module-stream placement must preserve their RNG order.
+torch_random_functions = frozenset({
+    torch.rand, torch.randn, torch.randint, torch.randperm, torch.rand_like, torch.randn_like,
+    torch.randint_like, torch.normal, torch.poisson, torch.bernoulli, torch.multinomial,
+})
+
+
 side_effectful_inplace_ops = {
     operator.iadd, operator.isub, operator.imul, operator.itruediv, operator.ifloordiv,
     operator.iand, operator.ior, operator.ixor, operator.ilshift, operator.irshift,
@@ -218,27 +226,7 @@ class TorchFXPatcher:
                     # impure since it mutates RNG state
                     return True
 
-            # Handle Python random functions that don't have _nondeterministic_seeded
-            # but still affect global RNG state (issue #151524)
-            # These should be impure regardless of impure_random setting to maintain
-            # consistency between eager and compiled execution
-            _random_functions = {
-                torch.rand,
-                torch.randn,
-                torch.randint,
-                torch.randperm,
-                torch.rand_like,
-                torch.randn_like,
-                torch.randint_like,
-                torch.normal,
-                torch.poisson,
-                torch.bernoulli,
-                torch.multinomial,
-            }
-
-            if node.target in _random_functions:
-                # All random operations are impure to ensure consistent behavior
-                # between eager and compiled execution, regardless of generator usage
+            if node.target in torch_random_functions:
                 return True
 
             return node.target in _side_effectful_functions
