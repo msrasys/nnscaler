@@ -414,7 +414,7 @@ class _ModuleStateReader:
                     partial(self._read_optimizer_region, sources, key),
                     value.dtype,
                     self.entries[name][0].meta.shape,
-                    sources=tuple(s.state[key] for s in sources),
+                    sources=tuple(s.shard(key).data for s in sources),
                 )
             else:
                 state[key] = value
