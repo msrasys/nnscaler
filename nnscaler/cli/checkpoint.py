@@ -200,25 +200,21 @@ def _evict_tensors(deallocator: MappedTensorDeallocator, obj, seen: set[int] | N
             _evict_tensors(deallocator, v, seen)
 
 
-def _build_checkpointer(
-    serializer: str | None, serializer_args: str | None, init_module: str | None,
+def _build_src_checkpointer(
+    src_serializer: str | None, src_serializer_args: str | None, init_module: str | None,
 ) -> Checkpointer:
     if init_module:
         importlib.import_module(init_module)
-    if serializer:
-        parts = []
-        for part in serializer.split(':'):
-            if part and '.' in part and part not in Checkpointer.REGISTERED_RUNNERS:
-                runner_cls = load_type(part)
-                register_serialization_runner(runner_cls)
-                part = runner_cls.name
-            parts.append(part)
-        serializer = ':'.join(parts)
+    serializer = src_serializer
+    if serializer and '.' in serializer and serializer not in Checkpointer.REGISTERED_RUNNERS:
+        runner_cls = load_type(serializer)
+        register_serialization_runner(runner_cls)
+        serializer = runner_cls.name
     parsed_args = None
-    if serializer_args is not None:
-        parsed_args = json.loads(serializer_args)
+    if src_serializer_args is not None:
+        parsed_args = json.loads(src_serializer_args)
         if not isinstance(parsed_args, dict):
-            raise ValueError("--serializer-args must be a JSON object")
+            raise ValueError("--src-serializer-args must be a JSON object")
     return Checkpointer(serializer=serializer, serializer_args=parsed_args)
 
 
@@ -227,7 +223,7 @@ def _merge_to_index(
     source: Path,
     output: Path,
     *,
-    checkpointer: Checkpointer,
+    src_checkpointer: Checkpointer,
     model_only: bool,
     max_shard_size: int,
     worker_id: int,
@@ -236,9 +232,9 @@ def _merge_to_index(
     _, save_part = IndexCheckpointFormat.resolve_part_handlers(output)
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    files = _list_rank_files(source, checkpointer)
+    files = _list_rank_files(source, src_checkpointer)
     state = Trainer._merge_checkpoint(
-        files, model_only=model_only, checkpointer=checkpointer, collect_only=True,
+        files, model_only=model_only, checkpointer=src_checkpointer, collect_only=True,
     )
     deallocator = MappedTensorDeallocator()
     deallocator.register((state['model'], state.get('optimizer')))
@@ -259,11 +255,8 @@ def _merge_to_index(
                     shard_path, est_bytes, max_shard_size,
                 )
             written.append(shard_path)
-            IndexCheckpointFormat.save_shard(
-                part, shard_path, lambda obj, f: checkpointer.runner.run_save(save_part, obj, f),
-            )
+            IndexCheckpointFormat.save_shard(part, shard_path, save_part)
             _evict_tensors(deallocator, part)
-        checkpointer.flush()
     except BaseException:
         for shard_path in written:
             shard_path.unlink(missing_ok=True)
@@ -281,15 +274,15 @@ def _merge_checkpoint(argv):
     parser.add_argument('output', type=Path, help='Output checkpoint file (use .<suffix>.index for sharded/multi-worker output)')
     parser.add_argument('--model-only', action='store_true', help='Merge model weights only')
     parser.add_argument('--max-shard-size', type=str, default=None, help='Target shard size for .index output (default 4GB; bare numbers default to binary MB)')
-    parser.add_argument('--serializer', type=str, default=None, help='SerializationRunner name/class path (supports load:save hybrid syntax, e.g. split:)')
-    parser.add_argument('--serializer-args', type=str, default=None, help='JSON dict of keyword arguments for --serializer')
+    parser.add_argument('--src-serializer', type=str, default=None, help='SerializationRunner name or fully-qualified class path for reading source checkpoints')
+    parser.add_argument('--src-serializer-args', type=str, default=None, help='JSON dict of keyword arguments for --src-serializer')
     parser.add_argument('--init-module', type=str, default=None, help='Module to import before loading checkpoints (e.g. to register custom formats/runners)')
     parser.add_argument('--num-workers', type=int, default=None, help='Total number of workers (for standalone multi-process/multi-node merge)')
     parser.add_argument('--worker-id', type=int, default=None, help='0-based worker index in [0, num-workers)')
     args = parser.parse_args(argv)
 
     max_shard_size = IndexCheckpointFormat.parse_size(args.max_shard_size or '4GB')
-    checkpointer = _build_checkpointer(args.serializer, args.serializer_args, args.init_module)
+    src_checkpointer = _build_src_checkpointer(args.src_serializer, args.src_serializer_args, args.init_module)
 
     if args.num_workers is not None or args.worker_id is not None:
         if args.num_workers is None:
@@ -316,7 +309,7 @@ def _merge_checkpoint(argv):
         _merge_to_index(
             args.source,
             args.output,
-            checkpointer=checkpointer,
+            src_checkpointer=src_checkpointer,
             model_only=args.model_only,
             max_shard_size=max_shard_size,
             worker_id=worker_id,
@@ -325,9 +318,10 @@ def _merge_checkpoint(argv):
     else:
         if args.max_shard_size is not None:
             logger.warning("--max-shard-size is ignored for non-.index output: %s", args.output)
-        files = _list_rank_files(args.source, checkpointer)
+        files = _list_rank_files(args.source, src_checkpointer)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        Trainer.merge_checkpoint(files, args.output, model_only=args.model_only, checkpointer=checkpointer)
+        merged = Trainer._merge_checkpoint(files, model_only=args.model_only, checkpointer=src_checkpointer)
+        Checkpointer().save(merged, args.output)
 
 
 if __name__ == '__main__':

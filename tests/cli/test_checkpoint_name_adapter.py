@@ -329,7 +329,7 @@ def test_checkpoint_merge_cli(tmp_path):
     assert set(st_loaded.keys()) == {'model'}
     assert_equal(loaded['model'], st_loaded['model'])
 
-    # Custom SerializationRunner via --serializer / --serializer-args (hybrid `load:save` syntax)
+    # Custom source SerializationRunner via --src-serializer / --src-serializer-args
     from nnscaler.cli.serialization import register_serialization_runner
     register_serialization_runner(SplitRankRunner)
     split_src = tmp_path / 'split_source'
@@ -342,8 +342,8 @@ def test_checkpoint_merge_cli(tmp_path):
         [
             sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
             str(split_src), str(split_out),
-            '--serializer', 'tests.cli.test_checkpoint_name_adapter.SplitRankRunner:',
-            '--serializer-args', '{"load_args": {"require_opt": true}}',
+            '--src-serializer', 'tests.cli.test_checkpoint_name_adapter.SplitRankRunner',
+            '--src-serializer-args', '{"require_opt": true}',
             '--max-shard-size', '0.00002MB',
         ],
         check=True,
