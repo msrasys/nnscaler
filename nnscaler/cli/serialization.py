@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 from typing import Any, Callable, Protocol, Type
-from itertools import takewhile
 from pathlib import Path
 import json
 import math
@@ -393,6 +392,12 @@ class Checkpointer:
     CHECKPOINT_MERGED_FILE_NAME: str = 'merged{suffix}'
     CHECKPOINT_LAST_FILE_FORMAT: str = 'last/{rank}{suffix}'
     CHECKPOINT_BEST_FILE_FORMAT: str = 'best/{rank}{suffix}'
+    # Suffixes are registered in two distinct tables:
+    # 1. `NAME_MAP` / `SUFFIX_MAP`: standalone per-rank checkpoint formats (e.g. `.ckpt`, `.safetensors`).
+    #    Used for format selection, rank file naming/listing (`*_for_rank`, `list_checkpoints`), and `convert_format`.
+    # 2. `SUFFIX_HANDLERS`: low-level load/save dispatch by file suffix for explicit paths in `load()` / `save()`.
+    #    Entries only in `SUFFIX_HANDLERS` (such as `.index` for sharded merged checkpoints) are not
+    #    per-rank formats and cannot be selected via `Checkpointer(format=...)` or `convert_format`.
     NAME_MAP: dict[str, str] = {
         'pt': '.ckpt',
         'safetensors': '.safetensors'
@@ -401,6 +406,7 @@ class Checkpointer:
     # will use torch.load and torch.save for other suffixes
     SUFFIX_HANDLERS: dict[str, tuple[_LoadProc, _SaveProc]] = {
         '.safetensors': (load, save),
+        # load/save only suffix
         IndexCheckpointFormat.suffix: (IndexCheckpointFormat.load, IndexCheckpointFormat.save),
     }
     REGISTERED_RUNNERS: dict[str, Type[SerializationRunner]] = {
@@ -698,6 +704,7 @@ def convert_format(
 ) -> None:
     """
     Converts a checkpoint file from one format to another.
+    Only formats whose suffixes are registered in `Checkpointer.NAME_MAP` are supported.
 
     Args:
         src (`str` or `Path`):
@@ -715,19 +722,14 @@ def convert_format(
         device (`str`, *optional*, defaults to `"cpu"`):
             The device on which you want the tensors.
     """
-    known = set(Checkpointer.SUFFIX_MAP) | set(Checkpointer.SUFFIX_HANDLERS)
+    src_format = Checkpointer.get_format(Path(src).suffix)
+    dst_format = Checkpointer.get_format(Path(dst).suffix)
 
-    def _format_suffixes(p: Path) -> tuple[str, ...]:
-        suffixes = tuple(takewhile(known.__contains__, reversed(p.suffixes)))
-        if not suffixes:
-            raise ValueError(f"Unsupported checkpoint suffix: {p.suffix}")
-        return suffixes
-
-    if _format_suffixes(Path(src)) == _format_suffixes(Path(dst)) and src_serializer == dst_serializer:
+    if src_format == dst_format and src_serializer == dst_serializer:
         raise ValueError("Input and output formats and serializers are the same, no conversion needed.")
 
-    src_checkpointer = Checkpointer(serializer=src_serializer, serializer_args=src_serializer_args)
-    dst_checkpointer = Checkpointer(serializer=dst_serializer, serializer_args=dst_serializer_args)
+    src_checkpointer = Checkpointer(format=src_format, serializer=src_serializer, serializer_args=src_serializer_args)
+    dst_checkpointer = Checkpointer(format=dst_format, serializer=dst_serializer, serializer_args=dst_serializer_args)
 
     obj = src_checkpointer.load(src, device=device)
     dst_checkpointer.save(obj, dst)

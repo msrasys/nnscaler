@@ -67,6 +67,12 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
         full_model, full_opt = merge_state_dicts(models, optimizers)
         lazy_model, lazy_opt = _merge_state_dicts(models, optimizers, lazy=True)
         assert_equal((full_model, full_opt), IndexCheckpointFormat._materialize((lazy_model, lazy_opt)))
+        opt_with_flag = copy.deepcopy(optimizers)
+        next(iter(opt_with_flag[0]['state'].values()))['flag'] = True
+        assert_equal(
+            merge_state_dicts(models, opt_with_flag),
+            IndexCheckpointFormat._materialize(_merge_state_dicts(models, opt_with_flag, lazy=True)),
+        )
         target = type(source)()
         target_opt = build_optimizer(target, torch.optim.Adam, lr=0.03)
         load_merged_state_dict(target, full_model, target_opt, full_opt, device='cpu')

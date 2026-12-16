@@ -34,14 +34,6 @@ def test_index_checkpoint(tmp_path, caplog, suffix):
     loaded = cp.load(path)
     assert_equal(state, loaded)
 
-    # convert_format works seamlessly with .index checkpoints
-    other_suffix = '.safetensors' if suffix == '.ckpt' else '.ckpt'
-    converted = tmp_path / f'converted{other_suffix}.index'
-    convert_format(path, converted)
-    assert_equal(state, cp.load(converted))
-    with pytest.raises(ValueError, match='no conversion needed'):
-        convert_format(path, tmp_path / f'same{suffix}.index')
-
     # Default Checkpointer().save(..., '*.index') uses default 4GB shard size and cleans up old extra shards
     cp.save(state, path)
     assert_equal(loaded, state)

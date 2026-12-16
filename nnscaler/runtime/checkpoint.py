@@ -255,10 +255,12 @@ class _LazyRegion:
         read_region: Callable[[Tuple[slice, ...], Optional[Tuple[int, int]]], torch.Tensor],
         dtype: torch.dtype,
         shape: Tuple[int, ...],
+        sources: Tuple[torch.Tensor, ...] = (),
     ):
         self.read_region = read_region
         self.dtype = dtype
         self.shape = tuple(shape)
+        self.sources = sources
 
     def slice_tensor(self, slicers: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         return self.read_region(slicers, flat)
@@ -308,10 +310,14 @@ class _ModuleStateReader:
     def read_model(self, name: str) -> _LazyRegion:
         name = self.model_names[name]
         # `model_names` only lists names with at least one shard present, so this cannot fail
-        entry = first(self.entries[name], lambda entry: entry.in_model_states(self.model_states))
+        present = [e for e in self.entries[name] if e.in_model_states(self.model_states)]
+        sources = tuple(self.model_states[e.rank][e.local_name] for e in present)
         return _LazyRegion(
             partial(self._read_model_region, name),
-            self.model_states[entry.rank][entry.local_name].dtype, self.entries[name][0].meta.shape)
+            sources[0].dtype,
+            self.entries[name][0].meta.shape,
+            sources=sources,
+        )
 
     def _read_model_region(self, name: str, target: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         shards: Dict[Tuple, _Shard] = {}  # deduplicate replicas by (slicers, flat range)
@@ -396,19 +402,20 @@ class _ModuleStateReader:
 
     def read_optimizer(self, name: str) -> Dict[str, Any]:
         sources = self._optimizer_sources(name)
-        state = {
-            key: _LazyRegion(
-                partial(
-                    self._read_optimizer_region, sources, key),
-                    sources[0].state[key].dtype,
-                    self.entries[name][0].meta.shape
+        state: Dict[str, Any] = {}
+        for key, value in sources[0].state.items():
+            if key == 'step':
+                # Adam keeps step on CPU, where optimizer.load_state_dict may retain its storage.
+                state[key] = value.clone() if isinstance(value, torch.Tensor) else value
+            elif isinstance(value, torch.Tensor):
+                state[key] = _LazyRegion(
+                    partial(self._read_optimizer_region, sources, key),
+                    value.dtype,
+                    self.entries[name][0].meta.shape,
+                    sources=tuple(s.state[key] for s in sources),
                 )
-            for key in sources[0].state if key != 'step'
-        }
-        if 'step' in sources[0].state:
-            step = sources[0].state['step']
-            # Adam keeps step on CPU, where optimizer.load_state_dict may retain its storage.
-            state['step'] = step.clone() if isinstance(step, torch.Tensor) else step
+            else:
+                state[key] = value
         return state
 
     @staticmethod

@@ -32,6 +32,7 @@ import nnscaler
 from nnscaler.cli.trainer import Trainer, TrainerArgs
 from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat, register_serialization_runner
 from nnscaler.parallel import _merge_state_dicts, _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
+from nnscaler.runtime.checkpoint import _LazyRegion
 from nnscaler.runtime.io import MappedTensorDeallocator
 from nnscaler.utils import load_type
 
@@ -180,15 +181,23 @@ def _assign_shards(tasks: list[tuple[Path, dict, int]], world_size: int) -> list
     return assignments
 
 
-def _evict_tensors(deallocator: MappedTensorDeallocator, obj) -> None:
+def _evict_tensors(deallocator: MappedTensorDeallocator, obj, seen: set[int] | None = None) -> None:
+    if seen is None:
+        seen = set()
     if isinstance(obj, torch.Tensor):
-        deallocator.evict(obj)
+        tid = id(obj)
+        if tid not in seen:
+            seen.add(tid)
+            deallocator.evict(obj)
+    elif isinstance(obj, _LazyRegion):
+        for src in obj.sources:
+            _evict_tensors(deallocator, src, seen)
     elif isinstance(obj, dict):
         for v in obj.values():
-            _evict_tensors(deallocator, v)
+            _evict_tensors(deallocator, v, seen)
     elif isinstance(obj, (tuple, list)):
         for v in obj:
-            _evict_tensors(deallocator, v)
+            _evict_tensors(deallocator, v, seen)
 
 
 def _build_checkpointer(
@@ -231,9 +240,8 @@ def _merge_to_index(
     state = Trainer._merge_checkpoint(
         files, model_only=model_only, checkpointer=checkpointer, collect_only=True,
     )
-    raw_inputs = (state['model'], state.get('optimizer'))
     deallocator = MappedTensorDeallocator()
-    deallocator.register(raw_inputs)
+    deallocator.register((state['model'], state.get('optimizer')))
     state['model'], optimizer = _merge_state_dicts(state['model'], state.get('optimizer'), lazy=True)
     if not model_only:
         state['optimizer'] = optimizer
@@ -254,7 +262,7 @@ def _merge_to_index(
             IndexCheckpointFormat.save_shard(
                 part, shard_path, lambda obj, f: checkpointer.runner.run_save(save_part, obj, f),
             )
-            _evict_tensors(deallocator, raw_inputs)
+            _evict_tensors(deallocator, part)
         checkpointer.flush()
     except BaseException:
         for shard_path in written:
