@@ -351,12 +351,12 @@ class _ModuleStateReader:
             track = _track_id(meta.slicers)
             if index is None or rank >= len(self.optimizer_states) or track in seen:
                 continue
-            seen.add(track)
             extra = self.extra_states[rank]
             opt_idx = extra.model_idx2opt_idx[index] if extra.zero else index
             if isinstance(opt_idx, int):
                 state = self.optimizer_states[rank]['state'].get(opt_idx)
                 if state:
+                    seen.add(track)
                     sources.append(_OptimizerSource(meta.slicers, None, state, None))
                 continue
             # The parameter lives in [pstart, pend) of a reducer bucket that is spread over `ranks`.
@@ -374,6 +374,7 @@ class _ModuleStateReader:
                     if lo < hi:
                         # full_tensor[meta.slicers].view(-1)[lo - pstart:hi - pstart]
                         #  = state[(lo - i * chunk):(hi - i * chunk)]
+                        seen.add(track)
                         sources.append(_OptimizerSource(meta.slicers, (lo - pstart, hi - pstart), state, (lo - i * chunk, hi - i * chunk)))
                 else:
                     # ZeRO-3: each rank holds the i-th slice of length `slice_len` of the parameter.
@@ -383,6 +384,7 @@ class _ModuleStateReader:
                     hi = min(lo + slice_len, total)
                     # full_tensor[meta.slicers].view(-1)[lo:hi]
                     #  = state[pstart:pstart + hi - lo]
+                    seen.add(track)
                     sources.append(_OptimizerSource(meta.slicers, (lo, hi), state, (pstart, pstart + hi - lo)))
         return sources
 

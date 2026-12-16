@@ -73,6 +73,24 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
             merge_state_dicts(models, opt_with_flag),
             IndexCheckpointFormat._materialize(_merge_state_dicts(models, opt_with_flag, lazy=True)),
         )
+        # Replicated parameter whose first replica has empty optimizer state and second replica has populated state.
+        dup_models = [copy.deepcopy(models[0]), copy.deepcopy(models[0])]
+        dup_opts = [copy.deepcopy(optimizers[0]), copy.deepcopy(optimizers[0])]
+        for r in (0, 1):
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['rank'] = r
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['compute_config']['plan_ngpus'] = 2
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['compute_config']['runtime_ngpus'] = 2
+            dup_opts[r][ParallelModule.EXTRA_STATE_KEY]['rank'] = r
+            for cfg in dup_opts[r][ParallelModule.EXTRA_STATE_KEY]['parallel_module_configs'].values():
+                cfg['plan_ngpus'] = 2
+                cfg['runtime_ngpus'] = 2
+        dup_opts[0]['state'] = {}
+        eager_dup = merge_state_dicts(dup_models, dup_opts)
+        assert eager_dup[1]['state']
+        assert_equal(
+            eager_dup,
+            IndexCheckpointFormat._materialize(_merge_state_dicts(dup_models, dup_opts, lazy=True)),
+        )
         target = type(source)()
         target_opt = build_optimizer(target, torch.optim.Adam, lr=0.03)
         load_merged_state_dict(target, full_model, target_opt, full_opt, device='cpu')
