@@ -6,6 +6,7 @@ import logging
 from typing import Any, Optional
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.function.pyfunc import IRPyFunc
+from nnscaler.graph.parser.register import CustomizedOps, apply_shape_fn
 from nnscaler.ir.cten import IR, IRObject, IRTensor, ValueTrack, SymExpr
 from nnscaler.ir.operator import IRFwOperation
 
@@ -72,6 +73,10 @@ class ValueTracker:
         # representative value ids of equivalence classes already warned
         # for a dynamic input being equal to a constant
         self._warned_value_ids: set[int] = set()
+        # value_id -> {id(obj): obj} for tracked IRObjects currently referencing it,
+        # keyed by Python object identity because `IRObject.__hash__` uses `tid`
+        # while `IRCell.set_input`/`set_output` create shallow `copy.copy` instances.
+        self._objs_by_vid: dict[int, dict[int, IRObject]] = defaultdict(dict)
         # tid of an iterator from `builtins.iter` -> the items not taken by `builtins.next` yet
         self._iter_items: dict[int, list[Any]] = {}
 
@@ -104,10 +109,12 @@ class ValueTracker:
             if isinstance(obj, IRTensor):
                 for dt in obj.dim_tracks:
                     self._add_track_value(dt)
+                    self._objs_by_vid[dt.value_id][id(obj)] = obj
                     yield dt.value_id
             else:
                 assert isinstance(obj, IRObject)
                 self._add_track_value(obj.value_track)
+                self._objs_by_vid[obj.value_track.value_id][id(obj)] = obj
                 yield obj.value_track.value_id
 
     def _update_track_value(self, obj: IRObject):
@@ -135,6 +142,36 @@ class ValueTracker:
             vt.sym_expr = _remap(vt.sym_expr)
         return vt
 
+    def _is_provable_constant(
+        self,
+        vt: ValueTrack,
+        _visiting: Optional[set[int]] = None,
+        _proved: Optional[set[int]] = None,
+    ) -> bool:
+        """Whether `vt` is proved constant: either a root constant (`deps == []`)
+        or derived exclusively from provable constants (excluding unresolved `deps is None` defaults).
+        """
+        if not vt.is_constant or vt.deps is None:
+            return False
+        if not vt.deps:
+            return True
+        proved = set() if _proved is None else _proved
+        if vt.value_id in proved:
+            return True
+        visiting = set() if _visiting is None else _visiting
+        # detect cycles in the dependency graph to avoid infinite recursion
+        # If we encounter a cycle, we cannot prove it constant, so return False immediately.
+        if vt.value_id in visiting:
+            return False
+        visiting.add(vt.value_id)
+        try:
+            res = all(self._is_provable_constant(self._vtm[d], visiting, proved) for d in vt.deps)
+        finally:
+            visiting.remove(vt.value_id)
+        if res:
+            proved.add(vt.value_id)
+        return res
+
     def _update_constness(self, obj: IRObject):
         # A value declared dynamic by a graph input always stays dynamic,
         # even if some code path has set it constant.
@@ -142,67 +179,72 @@ class ValueTracker:
         for vt in tracks:
             vt.is_constant = not vt.is_dynamic_input and vt.is_constant \
                 and all(self._vtm[dep].is_constant for dep in vt.deps or [])
+            if vt.is_constant:
+                vt.sym_expr = None
 
     def track_nodes(self, nodes: list[IRFwOperation]):
         """
         Track the value tracks of the input and output objects in the given nodes.
         Here we assume the nodes are topologically sorted.
 
-        Please note we only update the tracks of nodes in arguments.
-        For nodes not in arguments, their tracks are not updated.
-
         Args:
             nodes (list[IRFwOperation]): the nodes to be tracked
         """
-        # collect all value tracks from nodes
-        if not nodes:
-            return
-
-        # collect all involved value ids from nodes
-        node_value_ids = set()
         for node in nodes:
-            for obj in node.iobjs():
-                node_value_ids.update(self._track_value(obj))
-            for obj in node.oobjs():
-                node_value_ids.update(self._track_value(obj))
+            self._track_node(node)
+
+    def _track_node(self, node: IRFwOperation):
+        # collect all involved value ids from node
+        node_value_ids = set()
+        for obj in node.iobjs():
+            node_value_ids.update(self._track_value(obj))
+            # Sync fresh `copy.copy` inputs from `self.frame` (e.g. parameters/buffers
+            # created in `_parse_prim_get_attr_node` without entering `_objs_by_vid`).
+            self._update_track_value(obj)
+        if isinstance(node, IRDimops) and node.signature in CustomizedOps.kOpShapeFn:
+            apply_shape_fn(CustomizedOps.kOpShapeFn[node.signature], node)
+        out_value_ids = set()
+        for obj in node.oobjs():
+            out_value_ids.update(self._track_value(obj))
+        node_value_ids.update(out_value_ids)
 
         # Collect extra value tracks from dimops,
         # and conservatively mark outputs of unregistered ops as dynamic when any input carries a dynamic track.
-        for node in nodes:
-            # IRDimops: use annotation
-            # IRPyFunc: will maintain the tracks of its non-tensor outputs in function.py,
-            #   but its tensor outputs (e.g. from an unregistered python function on tensors) have none,
-            #   so they are handled as unregistered ops below.
-            #   Otherwise an unregistered op like `torch.linalg.norm(x)` on a tensor with a dynamic dim
-            #   gives an output with only constant dims.
-            # Others (including unregistered ops) will be tracked conservatively based on its inputs:
-            # their outputs are dynamic only when an input is dynamic.
-            # Ops whose output shapes depend on input data are dynamic even with constant inputs:
-            # known torch functions in `_DATA_DEPENDENT_SHAPE_FUNCS`,
-            # and custom ones should be registered with `nnscaler.register_op(..., data_dependent_shape=True)`.
-            if self._track_iteration(node):
-                pass
-            elif isinstance(node, IRDimops):
-                self._track_dims(node)
-            elif out_tensors := [obj for obj in node.oobjs() if isinstance(obj, IRTensor)]:
-                # Non-tensor IRObject outputs maintain their own tracks in `function.py`;
-                # only output tensors are tracked conservatively here.
-                data_dependent = getattr(node, 'signature', None) in _DATA_DEPENDENT_SHAPE_FUNCS
-                in_tracks = self._collect_input_tracks(node)
-                dyn_in_ids = list({dt.value_id for dt in in_tracks if not dt.is_constant})
-                if dyn_in_ids or data_dependent:
-                    in_ids = {dt.value_id for dt in in_tracks}
-                    for t in out_tensors:
-                        for dt in t.dim_tracks:
-                            self._add_track_value(dt)
-                            dt = self._vtm[dt.value_id]
-                            # leave tracks shared with inputs unchanged (same as `_mark_unknown_dim`)
-                            if dt.deps is None and dt.value_id not in in_ids:
-                                dt.deps = list(dyn_in_ids)
-                                dt.is_constant = False
+        # IRDimops: use annotation
+        # IRPyFunc: will maintain the tracks of its non-tensor outputs in function.py,
+        #   but its tensor outputs (e.g. from an unregistered python function on tensors) have none,
+        #   so they are handled as unregistered ops below.
+        #   Otherwise an unregistered op like `torch.linalg.norm(x)` on a tensor with a dynamic dim
+        #   gives an output with only constant dims.
+        # Others (including unregistered ops) will be tracked conservatively based on its inputs:
+        # their outputs are dynamic only when an input is dynamic.
+        # Ops whose output shapes depend on input data are dynamic even with constant inputs:
+        # known torch functions in `_DATA_DEPENDENT_SHAPE_FUNCS`,
+        # and custom ones should be registered with `nnscaler.register_op(..., data_dependent_shape=True)`.
+        if self._track_iteration(node):
+            pass
+        elif isinstance(node, IRDimops):
+            self._track_dims(node)
+        elif out_tensors := [obj for obj in node.oobjs() if isinstance(obj, IRTensor)]:
+            # Non-tensor IRObject outputs maintain their own tracks in `function.py`;
+            # only output tensors are tracked conservatively here.
+            data_dependent = getattr(node, 'signature', None) in _DATA_DEPENDENT_SHAPE_FUNCS
+            in_tracks = self._collect_input_tracks(node)
+            dyn_in_ids = list({dt.value_id for dt in in_tracks if not dt.is_constant})
+            if dyn_in_ids or data_dependent:
+                in_ids = {dt.value_id for dt in in_tracks}
+                for t in out_tensors:
+                    for dt in t.dim_tracks:
+                        self._add_track_value(dt)
+                        dt = self._vtm[dt.value_id]
+                        # leave tracks shared with inputs unchanged (same as `_mark_unknown_dim`)
+                        if dt.deps is None and dt.value_id not in in_ids:
+                            dt.deps = list(dyn_in_ids)
+                            dt.is_constant = False
 
         # merge equivalent value tracks together
         done_value_ids = set()
+        merged_objs: dict[int, IRObject] = {}
         for value_id in node_value_ids:
             equiv_ids = self._equiv_value_ids[value_id]
 
@@ -218,8 +260,9 @@ class ValueTracker:
             #    so the whole class is dynamic.
             # 2. Otherwise, equivalent values are equal at runtime,
             #    so a value equal to a provable constant is constant as well.
-            #    A provable constant has no dependencies:
-            #    a static graph input dim, a parameter / buffer dim, or a number in an annotation.
+            #    A provable constant is either a root constant (`deps == []`:
+            #    a static graph input dim, a parameter / buffer dim, or a number in an annotation)
+            #    or derived exclusively from provable constants.
             #    A constant with unknown dependencies (`deps is None`) is only a default and does not count.
             #    Without this, one unregistered op (whose outputs are conservatively dynamic)
             #    turns e.g. the hidden dim of the whole residual stream and the weights dynamic,
@@ -232,15 +275,17 @@ class ValueTracker:
             # both dims share one identifier, and the `x` dim is made constant by rule 2,
             # as it must equal the `table` dim unless it broadcasts as 1.
             # (A dim marked by `mark_dynamic` stays dynamic by rule 1.)
+            had_const = any(vid not in out_value_ids and self._vtm[vid].is_constant for vid in equiv_ids)
             has_dynamic_input = any(self._vtm[vid].is_dynamic_input for vid in equiv_ids)
-            has_provable_constant = any(self._vtm[vid].is_provable_constant for vid in equiv_ids)
+            has_provable_constant = any(self._is_provable_constant(self._vtm[vid]) for vid in equiv_ids)
             for vid in equiv_ids:
                 if vid == min_value_id or self._vtm[vid] is rep_one:
                     continue
                 # TODO: how we merge dependencies?
                 # current we take union (Union may be too strict)
                 if rep_one.deps is None:
-                    rep_one.deps = self._vtm[vid].deps
+                    if self._vtm[vid].deps is not None:
+                        rep_one.deps = [d for d in self._vtm[vid].deps if d not in equiv_ids]
                 elif self._vtm[vid].deps is not None:
                     # deps can still have duplicates here
                     # because merging of the rest value tracks haven't been done yet
@@ -253,6 +298,7 @@ class ValueTracker:
                         set(rep_one.deps)
                         .union(self._vtm[vid].deps)
                         .difference(self._removed_value_ids)
+                        .difference(equiv_ids)
                     )
                 rep_one.is_constant = rep_one.is_constant and self._vtm[vid].is_constant
                 if rep_one.sym_expr is None and not SymExpr.refers_to(self._vtm[vid].sym_expr, equiv_ids):
@@ -265,15 +311,36 @@ class ValueTracker:
                 rep_one.is_constant = False
                 if has_provable_constant and min_value_id not in self._warned_value_ids:
                     self._warned_value_ids.add(min_value_id)
-                    self._warn_dynamic_input_equals_constant(nodes)
-            elif has_provable_constant:
+                    self._warn_dynamic_input_equals_constant([node])
+            elif has_provable_constant and not rep_one.is_constant:
                 # The dependencies of the dynamic members are dropped,
                 # otherwise `_update_constness` would make it dynamic again.
+                # when rep_one.is_constant is already True,
+                # we assume `deps` are correct, so we don't clear them here.
+                # but when rep_one.is_constant is False,
+                # but we find it is provably constant,
+                # we assume `deps` are incorrect, so we clear them here.
                 rep_one.is_constant = True
                 rep_one.deps = []
                 rep_one.sym_expr = None
+            if had_const and not rep_one.is_constant and min_value_id not in self._warned_value_ids:
+                self._warned_value_ids.add(min_value_id)
+                _logger.warning(
+                    f'A previously constant dimension/value became dynamic at:\n'
+                    f'  {node.signature}: {node.comment or "<unknown location>"}\n'
+                    'Earlier derived tracks or symbolic expressions may be stale. '
+                    'Check whether an upstream input or custom op is missing `mark_dynamic` or `data_dependent_shape=True`.'
+                )
+            for vid in equiv_ids:
+                if vid != min_value_id and vid in self._objs_by_vid:
+                    objs = self._objs_by_vid.pop(vid)
+                    self._objs_by_vid[min_value_id].update(objs)
+                    merged_objs.update(objs)
 
-        self._propagate_tracks(nodes)
+        for obj in merged_objs.values():
+            self._update_track_value(obj)
+
+        self._propagate_tracks([node])
 
     @staticmethod
     def _warn_dynamic_input_equals_constant(nodes: list[IRFwOperation]):
@@ -481,8 +548,8 @@ class ValueTracker:
             return
         if dim_track.deps is None:
             dim_track.deps = list(in_ids)
-        if data_dependent:
-            dim_track.is_constant = False
+            if data_dependent:
+                dim_track.is_constant = False
 
     def _track_dims(self, node: IRDimops):
         """
@@ -509,23 +576,42 @@ class ValueTracker:
         # ivt => identifier_value_track_map
         hidden_ivt: dict[str, set[int]] = defaultdict(set)
         non_hidden_ivt: dict[str, list[ValueTrack]] = defaultdict(list)
-        # save identifiers from all hidden input dims, e.g. ['h', 'a'] of `(h a)`
-        hidden_dims: list[list[str]] = []
+        # identifier -> symbolic length expression (int, '#vid', or SymExpr tuple)
+        iden_sym: dict[str, Any] = {}
+        # Priority key for `iden_sym` matching equivalence-class merging
+        # (is_dynamic_input > is_provable_constant > dynamic expr > other).
+        iden_prio: dict[str, tuple[bool, bool, bool]] = {}
+        # (input_tensor, dim_idx, dim_anno, identifiers) of each hidden input dim
+        hidden_dims: list[tuple[IRTensor, int, Any, list[str]]] = []
 
         for i, input_tensor in enumerate(node.inputs()):
             if not isinstance(input_tensor, IRTensor) or node.ianno(i).ignore:
                 continue
 
             ianno = node.ianno(i)
-            for dim, dim_track in zip(ianno.dims, input_tensor.dim_tracks):
-                identifiers = [i for i in dim.identifiers if not str.isdecimal(i) and i != '?']
+            for dim_idx, (dim, dim_track) in enumerate(zip(ianno.dims, input_tensor.dim_tracks)):
+                identifiers = [x for x in dim.identifiers if not str.isdecimal(x) and x != '?']
                 if len(identifiers) == 1 and len(dim.identifiers) == 1:
-                    # not hidden dimension
-                    non_hidden_ivt[identifiers[0]].append(dim_track)
+                    iden = identifiers[0]
+                    non_hidden_ivt[iden].append(dim_track)
+                    if (expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
+                        prio = (not dim_track.is_dynamic_input, not self._is_provable_constant(dim_track), isinstance(expr, int))
+                        if iden not in iden_sym or prio < iden_prio[iden]:
+                            iden_sym[iden] = expr
+                            iden_prio[iden] = prio
+                elif not identifiers and len(dim.identifiers) == 1 and dim.identifiers[0] != '?':
+                    # Only warn for user-registered custom ops: built-in ops (e.g. `Diag` or broadcast ops
+                    # annotating a dynamic dim traced as 1 with `'1'`) deliberately place traced numbers on
+                    # non-partitioned input dims while handling output tracks and freezing explicitly.
+                    if not dim_track.is_constant and node.signature in CustomizedOps.kOpMap:
+                        _logger.warning(
+                            f'{node.signature}: input {i} dim {dim_idx} is dynamic, '
+                            f'but annotated with constant {dim.identifiers[0]} in {node.anno}'
+                        )
                 else:
                     for iden in identifiers:
                         hidden_ivt[iden].add(dim_track.value_id)
-                    hidden_dims.append(identifiers)
+                    hidden_dims.append((input_tensor, dim_idx, dim, identifiers))
 
         # Identifiers whose lengths are given by int arguments (see `IRDimops.align`),
         # e.g. n in `a -> a n` or h in `(h a) b -> h (a b)` with the argument `h`.
@@ -541,12 +627,21 @@ class ValueTracker:
         }
         for vt in kwarg_ivt.values():
             self._add_track_value(vt)
+        for name, v in node.kwargs.items():
+            if name not in non_hidden_ivt and name not in iden_sym and (sym := SymExpr.value(v)) is not None:
+                iden_sym[name] = sym
+
+        def _sym_prod(parts) -> Any:
+            prod: Any = 1
+            for part in parts:
+                prod = SymExpr.op('mul', prod, int(part) if str.isdecimal(part) else iden_sym.get(part))
+            return prod
 
         # A hidden identifier is the input dim divided by the other identifiers of that dim,
         # e.g. a in `(h a)` is `(h * a) // h`,
         # so it also depends on them, e.g. on a dynamic argument h.
         # Otherwise `(h a) b -> h (a b)` with a static input dim takes `(a b)` as constant.
-        for identifiers in hidden_dims:
+        for input_tensor, dim_idx, dim, identifiers in hidden_dims:
             for iden in identifiers:
                 for sibling in identifiers:
                     if sibling == iden:
@@ -555,6 +650,15 @@ class ValueTracker:
                     hidden_ivt[iden].update(hidden_ivt.get(sibling, ()))
                     if sibling in kwarg_ivt:
                         hidden_ivt[iden].add(kwarg_ivt[sibling].value_id)
+            # Infer symbolic expression of a single unknown identifier in a compound input dim,
+            # e.g. `(2 h)` -> `h = in_dim // 2` or `(ps w)` with known `ps` -> `w = in_dim // ps`.
+            unknowns = [x for x in identifiers if x not in iden_sym]
+            if len(unknowns) == 1 and '?' not in dim.identifiers \
+                and (in_expr := SymExpr.dim(input_tensor, dim_idx)) is not None:
+                known_prod = _sym_prod(p for p in dim.identifiers if p != unknowns[0])
+                if known_prod is not None and (not isinstance(known_prod, int) or known_prod > 0):
+                    if (sym := SymExpr.op('floordiv', in_expr, known_prod)) is not None:
+                        iden_sym[unknowns[0]] = sym
 
         for iden, iden_infos in non_hidden_ivt.items():
             # merge all not-hidden-dimension infos together
@@ -583,7 +687,8 @@ class ValueTracker:
                             # e.g. a count returned by a registered op with `data_dependent_shape=True`
                             # this logic is for custom ops only (registered ops with `data_dependent_shape=True`)
                             # builtin ops are already done in op implementation.
-                            obj.value_track.is_constant = False
+                            if obj.value_track.value_id not in in_ids and obj.value_track.deps is None:
+                                obj.value_track.is_constant = False
                 continue
 
             oanno = node.oanno(i)
@@ -612,6 +717,8 @@ class ValueTracker:
                             # this identifier is used together with other identifiers in the inputs,
                             # so it is just a dependency.
                             dim_track.deps = list(set(dim_track.deps or []).union(hidden_ivt[ident]))
+                            if dim_track.sym_expr is None and isinstance(expr := iden_sym.get(ident), (str, tuple)):
+                                dim_track.sym_expr = expr
                     elif dim_track.value_id not in in_ids:
                         # If `dim_track.value_id in in_ids`, the op reuses an input track for this output dim
                         # (e.g. eye(n) reuses n's track, view(2, b, 4) reuses b's track),
@@ -625,6 +732,9 @@ class ValueTracker:
                             if ident in kwarg_ivt:
                                 dim_track.deps.append(kwarg_ivt[ident].value_id)
                         dim_track.deps = list(set(dim_track.deps))
+                        if dim_track.sym_expr is None and len(dim.identifiers) > 1 \
+                                and isinstance(prod_expr := _sym_prod(dim.identifiers), (str, tuple)):
+                            dim_track.sym_expr = prod_expr
 
     def _add_equiv_value(self, value_id, other_value_id):
         self._equiv_value_ids[value_id].update(self._equiv_value_ids[other_value_id])
