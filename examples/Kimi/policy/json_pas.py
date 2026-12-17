@@ -177,6 +177,8 @@ def _node_fqn(node: IRFwOperation) -> str:
 
 
 def _extract_layer_id(fqn: str) -> int | None:
+    if "vision_tower." in fqn or ".encoder.blocks." in fqn:
+        return None
     m = re.search(r"(?:^|\.)layers\.(\d+)(?:\.|$)", fqn)
     return int(m.group(1)) if m else None
 
@@ -196,6 +198,10 @@ def _resolve_partition_spec(node: IRFwOperation, spec: str | dict[str, int]) -> 
     if s == "head_parallel":
         sig = node.signature
         if "kimi_chunk_kda" in sig:
+            return (0, 2)  # [B, S, H, D] -> H
+        if "kimi_k3_short_conv1d" in sig:
+            return (0, 2)  # [B, S, H, D] -> H
+        if "kimi_k3_forget_gate" in sig:
             return (0, 2)  # [B, S, H, D] -> H
         if "kimi_causal_conv1d" in sig:
             return (0, 1)  # [B, (h d^), S] -> h

@@ -45,10 +45,11 @@ def kimi_causal_conv1d(
         padding=padding,
         groups=channels,
     )[:, :, :seq_len]
-    if activation == "silu":
+    if activation in ("silu", "swish"):
         out = F.silu(out)
-    elif activation is not None:
-        raise ValueError(f"Unsupported activation in kimi_causal_conv1d: {activation}")
+    elif activation not in (None, "identity", "none"):
+        from transformers.activations import ACT2FN
+        out = ACT2FN[activation](out)
     return out.to(x.dtype).view(b, h, d, seq_len)
 
 

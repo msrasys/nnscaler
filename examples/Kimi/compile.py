@@ -11,6 +11,7 @@ from pathlib import Path
 import time
 from typing import Any
 
+import torch
 from nnscaler.parallel import ComputeConfig, ParamInitStrategy, parallelize
 
 from examples.Kimi.audit import (
@@ -33,6 +34,7 @@ def compile_kimi(
     seq_len: int = 32,
     multimodal: bool = False,
     weightless: bool = True,
+    dtype: torch.dtype | None = None,
     expand_moe_ops: bool | None = None,
     num_layers_override: int | None = None,
 ) -> dict[str, Any]:
@@ -53,10 +55,22 @@ def compile_kimi(
     gen_dir = out_path / "04_generated"
     gen_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_model = build_kimi_model(preset, weightless=weightless, num_layers_override=num_layers_override)
+    model_dtype = torch.float32 if dtype is None else dtype
+    raw_model = build_kimi_model(
+        preset,
+        weightless=weightless,
+        dtype=model_dtype,
+        num_layers_override=num_layers_override,
+    )
     rewrite_counts = apply_kimi_rewrites(raw_model, rw_cfg)
     wrapped = KimiCausalLMTaskWrapper(raw_model, sum_ce_loss=rw_cfg.sum_ce_loss)
-    sample = build_kimi_sample(preset, batch_size=batch_size, seq_len=seq_len, multimodal=multimodal)
+    sample = build_kimi_sample(
+        preset,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        multimodal=multimodal,
+        dtype=model_dtype,
+    )
 
     mesh = strategy.mesh
     compute_config = ComputeConfig(

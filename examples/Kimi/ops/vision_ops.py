@@ -20,6 +20,11 @@ from transformers.models.kimi_k25.modeling_kimi_k25 import (
 )
 
 from nnscaler.graph.parser.register import CustomizedOps, register_op
+from nnscaler.ir.cten import IRObject
+
+
+def _unwrap_int(val: Any) -> int:
+    return int(val.value) if isinstance(val, IRObject) else int(val)
 
 
 def kimi_k25_vision_varlen_sdpa(
@@ -73,8 +78,11 @@ def kimi_k25_embed_scatter(
     image_token_id: int,
 ) -> torch.Tensor:
     """Scatter multimodal vision tokens into `inputs_embeds` without dynamic `.tolist()` checks."""
+    anchor = image_embeds[:0].sum().to(inputs_embeds.device, inputs_embeds.dtype)
     image_mask = (input_ids == image_token_id).unsqueeze(-1)
-    return inputs_embeds.masked_scatter(image_mask, image_embeds.to(inputs_embeds.device, inputs_embeds.dtype))
+    return (inputs_embeds + anchor).masked_scatter(
+        image_mask, image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+    )
 
 
 def kimi_k25_embed_scatter_fake(
@@ -92,7 +100,7 @@ def kimi_k25_embed_scatter_fake(
 def kimi_k25_embed_scatter_anno(*args: Any, **kwargs: Any) -> str:
     if len(args) < 3:
         raise ValueError(f"kimi_k25_embed_scatter expects 3 tensor inputs, got {len(args)}")
-    return "b s^ d^, b s^, nv^ d^ -> b s^ d^"
+    return "b^ s^ d, b^ s^, nv^ d -> b^ s^ d"
 
 
 def kimi_k25_vision_pos_emb(
@@ -114,7 +122,8 @@ def kimi_k25_vision_pos_emb(
     )
     pos = F.embedding_bag(interp_indices, table, per_sample_weights=interp_weights.to(table.dtype), mode="sum")
     pos = pos + time_position_embeddings[get_vision_frame_index(grid_thw, kwargs={})]
-    return hidden_states + pos.to(hidden_states.dtype)
+    anchor = (position_embeddings[:0].sum() + time_position_embeddings[:0].sum()).to(hidden_states.dtype)
+    return hidden_states + anchor + pos.to(hidden_states.dtype)
 
 
 def kimi_k25_vision_pos_emb_fake(
@@ -143,6 +152,7 @@ def kimi_k25_vision_meta_indices(
     grid_thw: torch.Tensor,
     merge_h: int = 2,
     merge_w: int = 2,
+    temporal_frames: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=1, kwargs={})
     cfg = SimpleNamespace(merge_kernel_size=(merge_h, merge_w), _attn_implementation="sdpa")
@@ -156,26 +166,34 @@ def kimi_k25_vision_meta_indices_fake(
     grid_thw: torch.Tensor,
     merge_h: int = 2,
     merge_w: int = 2,
+    temporal_frames: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     s = hidden_states.shape[0]
     g = grid_thw.shape[0]
     dev = hidden_states.device
-    nm = s // (merge_h * merge_w)
-    # These indices feed real indexing operations during CPU tracing.
+    if not grid_thw.is_meta:
+        cpu_grid = grid_thw.detach().cpu()
+        pos_ids, cu_seq, merge_idx = kimi_k25_vision_meta_indices(
+            torch.empty((s, 1), device="cpu"), cpu_grid, merge_h=merge_h, merge_w=merge_w
+        )
+        return pos_ids.to(dev), cu_seq.to(dev), merge_idx.to(dev)
+    tm = max(1, int(temporal_frames))
+    nm = s // (tm * merge_h * merge_w)
     return (
-        torch.zeros((s, 2), dtype=torch.int64, device=dev),
-        torch.zeros((g + 1,), dtype=torch.int32, device=dev),
-        torch.zeros((nm, 1, merge_h * merge_w), dtype=torch.int64, device=dev),
+        torch.empty((s, 2), dtype=torch.int64, device=dev),
+        torch.empty((g + 1,), dtype=torch.int32, device=dev),
+        torch.empty((nm, tm, merge_h * merge_w), dtype=torch.int64, device=dev),
     )
 
 
 def kimi_k25_vision_meta_indices_anno(*args: Any, **kwargs: Any) -> str:
-    s = args[0].shape[0]
-    g = args[1].shape[0]
-    mh = int(kwargs.get("merge_h", 2))
-    mw = int(kwargs.get("merge_w", 2))
-    nm = s // (mh * mw)
-    return f"s^ d^, g^ 3^ -> s^ 2^, {g + 1}^, {nm}^ 1^ {mh * mw}^"
+    s = int(args[0].shape[0])
+    g = int(args[1].shape[0])
+    mh = _unwrap_int(args[2] if len(args) >= 3 else kwargs.get("merge_h", 2))
+    mw = _unwrap_int(args[3] if len(args) >= 4 else kwargs.get("merge_w", 2))
+    tm = max(1, _unwrap_int(args[4] if len(args) >= 5 else kwargs.get("temporal_frames", 1)))
+    nm = s // (tm * mh * mw)
+    return f"s^ d^, g^ 3^ -> s^ 2^, {g + 1}^, {nm}^ {tm}^ {mh * mw}^"
 
 
 def register_vision_ops() -> dict[str, str]:

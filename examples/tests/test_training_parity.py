@@ -28,7 +28,13 @@ CASES = [
     ('Deepseek', 'micro-v2', 'v2_lite_ep4_tp4', 2, 32),
     ('Deepseek', 'micro-v3', 'v3_expanded_ep4', 2, 32),
     ('Deepseek', 'micro-v3', 'v3_expanded_etp4', 2, 32),
+    ('Deepseek', 'micro-v4', 'v4_ep4_tp4', 2, 32),
+    ('Deepseek', 'micro-v41-flash', 'v41_ep4_tp4', 2, 32),
+    ('Deepseek', 'micro-v41-flash-vl', 'v41_ep4_tp4', 2, 32),
     ('Deepseek', 'deepseek-v2-lite', 'v2_lite_ep4_tp4', 2, 64),
+    ('Kimi', 'micro-kimi-k3', 'kimi_k3_ep4_tp4', 2, 16),
+    ('Kimi', 'micro-kimi-k31-pro', 'kimi_k3_ep4_tp4', 2, 16),
+    ('Kimi', 'micro-kimi-k3-vl', 'kimi_k3_ep4_tp4', 2, 16),
     ('qwen3p5', 'micro-moe', 'moe_ep4_tp1', 4, 32),
     ('qwen3p5', 'micro-moe', 'moe_expanded_ep2', 2, 32),
     ('qwen3p5', 'micro-vl', 'vl_tp2', 2, 32),
@@ -75,6 +81,20 @@ def _hf_parameter_permutations(reference, family):
                 )
                 for suffix in ('in_proj_qkv.weight', 'conv1d.weight', 'conv1d.bias'):
                     permutations[f'{name}.{suffix}'] = permutation
+    elif family == 'Kimi':
+        from examples.Kimi.modeling_kimi_k3 import MoonViTEncoderLayer
+        for name, module in reference.named_modules():
+            if isinstance(module, MoonViTEncoderLayer):
+                h, d = module.num_heads, module.hidden_size_per_attention_head
+                perm = (
+                    torch.arange(3 * h * d, device=module.wqkv.weight.device)
+                    .view(3, h, d)
+                    .permute(1, 0, 2)
+                    .reshape(-1)
+                )
+                permutations[f'{name}.wqkv.weight'] = perm
+                if module.wqkv.bias is not None:
+                    permutations[f'{name}.wqkv.bias'] = perm
     return permutations
 
 
@@ -112,6 +132,10 @@ def test_nonpipeline_train_step(tmp_path, family, preset, strategy_name, batch_s
         from examples.Deepseek.compile import compile_deepseek as compile_model
         from examples.Deepseek.policy import load_strategy_config
         kwargs = {}
+    elif family == 'Kimi':
+        from examples.Kimi.compile import compile_kimi as compile_model
+        from examples.Kimi.policy import load_strategy_config
+        kwargs = {'multimodal': preset == 'micro-kimi-k3-vl'}
     else:
         from examples.qwen3p5.compile import compile_qwen3_5 as compile_model
         from examples.qwen3p5.policy.json_pas import load_strategy_config
@@ -138,7 +162,12 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     from nnscaler.parallel import _load_parallel_module_class
 
     driver = importlib.import_module(f'examples.{family}.compile')
-    compile_model = driver.compile_deepseek if family == 'Deepseek' else driver.compile_qwen3_5
+    if family == 'Deepseek':
+        compile_model = driver.compile_deepseek
+    elif family == 'Kimi':
+        compile_model = driver.compile_kimi
+    else:
+        compile_model = driver.compile_qwen3_5
     repo_root = Path(nnscaler.__file__).resolve().parent.parent
     strategy = driver.load_strategy_config(repo_root / 'examples' / family / 'strategies' / f'{strategy_name}.json')
     strategy.mesh.plan_ngpus = strategy.mesh.runtime_ngpus = 1
@@ -146,11 +175,15 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     captured = {}
     original_parallelize = driver.parallelize
     torch.manual_seed(20261127)
-    builder = importlib.import_module(
-        'examples.Deepseek.configs.model_configs' if family == 'Deepseek'
-        else 'examples.qwen3p5.rewrites.model_rewrites'
-    )
-    rewrite_name = 'apply_deepseek_rewrites' if family == 'Deepseek' else 'apply_qwen3_5_rewrites'
+    if family == 'Deepseek':
+        builder = importlib.import_module('examples.Deepseek.configs.model_configs')
+        rewrite_name = 'apply_deepseek_rewrites'
+    elif family == 'Kimi':
+        builder = driver
+        rewrite_name = 'apply_kimi_rewrites'
+    else:
+        builder = importlib.import_module('examples.qwen3p5.rewrites.model_rewrites')
+        rewrite_name = 'apply_qwen3_5_rewrites'
     original_rewrite = getattr(builder, rewrite_name)
 
     def capture_hf_model(model, *args, **kwargs):
@@ -159,13 +192,18 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
 
     monkeypatch.setattr(builder, rewrite_name, capture_hf_model)
 
-    def capture_parallelize(model, dummy_args, **kwargs):
+    def capture_parallelize(model, dummy_args, *args, **kwargs):
         captured.update(model=model, samples=dummy_args['samples'], gen_savedir=kwargs['gen_savedir'])
         kwargs['instance_name'] = instance_name
-        return original_parallelize(model, dummy_args, **kwargs)
+        return original_parallelize(model, dummy_args, *args, **kwargs)
 
     monkeypatch.setattr(driver, 'parallelize', capture_parallelize)
-    kwargs = {} if family == 'Deepseek' else {'multimodal': preset == 'micro-vl'}
+    if family == 'Deepseek':
+        kwargs = {}
+    elif family == 'Kimi':
+        kwargs = {'multimodal': preset == 'micro-kimi-k3-vl'}
+    else:
+        kwargs = {'multimodal': preset == 'micro-vl'}
     compile_model(preset, strategy, tmp_path, batch_size=2, seq_len=16,
                   weightless=False, dtype=torch.float32, **kwargs)
     reference = captured['model']
@@ -174,6 +212,9 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     if family == 'Deepseek':
         from examples.Deepseek.rewrites.model_rewrites import DeepseekCausalLMTaskWrapper
         golden = DeepseekCausalLMTaskWrapper(hf_model, sum_ce_loss=False)
+    elif family == 'Kimi':
+        from examples.Kimi.rewrites.model_rewrites import KimiCausalLMTaskWrapper
+        golden = KimiCausalLMTaskWrapper(hf_model, sum_ce_loss=False)
     else:
         from examples.qwen3p5.rewrites.model_rewrites import Qwen3_5CompileWrapper
         golden = Qwen3_5CompileWrapper(hf_model, loss_reduction='mean')
@@ -183,18 +224,22 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     )
     generated = torch.nn.Module()
     metadata = generated_class.get_attr_meta_map(0)
+    parameters = dict(reference.named_parameters())
     for name, attr in metadata.items():
         if attr.is_param:
             parameter = reference.get_parameter(attr.orig_name)
             generated.register_parameter(name, torch.nn.Parameter(parameter.detach().clone(),
                                                                   requires_grad=parameter.requires_grad))
         else:
-            generated.register_buffer(name, reference.get_buffer(attr.orig_name).detach().clone())
+            tensor = parameters[attr.orig_name] if attr.orig_name in parameters else reference.get_buffer(attr.orig_name)
+            generated.register_buffer(name, tensor.detach().clone())
     for name, method in vars(generated_class).items():
         if name.startswith('segment'):
             setattr(generated, name, MethodType(method, generated))
-    assert {attr.orig_name for attr in metadata.values() if attr.is_param} == set(dict(reference.named_parameters()))
-    assert set(dict(golden.named_parameters())) == set(dict(reference.named_parameters()))
+    assert {attr.orig_name for attr in metadata.values() if attr.is_param} == {
+        name for name, parameter in parameters.items() if parameter.requires_grad
+    }
+    assert set(dict(golden.named_parameters())) == set(parameters)
     optimizer_class = torch.optim.SGD if optimizer_name == 'sgd' else torch.optim.AdamW
     optimizer_kwargs = {'lr': 0.001} if optimizer_name == 'sgd' else {
         'lr': 0.0003, 'eps': 1e-6 if optimizer_name == 'adamw_eps1e6' else 1e-8,
@@ -283,20 +328,54 @@ def _distributed_training(family, preset, strategy_name, output_dir):
     driver = importlib.import_module(f'examples.{family}.compile')
     repo_root = Path(nnscaler.__file__).resolve().parent.parent
     strategy = driver.load_strategy_config(repo_root / 'examples' / family / 'strategies' / f'{strategy_name}.json')
-    config_dict = driver.load_model_config_dict(preset)
-    if family == 'Deepseek':
-        driver.register_all_deepseek_ops()
-        source, _ = driver.build_deepseek_model(config_dict, rewrite_cfg=strategy.rewrites,
-                                               weightless=False, dtype=torch.float32)
-        template = driver.build_dummy_samples(config_dict, batch_size=2, seq_len=16)
+    if family == 'Kimi':
+        from nnscaler.parallel import ComputeConfig, ParamInitStrategy
+        from examples.Kimi.ops import register_kimi_ops
+        register_kimi_ops()
+        raw_model = driver.build_kimi_model(preset, weightless=False, dtype=torch.float32)
+        rw_cfg = driver.RewriteConfig(
+            expand_moe_ops=strategy.rewrites.expand_moe_ops,
+            sum_ce_loss=strategy.rewrites.sum_ce_loss,
+            decouple_row_tp_bias=strategy.rewrites.decouple_row_tp_bias,
+        )
+        driver.apply_kimi_rewrites(raw_model, rw_cfg)
+        source = driver.KimiCausalLMTaskWrapper(raw_model, sum_ce_loss=rw_cfg.sum_ce_loss)
+        template = driver.build_kimi_sample(
+            preset, batch_size=2, seq_len=16, multimodal=preset == 'micro-kimi-k3-vl', dtype=torch.float32
+        )
+        mesh = strategy.mesh
+        compute_config = ComputeConfig(
+            plan_ngpus=mesh.plan_ngpus,
+            runtime_ngpus=mesh.resolved_runtime_ngpus(),
+            use_end2end=True,
+            use_zero=mesh.zero_stage > 0,
+            zero_ngroups=1,
+            trace_strategy='cpu',
+            param_init_strategy=ParamInitStrategy.FULL,
+            pas_config={
+                'pipeline_nstages': mesh.pipeline_nstages,
+                'pipeline_size': mesh.resolved_pipeline_size(),
+                'pipeline_nmicros': mesh.pipeline_nmicros,
+                'pipeline_scheduler': mesh.pipeline_scheduler,
+            },
+        )
+        pas_policy = driver.build_json_pas(strategy)
     else:
-        driver.register_all_qwen3_5_ops()
-        source, _ = driver.build_qwen3_5_model(config_dict, rewrite_cfg=strategy.rewrites,
-                                              multimodal=preset == 'micro-vl', weightless=False, dtype=torch.float32)
-        template = driver.build_dummy_samples(config_dict, batch_size=2, seq_len=16,
-                                              multimodal=preset == 'micro-vl', dtype=torch.float32)
-    compute_config = driver.build_compute_config(strategy, inference_only=False, trace_strategy='cpu', weightless=False)
-    generated = parallelize(source, {'samples': template}, driver.build_pas_policy(strategy), compute_config,
+        config_dict = driver.load_model_config_dict(preset)
+        if family == 'Deepseek':
+            driver.register_all_deepseek_ops()
+            source, _ = driver.build_deepseek_model(config_dict, rewrite_cfg=strategy.rewrites,
+                                                   weightless=False, dtype=torch.float32)
+            template = driver.build_dummy_samples(config_dict, batch_size=2, seq_len=16)
+        else:
+            driver.register_all_qwen3_5_ops()
+            source, _ = driver.build_qwen3_5_model(config_dict, rewrite_cfg=strategy.rewrites,
+                                                  multimodal=preset == 'micro-vl', weightless=False, dtype=torch.float32)
+            template = driver.build_dummy_samples(config_dict, batch_size=2, seq_len=16,
+                                                  multimodal=preset == 'micro-vl', dtype=torch.float32)
+        compute_config = driver.build_compute_config(strategy, inference_only=False, trace_strategy='cpu', weightless=False)
+        pas_policy = driver.build_pas_policy(strategy)
+    generated = parallelize(source, {'samples': template}, pas_policy, compute_config,
                             gen_savedir=output_dir, instance_name='distributed', reuse='override',
                             broadcast_strategy='none')
     print(f'PARITY rank={rank} compiled', flush=True)

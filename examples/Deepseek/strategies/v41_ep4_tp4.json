@@ -1,0 +1,79 @@
+{
+  "name": "deepseek_v41_flash_ep4_tp4",
+  "description": "DeepSeek-V4.1-Flash single-stage 4-GPU strategy (Engram Vocab-TP=4 + Attn Head/Group-TP=4 + MoE EP=4 + Shared-MLP TP=4 + Vocab-TP=4)",
+  "mesh": {
+    "plan_ngpus": 4,
+    "pipeline_nstages": 1,
+    "pipeline_size": 1,
+    "pipeline_nmicros": 1,
+    "zero_stage": 1
+  },
+  "rewrites": {
+    "expand_moe_ops": false,
+    "sum_ce_loss": true,
+    "decouple_row_tp_bias": true
+  },
+  "default_partition": "replicate",
+  "recompute_modules": [
+    "layers\\.\\d+$"
+  ],
+  "rules": [
+    {
+      "name": "engram_embed_vocab_tp4",
+      "op_regex": "deepseek_engram_lookup",
+      "partition": "vocab_parallel"
+    },
+    {
+      "name": "lm_head_vocab_tp4",
+      "fqn_regex": "(^|\\.)lm_head$",
+      "op_regex": "linear",
+      "partition": "vocab_parallel"
+    },
+    {
+      "name": "v41_wq_b_col_tp4",
+      "fqn_regex": "self_attn\\.wq_b$",
+      "op_regex": "linear",
+      "partition": "tp_col"
+    },
+    {
+      "name": "v41_sink_attn_head_tp4",
+      "op_regex": "deepseek_v4_sink_attn",
+      "partition": "head_parallel"
+    },
+    {
+      "name": "v41_wo_a_grouped_col_tp4",
+      "op_regex": "deepseek_v4_grouped_linear",
+      "partition": "tp_col",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "v41_wo_b_row_tp4",
+      "fqn_regex": "self_attn\\.wo_b$",
+      "op_regex": "linear",
+      "partition": "tp_row",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "shared_mlp_col_tp4",
+      "fqn_regex": "mlp\\.shared_experts\\.(gate_proj|up_proj)$",
+      "op_regex": "linear",
+      "partition": "tp_col"
+    },
+    {
+      "name": "shared_mlp_row_tp4",
+      "fqn_regex": "mlp\\.shared_experts\\.down_proj$",
+      "op_regex": "linear",
+      "partition": "tp_row"
+    },
+    {
+      "name": "shared_mlp_elemwise_auto",
+      "fqn_regex": "mlp\\.shared_experts$",
+      "partition": "auto"
+    },
+    {
+      "name": "moe_routed_experts_ep4",
+      "op_regex": "deepseek_moe_grouped_gemm",
+      "partition": "expert_parallel"
+    }
+  ]
+}

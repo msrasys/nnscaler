@@ -1,8 +1,10 @@
-# DeepSeek Family (`V2-Lite`, `V2`, `V3`, `R1`, `V3.2-DSA`) — Zero-GPU `nnScaler` Adaptation
+# DeepSeek Family (`V2-Lite`, `V2`, `V3`, `R1`, `V3.2-DSA`, `V4`, `V4.1-Flash/VL`) — Zero-GPU `nnScaler` Adaptation
 
 Hardware-decoupled `nnScaler` model adaptation and declarative parallelization package for the
 **DeepSeek** model family (`DeepSeek-V2-Lite` 16B, `DeepSeek-V2` 236B, `DeepSeek-V3` / `DeepSeek-R1`
-671B-A37B, and `DeepSeek-V3.2-Exp` 671B with DeepSeek Sparse Attention), built directly following
+671B-A37B, `DeepSeek-V3.2-Exp` 671B with DeepSeek Sparse Attention, `DeepSeek-V4-Flash` 284B /
+`DeepSeek-V4-Pro` 1.57T with Engram + 3:1 Hybrid SWA/DSA + Hash/TopK MoE, and `DeepSeek-V4.1-Flash` /
+`DeepSeek-V4.1-Flash-VL` 749B with mHC-lite + CSA2 + Dual-Pool MoE + SigLIP-NaViT), built directly following
 [`.github/skills/nnscaler-model-adaptation/SKILL.md`](../../.github/skills/nnscaler-model-adaptation/SKILL.md).
 
 All tracing, custom operator shape/partition inference, PAS policy compilation, collective adapter
@@ -19,7 +21,9 @@ generation, and `gencode*.py` verification run on a **CPU-only machine (`0` GPUs
 | **V2 Complex RoPE** (`DeepseekV2`) | `torch.polar` + `view_as_complex` / `view_as_real` emit opaque ops and `complex64` tensors. | Rewritten in-memory to bit-identical real interleaved `(cos, sin)` `IRDimops` (`loss_diff = 0.0`). |
 | **V3.2 Sparse Attention (`DSA`)** | `@torch.no_grad()` `DeepseekV32Indexer` uses 4D broadcasted `bmm` (`[B,S,H,D] @ [B,1,D,T]`) + dynamic `topk` / `scatter`. | Wrapped in `deepseek_v32_dsa_index_mask` (`b s^ h^, ... -> b 1 s^ t^`) with CPU/meta `fake_fn` and frozen indexer weights matching `@torch.no_grad()`. |
 | **Sparse MoE Routers & 3D Experts** (`V2`, `V3/R1`, `V3.2`) | `@use_experts_implementation` calls `scatter_`, `sort`, `histc`, `cumsum(dtype=...)`, and dynamic `.nonzero()` loops. | Static-shape `deepseek_v2_moe_route` (`greedy` & `group_limited_greedy`) + `deepseek_v3_moe_route` (`sigmoid` + `e_score_correction_bias` group TopK), paired with **Mode A** (`expand_moe_ops: false` default `deepseek_moe_grouped_gemm` with `TransformRule` for EP) and **Mode B** (`expand_moe_ops: true` opt-in `permute -> chunk -> grouped_linear -> unpermute` for `EP` & `ETP`). |
-| **Vocabulary Output Head** (`102,400` / `129,280` vocab) | `F.cross_entropy(..., reduction='mean')` locks `N^ C^`, forcing multi-GiB FP32 logits `AllGather`. | `DeepseekCausalLMTaskWrapper` uses `reduction='sum' / valid_token_count`, unlocking `vocab_parallel` on `lm_head` and token-sharded CE. |
+| **V4 Engram & Hybrid SWA/DSA + Hash MoE** (`V4-Flash`, `V4-Pro`) | N-gram multi-head hash embedding lookup, `causal_conv1d_fn`, 3:1 sliding-window + DSA MLA, and hash-deterministic early MoE layers. | `deepseek_v4_engram_hash`, `deepseek_v4_conv1d`, `deepseek_v4_swa_mask` (`b 1^ s^ s^`), and `deepseek_v4_hash_route` / `deepseek_v4_topk_route` (`ACT2FN` + configurable `norm_topk_prob`). |
+| **V4.1 mHC-lite + CSA2 + Dual-Pool VL MoE** (`V4.1-Flash`, `V4.1-Flash-VL`) | `[B, S, m=4, D]` Birkhoff doubly-stochastic stream mixing, block-candidate CSA2 sparse attention, modality-gated `text + vision` dual expert pools, and SigLIP-NaViT patch merger. | `deepseek_v41_mhc_pre`/`post` (`b s m^ d^`), `deepseek_v41_csa2_*` (`b` unlocked for DP + custom `[B, S]` `position_ids`), `deepseek_v41_topk_route(_vl)`, and `deepseek_v41_embed_scatter`. |
+| **Vocabulary Output Head** (`102,400` / `129,280` / `163,840` vocab) | `F.cross_entropy(..., reduction='mean')` locks `N^ C^`, forcing multi-GiB FP32 logits `AllGather`. | `DeepseekCausalLMTaskWrapper` uses `reduction='sum' / valid_token_count`, unlocking `vocab_parallel` on `lm_head` and token-sharded CE. |
 
 ---
 

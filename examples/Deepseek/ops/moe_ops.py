@@ -95,7 +95,7 @@ def deepseek_v2_moe_route_fake(
         (num_tokens, top_k), dtype=torch.float32,
         requires_grad=torch.is_grad_enabled() and (hidden_states.requires_grad or router_weight.requires_grad),
     )
-    indices = hidden_states.new_empty((num_tokens, top_k), dtype=torch.long)
+    indices = torch.zeros((num_tokens, top_k), dtype=torch.long, device=hidden_states.device)
     return weights, indices
 
 
@@ -164,7 +164,7 @@ def deepseek_v3_moe_route_fake(
         (num_tokens, top_k), dtype=torch.float32,
         requires_grad=torch.is_grad_enabled() and (hidden_states.requires_grad or router_weight.requires_grad),
     )
-    indices = hidden_states.new_empty((num_tokens, top_k), dtype=torch.long)
+    indices = torch.zeros((num_tokens, top_k), dtype=torch.long, device=hidden_states.device)
     return weights, indices
 
 
@@ -197,12 +197,13 @@ def deepseek_moe_grouped_gemm(
     act_fn_name: str = "silu",
     local_expert_start: int = 0,
     local_expert_end: int = 256,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     """Fused routed-expert execution over local slice `[local_expert_start, local_expert_end)`.
 
     Preserves HF DeepSeek 3D parameter tensors (`gate_up_proj [E_local, 2*I, H]`,
-    `down_proj [E_local, H, I]`) and exact `float32` `routing_weights` scaling before casting back
-    to `hidden_states.dtype`.
+    `down_proj [E_local, H, I]`), optional `swiglu_limit` clamping (DeepSeek-V4), and exact
+    `routing_weights` scaling before casting back to `hidden_states.dtype`.
     """
     num_local_experts = local_expert_end - local_expert_start
     if gate_up_proj.shape[0] != num_local_experts or down_proj.shape[0] != num_local_experts:
@@ -231,6 +232,9 @@ def deepseek_moe_grouped_gemm(
 
         gate_up = _cutlass_gmm(permuted_x, gate_up_proj, counts, trans_b=True)
         gate, up = gate_up.chunk(2, dim=-1)
+        if swiglu_limit > 0.0:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
         inter = _apply_act(gate, act_fn_name) * up
         expert_out = _cutlass_gmm(inter, down_proj, counts, trans_b=True)
         weighted = (expert_out * sorted_probs).to(hidden_states.dtype)
@@ -249,6 +253,9 @@ def deepseek_moe_grouped_gemm(
         slot_idx, token_idx = torch.where(mask.transpose(0, 1))
         cur_x = hidden_states.index_select(0, token_idx)
         gate, up = F.linear(cur_x, gate_up_proj[local_idx]).chunk(2, dim=-1)
+        if swiglu_limit > 0.0:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
         inter = _apply_act(gate, act_fn_name) * up
         cur_out = F.linear(inter, down_proj[local_idx])
         weights = routing_weights[token_idx, slot_idx].unsqueeze(-1)
@@ -265,6 +272,7 @@ def deepseek_moe_grouped_gemm_fake(
     act_fn_name: str = "silu",
     local_expert_start: int = 0,
     local_expert_end: int = 256,
+    swiglu_limit: float = 0.0,
 ) -> torch.Tensor:
     return torch.empty_like(
         hidden_states,
@@ -344,14 +352,24 @@ def deepseek_moe_permute_fake(
     selected_experts: torch.Tensor,
     num_experts: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    capacity = hidden_states.shape[0] * selected_experts.shape[1]
+    num_tokens = hidden_states.shape[0]
+    capacity = num_tokens * selected_experts.shape[1]
+    dev = hidden_states.device
+    counts = torch.zeros((num_experts,), dtype=torch.long, device=dev)
+    if not counts.is_meta and num_experts > 0:
+        counts[0] = capacity
+    sorted_tokens = (
+        torch.empty((capacity,), dtype=torch.long, device=dev)
+        if hidden_states.is_meta
+        else (torch.arange(capacity, dtype=torch.long, device=dev) % max(1, num_tokens))
+    )
     return (
         hidden_states.new_empty(
             (capacity, hidden_states.shape[1]),
             requires_grad=torch.is_grad_enabled() and hidden_states.requires_grad,
         ),
-        hidden_states.new_empty((num_experts,), dtype=torch.long),
-        hidden_states.new_empty((capacity,), dtype=torch.long),
+        counts,
+        sorted_tokens,
         routing_weights.new_empty(
             (capacity, 1), requires_grad=torch.is_grad_enabled() and routing_weights.requires_grad,
         ),
@@ -392,7 +410,7 @@ def deepseek_grouped_linear(
     ):
         return _cutlass_gmm(permuted_x, expert_weight, expert_counts.cpu().to(torch.long), trans_b=True)
 
-    zero_anchor = (expert_weight.sum() * 0.0).to(permuted_x.dtype)
+    zero_anchor = permuted_x[:0].sum() + expert_weight[:0].sum().to(permuted_x.dtype)
     prefix_before = sum(counts_list[:local_expert_start])
     chunks = [permuted_x.new_zeros((prefix_before, out_features)) + zero_anchor]
 
@@ -472,12 +490,120 @@ def moe_unpermute_anno(*args: Any, **kwargs: Any) -> str:
     return f"c^ h, c^, c^ 1 -> {num_tokens}^ h"
 
 
+# ============================================================================
+# DeepSeek-V4 TopK (`sqrtsoftplus`) & Hash (`tid2eid`) Routers
+# ============================================================================
+
+def _apply_v4_score_fn(logits: torch.Tensor, scoring_func: str) -> torch.Tensor:
+    if scoring_func == "sqrtsoftplus":
+        return F.softplus(logits).sqrt()
+    if scoring_func == "sigmoid":
+        return logits.sigmoid()
+    if scoring_func == "softmax":
+        return logits.softmax(dim=-1)
+    from transformers.activations import ACT2FN
+
+    if scoring_func in ACT2FN:
+        return ACT2FN[scoring_func](logits)
+    raise ValueError(f"Unsupported DeepSeek-V4 router scoring_func={scoring_func!r}")
+
+
+def deepseek_v4_topk_route(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    e_score_correction_bias: torch.Tensor,
+    top_k: int = 6,
+    scoring_func: str = "sqrtsoftplus",
+    routed_scaling_factor: float = 1.5,
+    norm_topk_prob: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DeepSeek-V4 `TopKRouter` (`sqrtsoftplus` + `e_score_correction_bias`)."""
+    logits = F.linear(hidden_states, router_weight)
+    scores = _apply_v4_score_fn(logits, scoring_func)
+    indices = torch.topk(scores + e_score_correction_bias, k=top_k, dim=-1, sorted=False).indices
+    weights = scores.gather(1, indices)
+    if norm_topk_prob:
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return weights * routed_scaling_factor, indices
+
+
+def deepseek_v4_topk_route_fake(
+    hidden_states: torch.Tensor,
+    router_weight: torch.Tensor,
+    e_score_correction_bias: torch.Tensor,
+    top_k: int = 6,
+    scoring_func: str = "sqrtsoftplus",
+    routed_scaling_factor: float = 1.5,
+    norm_topk_prob: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_dtype = torch.promote_types(hidden_states.dtype, router_weight.dtype)
+    weights = hidden_states.new_empty(
+        (hidden_states.shape[0], top_k),
+        dtype=out_dtype,
+        requires_grad=torch.is_grad_enabled() and (hidden_states.requires_grad or router_weight.requires_grad),
+    )
+    indices = torch.zeros((hidden_states.shape[0], top_k), dtype=torch.long, device=hidden_states.device)
+    return weights, indices
+
+
+def v4_topk_route_anno(*args: Any, **kwargs: Any) -> str:
+    top_k = _unwrap_int(args[3] if len(args) >= 4 else kwargs.get("top_k", 6))
+    return f"n h^, e^ h^, e^ -> n {top_k}^, n {top_k}^"
+
+
+def deepseek_v4_hash_route(
+    hidden_states: torch.Tensor,
+    flat_input_ids: torch.Tensor,
+    router_weight: torch.Tensor,
+    tid2eid: torch.Tensor,
+    top_k: int = 6,
+    scoring_func: str = "sqrtsoftplus",
+    routed_scaling_factor: float = 1.5,
+    norm_topk_prob: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DeepSeek-V4 `HashRouter` (`tid2eid[input_ids]` expert selection + `sqrtsoftplus` weights)."""
+    logits = F.linear(hidden_states, router_weight)
+    scores = _apply_v4_score_fn(logits, scoring_func)
+    indices = tid2eid.index_select(0, flat_input_ids.long()).long()
+    weights = scores.gather(1, indices)
+    if norm_topk_prob:
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return weights * routed_scaling_factor, indices
+
+
+def deepseek_v4_hash_route_fake(
+    hidden_states: torch.Tensor,
+    flat_input_ids: torch.Tensor,
+    router_weight: torch.Tensor,
+    tid2eid: torch.Tensor,
+    top_k: int = 6,
+    scoring_func: str = "sqrtsoftplus",
+    routed_scaling_factor: float = 1.5,
+    norm_topk_prob: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out_dtype = torch.promote_types(hidden_states.dtype, router_weight.dtype)
+    weights = hidden_states.new_empty(
+        (hidden_states.shape[0], top_k),
+        dtype=out_dtype,
+        requires_grad=torch.is_grad_enabled() and (hidden_states.requires_grad or router_weight.requires_grad),
+    )
+    indices = torch.zeros((hidden_states.shape[0], top_k), dtype=torch.long, device=hidden_states.device)
+    return weights, indices
+
+
+def v4_hash_route_anno(*args: Any, **kwargs: Any) -> str:
+    top_k = _unwrap_int(args[4] if len(args) >= 5 else kwargs.get("top_k", 6))
+    return f"n h^, n, e^ h^, v^ {top_k}^ -> n {top_k}^, n {top_k}^"
+
+
 def register_moe_ops() -> dict[str, str]:
     """Idempotently register both fused and expanded DeepSeek MoE operators."""
     status: dict[str, str] = {}
     specs = (
         (deepseek_v2_moe_route, v2_moe_route_anno, deepseek_v2_moe_route_fake, None),
         (deepseek_v3_moe_route, v3_moe_route_anno, deepseek_v3_moe_route_fake, None),
+        (deepseek_v4_topk_route, v4_topk_route_anno, deepseek_v4_topk_route_fake, None),
+        (deepseek_v4_hash_route, v4_hash_route_anno, deepseek_v4_hash_route_fake, None),
         (
             deepseek_moe_grouped_gemm,
             moe_grouped_gemm_anno,

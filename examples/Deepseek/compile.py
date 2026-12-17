@@ -68,7 +68,22 @@ def compile_deepseek(
     )
     model_cfg_dict = load_model_config_dict(model_preset_or_path)
     if num_layers_override is not None:
-        model_cfg_dict["num_hidden_layers"] = int(num_layers_override)
+        n_override = int(num_layers_override)
+        model_cfg_dict["num_hidden_layers"] = n_override
+        for list_field in ("layer_types", "mlp_layer_types", "compress_ratios"):
+            if isinstance(model_cfg_dict.get(list_field), list):
+                model_cfg_dict[list_field] = model_cfg_dict[list_field][:n_override]
+        for id_list_field in (
+            "kv_source_layers",
+            "index_source_layers",
+            "kv_source_layer_ids",
+            "index_source_layer_ids",
+            "engram_layer_ids",
+        ):
+            if isinstance(model_cfg_dict.get(id_list_field), list):
+                model_cfg_dict[id_list_field] = [
+                    idx for idx in model_cfg_dict[id_list_field] if int(idx) < n_override
+                ]
 
     wrapper, model_meta = build_deepseek_model(
         model_cfg_dict,
@@ -83,6 +98,7 @@ def compile_deepseek(
         batch_size=batch_size,
         seq_len=seq_len,
         device="cpu",
+        dtype=dtype,
     )
 
     hook_sink: dict[str, Any] = {}

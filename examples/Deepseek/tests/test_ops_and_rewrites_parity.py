@@ -63,13 +63,46 @@ def test_mla_fake_metadata(device, grad_enabled, input_grads):
 
 @pytest.mark.parametrize('grad_enabled', [True, False])
 @pytest.mark.parametrize('op_name', [
-    'v2_moe_route', 'v3_moe_route', 'moe_grouped_gemm', 'moe_permute',
+    'v2_moe_route', 'v3_moe_route', 'v4_topk_route', 'v4_hash_route',
+    'moe_grouped_gemm', 'moe_permute',
     'grouped_linear', 'moe_unpermute', 'v32_dsa_index_mask',
+    'v4_sinkhorn', 'v4_sink_attn', 'v4_grouped_linear',
+    'v4_hca_block_bias', 'v4_csa_block_bias',
+    'v41_engram_ngram_hash', 'v41_engram_lookup', 'v41_hc_split_sinkhorn',
+    'v41_index_k', 'v41_csa2_block_bias', 'v41_csa2_candidate_source',
+    'v41_csa2_candidate_index', 'v41_signed_sqrt_gate',
+    'v41_topk_route', 'v41_topk_route_vl', 'v41_embed_scatter', 'v41_sliding_mask',
 ])
 def test_fake_output_metadata(op_name, grad_enabled):
     from nnscaler.graph.parser.register import CustomizedOps
-    from examples.Deepseek.ops.moe_ops import deepseek_v2_moe_route, deepseek_v3_moe_route
+    from examples.Deepseek.ops.moe_ops import (
+        deepseek_v2_moe_route,
+        deepseek_v3_moe_route,
+        deepseek_v4_hash_route,
+        deepseek_v4_topk_route,
+    )
     from examples.Deepseek.ops.mla_ops import deepseek_v32_dsa_index_mask
+    from examples.Deepseek.ops.v4_ops import (
+        deepseek_v4_csa_block_bias,
+        deepseek_v4_grouped_linear,
+        deepseek_v4_hca_block_bias,
+        deepseek_v4_sink_attn,
+        deepseek_v4_sinkhorn,
+    )
+    from examples.Deepseek.ops.v41_ops import (
+        deepseek_engram_lookup,
+        deepseek_engram_ngram_hash,
+        deepseek_v41_csa2_block_bias,
+        deepseek_v41_csa2_candidate_index,
+        deepseek_v41_csa2_candidate_source,
+        deepseek_v41_embed_scatter,
+        deepseek_v41_hc_split_sinkhorn,
+        deepseek_v41_index_k,
+        deepseek_v41_signed_sqrt_gate,
+        deepseek_v41_sliding_mask,
+        deepseek_v41_topk_route,
+        deepseek_v41_topk_route_vl,
+    )
 
     register_all_deepseek_ops()
     hidden = torch.randn(4, 3)
@@ -79,6 +112,11 @@ def test_fake_output_metadata(op_name, grad_enabled):
         'v2_moe_route': (deepseek_v2_moe_route, [hidden, torch.randn(4, 3)], {'top_k': 2}),
         'v3_moe_route': (deepseek_v3_moe_route, [hidden, torch.randn(4, 3), torch.randn(4)],
             {'top_k': 2, 'n_group': 2, 'topk_group': 1}),
+        'v4_topk_route': (deepseek_v4_topk_route, [hidden, torch.randn(4, 3), torch.randn(4)], {'top_k': 2}),
+        'v4_hash_route': (deepseek_v4_hash_route,
+            [hidden, torch.tensor([0, 1, 2, 3], dtype=torch.long), torch.randn(4, 3),
+             torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.long)],
+            {'top_k': 2, 'routed_scaling_factor': 1.5}),
         'moe_grouped_gemm': (deepseek_moe_grouped_gemm,
             [hidden, probabilities, selected, torch.randn(4, 4, 3), torch.randn(4, 3, 2)], {'local_expert_end': 4}),
         'moe_permute': (deepseek_moe_permute, [hidden, probabilities, selected], {'num_experts': 4}),
@@ -90,6 +128,59 @@ def test_fake_output_metadata(op_name, grad_enabled):
              torch.ones(1, 2, 2, dtype=torch.bool), torch.randn(4, 2), torch.randn(2, 3),
              torch.randn(2), torch.randn(2), torch.randn(2, 3)],
             {'n_heads': 2, 'head_dim': 2, 'qk_rope_head_dim': 2, 'index_topk': 1}),
+        'v4_sinkhorn': (deepseek_v4_sinkhorn, [torch.randn(1, 4, 4, 4)], {'hc_eps': 1e-6, 'hc_sinkhorn_iters': 5}),
+        'v4_sink_attn': (deepseek_v4_sink_attn,
+            [torch.randn(1, 2, 4, 6), torch.randn(1, 1, 4, 6), torch.randn(2), torch.zeros(1, 1, 4, 4)],
+            {'scaling': 0.5}),
+        'v4_grouped_linear': (deepseek_v4_grouped_linear,
+            [torch.randn(1, 4, 4, 6), torch.randn(6, 12)], {}),
+        'v4_hca_block_bias': (deepseek_v4_hca_block_bias,
+            [torch.randn(1, 1, 4, 6), torch.arange(8).unsqueeze(0)], {'compress_rate': 2}),
+        'v4_csa_block_bias': (deepseek_v4_csa_block_bias,
+            [torch.randn(1, 8, 6), torch.randn(1, 8, 4), torch.arange(8).unsqueeze(0),
+             torch.randn(1, 4, 2), torch.randn(1, 4, 2), torch.randn(1, 8, 2), torch.randn(1, 8, 2),
+             torch.randn(8, 6), torch.randn(8, 6), torch.randn(2, 8), torch.randn(4),
+             torch.randn(8, 4), torch.randn(2, 6)],
+            {'compress_rate': 2, 'index_n_heads': 2, 'index_head_dim': 4, 'index_topk': 2}),
+        'v41_engram_ngram_hash': (deepseek_engram_ngram_hash,
+            [torch.tensor([[1, 2, 3, 4]], dtype=torch.long), torch.arange(16, dtype=torch.int32),
+             torch.tensor([[3, 5, 7], [11, 13, 17]], dtype=torch.long),
+             torch.tensor([[[19, 23], [29, 31]], [[37, 41], [43, 47]]], dtype=torch.long),
+             torch.tensor([[0, 19, 42, 71], [0, 37, 78, 121]], dtype=torch.long)],
+            {'max_ngram_size': 3, 'pad_id': 0, 'image_token_id': -1}),
+        'v41_engram_lookup': (deepseek_engram_lookup,
+            [torch.tensor([[[0, 1, 2, 3]]], dtype=torch.long), torch.randn(16, 4)],
+            {'vocab_start_idx': 0, 'vocab_end_idx': 16}),
+        'v41_hc_split_sinkhorn': (deepseek_v41_hc_split_sinkhorn,
+            [torch.randn(1, 4, 8), torch.full((3,), 0.1), torch.zeros(8)],
+            {'hc_mult': 2, 'num_iters': 4, 'eps': 1e-4}),
+        'v41_index_k': (deepseek_v41_index_k,
+            [torch.randn(1, 4, 6), torch.randn(4, 6), torch.ones(4), torch.randn(1, 4, 1), torch.randn(1, 4, 1)],
+            {'rms_norm_eps': 1e-6}),
+        'v41_csa2_block_bias': (deepseek_v41_csa2_block_bias,
+            [torch.randn(1, 8, 6), torch.randn(1, 8, 4), torch.randn(1, 4, 4),
+             torch.randn(1, 8, 1), torch.randn(1, 8, 1), torch.randn(8, 4), torch.randn(2, 6)],
+            {'compress_ratio': 2, 'index_topk': 2, 'index_n_heads': 2, 'index_head_dim': 4}),
+        'v41_csa2_candidate_source': (deepseek_v41_csa2_candidate_source,
+            [torch.randn(1, 8, 6), torch.randn(1, 8, 4), torch.randn(1, 4, 4),
+             torch.randn(1, 8, 1), torch.randn(1, 8, 1), torch.randn(8, 4), torch.randn(2, 6)],
+            {'compress_ratio': 2, 'index_topk': 2, 'index_n_heads': 2, 'index_head_dim': 4,
+             'candidate_block_size': 2, 'candidate_topk_blocks': 1}),
+        'v41_csa2_candidate_index': (deepseek_v41_csa2_candidate_index,
+            [torch.randn(1, 8, 6), torch.randn(1, 8, 4), torch.randn(1, 4, 4),
+             torch.ones(1, 8, 4, dtype=torch.bool),
+             torch.randn(1, 8, 1), torch.randn(1, 8, 1), torch.randn(8, 4), torch.randn(2, 6)],
+            {'compress_ratio': 2, 'index_topk': 2, 'index_n_heads': 2, 'index_head_dim': 4}),
+        'v41_signed_sqrt_gate': (deepseek_v41_signed_sqrt_gate, [torch.randn(1, 4, 2)], {'clamp_value': 1e-6}),
+        'v41_topk_route': (deepseek_v41_topk_route,
+            [hidden, torch.randn(4, 3), torch.randn(4)], {'top_k': 2}),
+        'v41_topk_route_vl': (deepseek_v41_topk_route_vl,
+            [hidden, torch.tensor([True, False, True, False]), torch.randn(4, 3), torch.randn(4), torch.randn(4)],
+            {'top_k': 2}),
+        'v41_embed_scatter': (deepseek_v41_embed_scatter,
+            [torch.randn(1, 4, 3), torch.randn(1, 3), torch.randn(3), torch.randn(3), torch.randn(3),
+             torch.tensor([[1, 0, 2, -1]], dtype=torch.long)], {}),
+        'v41_sliding_mask': (deepseek_v41_sliding_mask, [torch.randn(1, 4, 3)], {'window_size': 2}),
     }
     runtime_fn, args, kwargs = cases[op_name]
     fake_fn = CustomizedOps.kOpFakeRuntime[f'{runtime_fn.__module__}.{runtime_fn.__name__}']
@@ -170,21 +261,29 @@ def test_moe_kernel_dtype_dispatch(monkeypatch, dtype, fused):
 
 def _init_nontrivial_weights(model: torch.nn.Module, seed: int = 1234) -> None:
     """Initialize router weights & correction biases with distinct values so routing avoids ties."""
+    from examples.Deepseek.configs.model_configs import populate_deterministic_hash_tables
+
+    populate_deterministic_hash_tables(model)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(seed)
     with torch.no_grad():
         for name, param in model.named_parameters():
             param.copy_(torch.randn(param.shape, generator=gen, dtype=torch.float32).to(param.dtype) * 0.04)
         for name, buf in model.named_buffers():
-            if "e_score_correction_bias" in name:
+            if "e_score_correction_bias" in name or name.endswith(".gate.bias") or name.endswith(".gate.bias_vl"):
                 buf.copy_(torch.randn(buf.shape, generator=gen, dtype=torch.float32).to(buf.dtype) * 0.02)
 
 
 def _compute_hf_reference_loss(model: torch.nn.Module, samples: dict[str, torch.Tensor]) -> torch.Tensor:
+    extra: dict[str, torch.Tensor | bool] = {"use_cache": False}
+    if "pixel_values" in samples:
+        extra["pixel_values"] = samples["pixel_values"]
+    if "token_types" in samples:
+        extra["token_types"] = samples["token_types"]
     out = model(
         input_ids=samples["input_ids"],
         attention_mask=samples["attention_mask"],
-        use_cache=False,
+        **extra,
     )
     shift_logits = out.logits[:, :-1, :].contiguous()
     shift_labels = samples["labels"][:, 1:].contiguous()
@@ -266,6 +365,8 @@ def test_all_presets_golden_parity() -> None:
     _check_preset_golden_parity("micro-v3", expand_moe_ops=True)
     _check_preset_golden_parity("micro-v32", expand_moe_ops=False)
     _check_preset_golden_parity("micro-v32", expand_moe_ops=True)
+    _check_preset_golden_parity("micro-v4", expand_moe_ops=False)
+    _check_preset_golden_parity("micro-v4", expand_moe_ops=True)
 
 
 def test_mla_concat_kv_tp_head_sharding_backward_parity() -> None:
@@ -345,9 +446,167 @@ def test_ep_partial_sum_invariance_fused_and_expanded() -> None:
     print("  [PASS] EP=4 partial-sum invariance verified for both fused and expanded DeepSeek MoE ops")
 
 
+def test_v4_sink_attn_and_grouped_linear_tp_sharding_parity() -> None:
+    """Verify V4 `deepseek_v4_sink_attn` + `deepseek_v4_grouped_linear` TP=4 forward & backward invariance."""
+    from examples.Deepseek.ops.v4_ops import deepseek_v4_grouped_linear, deepseek_v4_sink_attn
+
+    torch.manual_seed(123)
+    B, Sq, Sk, H, G, R, D = 2, 16, 20, 8, 4, 3, 16
+    tp = 4
+    h_per = H // tp
+    o_per = (G * R) // tp
+
+    q_full = torch.randn(B, H, Sq, D, requires_grad=True)
+    kv_full = torch.randn(B, 1, Sk, D, requires_grad=True)
+    sinks_full = torch.randn(H, requires_grad=True)
+    mask = torch.zeros(B, 1, Sq, Sk)
+    w_full = torch.randn(G * R, (H // G) * D, requires_grad=True)
+    grad_out = torch.randn(B, Sq, G * R)
+
+    attn_full = deepseek_v4_sink_attn(q_full, kv_full, sinks_full, mask, scaling=0.25)
+    out_full = deepseek_v4_grouped_linear(attn_full.transpose(1, 2).contiguous(), w_full)
+    (out_full * grad_out).sum().backward()
+
+    outs, dq, dsinks, dw = [], [], [], []
+    dkv_sum = torch.zeros_like(kv_full)
+    for r in range(tp):
+        qr = q_full.detach()[:, r * h_per : (r + 1) * h_per].clone().requires_grad_(True)
+        kvr = kv_full.detach().clone().requires_grad_(True)
+        sr = sinks_full.detach()[r * h_per : (r + 1) * h_per].clone().requires_grad_(True)
+        wr = w_full.detach()[r * o_per : (r + 1) * o_per].clone().requires_grad_(True)
+        gor = grad_out[:, :, r * o_per : (r + 1) * o_per]
+
+        ar = deepseek_v4_sink_attn(qr, kvr, sr, mask, scaling=0.25)
+        or_ = deepseek_v4_grouped_linear(ar.transpose(1, 2).contiguous(), wr)
+        (or_ * gor).sum().backward()
+
+        outs.append(or_.detach())
+        dq.append(qr.grad.detach())
+        dkv_sum += kvr.grad.detach()
+        dsinks.append(sr.grad.detach())
+        dw.append(wr.grad.detach())
+
+    torch.testing.assert_close(torch.cat(outs, dim=2), out_full.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.cat(dq, dim=1), q_full.grad.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dkv_sum, kv_full.grad.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.cat(dsinks, dim=0), sinks_full.grad.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(torch.cat(dw, dim=0), w_full.grad.detach(), atol=1e-5, rtol=1e-5)
+
+
+def test_v41_engram_lookup_vocab_tp_sharding_backward_parity() -> None:
+    """Verify `deepseek_engram_lookup` row-sharded across 4 TP ranks matches unsharded `F.embedding`."""
+    from examples.Deepseek.ops.v41_ops import deepseek_engram_lookup, register_v41_ops
+
+    register_v41_ops()
+    torch.manual_seed(2026)
+    num_rows, dim = 64, 16
+    hash_ids = torch.randint(0, num_rows, (2, 12, 4), dtype=torch.long)
+    w_full = torch.randn(num_rows, dim, dtype=torch.float32, requires_grad=True)
+    grad_out = torch.randn(2, 12, 4, dim, dtype=torch.float32)
+
+    ref_out = torch.nn.functional.embedding(hash_ids, w_full)
+    ref_out.backward(grad_out)
+
+    tp = 4
+    shard_rows = num_rows // tp
+    partial_outs = []
+    shard_grads = []
+    for r in range(tp):
+        lo, hi = r * shard_rows, (r + 1) * shard_rows
+        w_shard = w_full.detach()[lo:hi].clone().requires_grad_(True)
+        out_r = deepseek_engram_lookup(hash_ids, w_shard, vocab_start_idx=lo, vocab_end_idx=hi)
+        out_r.backward(grad_out)
+        partial_outs.append(out_r.detach())
+        shard_grads.append(w_shard.grad.detach())
+
+    summed_out = torch.stack(partial_outs, dim=0).sum(dim=0)
+    torch.testing.assert_close(summed_out, ref_out.detach(), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(torch.cat(shard_grads, dim=0), w_full.grad.detach(), atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("preset", ["micro-v41-flash", "micro-v41-flash-vl"])
+@pytest.mark.parametrize("expand_moe_ops", [False, True])
+def test_v41_flash_golden_parity(preset: str, expand_moe_ops: bool) -> None:
+    """Verify rewritten DeepSeek-V4.1-Flash (text & multimodal VL) matches eager reference."""
+    _check_preset_golden_parity(preset, expand_moe_ops=expand_moe_ops)
+
+
+def test_v4_and_v41_non_default_config_and_custom_position_ids_parity() -> None:
+    """Verify non-default `norm_topk_prob=False`, `scoring_func`, and per-sample `position_ids`."""
+    register_all_deepseek_ops()
+
+    # 1. DeepSeek-V4.1-Flash-VL with `norm_topk_prob=False`, `scoring_func="softmax"`, and `[B, S]` `position_ids`
+    v41_cfg_dict = load_model_config_dict("micro-v41-flash-vl")
+    v41_cfg_dict["norm_topk_prob"] = False
+    v41_cfg_dict["scoring_func"] = "softmax"
+    v41_cfg = instantiate_hf_config(v41_cfg_dict)
+    v41_cls = _resolve_model_cls(v41_cfg.model_type)
+
+    torch.manual_seed(314)
+    v41_ref = v41_cls(v41_cfg).to(dtype=torch.float32, device="cpu")
+    _init_nontrivial_weights(v41_ref, seed=3140)
+    v41_ref.eval()
+    v41_rw = copy.deepcopy(v41_ref)
+    v41_rw.eval()
+    apply_deepseek_rewrites(v41_rw, RewriteConfig(expand_moe_ops=False))
+
+    sample = build_dummy_samples(v41_cfg_dict, batch_size=2, seq_len=16, device="cpu")
+    sample["position_ids"] = torch.stack(
+        [torch.arange(0, 16, dtype=torch.long), torch.arange(3, 19, dtype=torch.long)], dim=0
+    )
+
+    ref_logits = v41_ref(
+        input_ids=sample["input_ids"],
+        pixel_values=sample["pixel_values"],
+        token_types=sample["token_types"],
+        position_ids=sample["position_ids"],
+        use_cache=False,
+    ).logits
+    shift_logits = ref_logits[:, :-1, :].contiguous()
+    shift_labels = sample["labels"][:, 1:].contiguous()
+    ref_loss = F.cross_entropy(
+        shift_logits.view(-1, shift_logits.shape[-1]).float(),
+        shift_labels.view(-1),
+        ignore_index=-100,
+        reduction="mean",
+    )
+    ref_loss.backward()
+
+    rw_loss = DeepseekCausalLMTaskWrapper(v41_rw)(sample)
+    rw_loss.backward()
+    torch.testing.assert_close(rw_loss, ref_loss, atol=1e-5, rtol=1e-5)
+    for (name, rp), (_, wp) in zip(v41_ref.named_parameters(), v41_rw.named_parameters()):
+        if not rp.requires_grad:
+            continue
+        assert rp.grad is not None and wp.grad is not None, f"Missing grad on {name}"
+        torch.testing.assert_close(wp.grad, rp.grad, atol=1e-4, rtol=1e-4)
+
+    # 2. DeepSeek-V4 with non-default `scoring_func="silu"` (`ACT2FN` dispatch)
+    v4_cfg_dict = load_model_config_dict("micro-v4")
+    v4_cfg_dict["scoring_func"] = "silu"
+    v4_cfg = instantiate_hf_config(v4_cfg_dict)
+    v4_cls = _resolve_model_cls(v4_cfg.model_type)
+
+    torch.manual_seed(315)
+    v4_ref = v4_cls(v4_cfg).to(dtype=torch.float32, device="cpu")
+    _init_nontrivial_weights(v4_ref, seed=3150)
+    v4_ref.eval()
+    v4_rw = copy.deepcopy(v4_ref)
+    v4_rw.eval()
+    apply_deepseek_rewrites(v4_rw, RewriteConfig(expand_moe_ops=False))
+
+    v4_sample = build_dummy_samples(v4_cfg_dict, batch_size=2, seq_len=16, device="cpu")
+    v4_ref_loss = _compute_hf_reference_loss(v4_ref, v4_sample)
+    v4_ref_loss.backward()
+    v4_rw_loss = DeepseekCausalLMTaskWrapper(v4_rw)(v4_sample)
+    v4_rw_loss.backward()
+    torch.testing.assert_close(v4_rw_loss, v4_ref_loss, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     print("=== Running DeepSeek CPU Golden Numerical Parity Suite ===")
     test_all_presets_golden_parity()
     test_mla_concat_kv_tp_head_sharding_backward_parity()
     test_ep_partial_sum_invariance_fused_and_expanded()
+    test_v41_engram_lookup_vocab_tp_sharding_backward_parity()
     print("=== ALL DEEPSEEK GOLDEN PARITY TESTS PASSED ===")

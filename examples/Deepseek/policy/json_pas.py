@@ -189,7 +189,7 @@ def load_strategy_config(source: str | Path | dict[str, Any]) -> StrategyConfig:
 # Lowering JSON Rules -> `list[OpPlan]` for `nnscaler.policies.fn`
 # ============================================================================
 
-_LANG_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
+_LANG_LAYER_RE = re.compile(r"(?<!vision\.)(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 
 def _node_fqn(node: IRFwOperation) -> str:
