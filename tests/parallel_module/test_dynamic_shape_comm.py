@@ -11,7 +11,6 @@ import torch.nn.functional as F
 import nnscaler
 from nnscaler import ComputeConfig, mark_dynamic, parallelize
 from nnscaler.cli import scale_unit_parallelism
-from nnscaler.flags import CompileFlag
 from tests.launch_torchrun import launch_torchrun
 from tests.utils import replace_all_device_with
 
@@ -209,60 +208,60 @@ def _worker_tensor_pp(savedir: str):
 
 
 def _worker_data_dep_pp(savedir: str, async_comm: bool):
-    prev_async = CompileFlag.async_comm
-    CompileFlag.async_comm = async_comm
-    try:
-        nnscaler.init()
-        rank = torch.distributed.get_rank()
-        torch.manual_seed(7)
-        ref = _DataDepPP().cuda()
-        torch.manual_seed(7)
-        m = parallelize(
-            _DataDepPP(),
-            {'x': mark_dynamic(torch.randn(2, 8, 16), [0, 1])},
-            'pp',
-            ComputeConfig(
-                plan_ngpus=2,
-                runtime_ngpus=2,
-                use_end2end=True,
-                use_async_reducer=False,
-                pas_config={
-                    'pipeline_nstages': 2,
-                    'pipeline_nmicros': 2,
-                    'pipeline_scheduler': '1f1b',
-                },
-            ),
-            gen_savedir=savedir,
-            load_module=True,
-        ).cuda()
-        if rank == 0:
-            found_fallback = False
-            for root, _, files in os.walk(savedir):
-                for fn in files:
-                    if fn.startswith('gencode') and fn.endswith('.py'):
-                        code = open(os.path.join(root, fn)).read()
-                        if any('aexecute(model.adapter' in ln and '(None,' in ln for ln in code.splitlines()):
-                            found_fallback = True
-            assert found_fallback, 'Expected runtime shape sync fallback `(None, ...)` for data_dependent_shape op'
-        torch.manual_seed(99)
-        s0 = torch.randn(3, 11, 16, device='cuda')
-        s1 = torch.randn(1, 5, 16, device='cuda')
-        losses = m.train_step([s0, s1])
-        ref.zero_grad()
-        r0 = ref(s0)
-        r0.backward()
-        r1 = ref(s1)
-        r1.backward()
-        assert torch.allclose(losses[0], r0, atol=1e-4)
-        assert torch.allclose(losses[1], r1, atol=1e-4)
-        _assert_grads_close(m, ref)
-        with torch.no_grad():
-            ilosses = m.infer_step([s1, s0])
-            assert torch.allclose(ilosses[0], ref(s1), atol=1e-4)
-            assert torch.allclose(ilosses[1], ref(s0), atol=1e-4)
-        nnscaler.uninit()
-    finally:
-        CompileFlag.async_comm = prev_async
+    nnscaler.init()
+    rank = torch.distributed.get_rank()
+    torch.manual_seed(7)
+    ref = _DataDepPP().cuda()
+    torch.manual_seed(7)
+    m = parallelize(
+        _DataDepPP(),
+        {'x': mark_dynamic(torch.randn(2, 8, 16), [0, 1])},
+        'pp',
+        ComputeConfig(
+            plan_ngpus=2,
+            runtime_ngpus=2,
+            use_end2end=True,
+            use_async_reducer=False,
+            use_async_comm=async_comm,
+            pas_config={
+                'pipeline_nstages': 2,
+                'pipeline_nmicros': 2,
+                'pipeline_scheduler': '1f1b',
+            },
+        ),
+        gen_savedir=savedir,
+        load_module=True,
+    ).cuda()
+    if rank == 0:
+        found_fallback = False
+        found_async = False
+        for root, _, files in os.walk(savedir):
+            for fn in files:
+                if fn.startswith('gencode') and fn.endswith('.py'):
+                    code = open(os.path.join(root, fn)).read()
+                    if any('aexecute(model.adapter' in ln and '(None,' in ln for ln in code.splitlines()):
+                        found_fallback = True
+                    if 'async_op=True' in code:
+                        found_async = True
+        assert found_fallback, 'Expected runtime shape sync fallback `(None, ...)` for data_dependent_shape op'
+        assert found_async == async_comm, f'Expected async_op=True presence to be {async_comm}'
+    torch.manual_seed(99)
+    s0 = torch.randn(3, 11, 16, device='cuda')
+    s1 = torch.randn(1, 5, 16, device='cuda')
+    losses = m.train_step([s0, s1])
+    ref.zero_grad()
+    r0 = ref(s0)
+    r0.backward()
+    r1 = ref(s1)
+    r1.backward()
+    assert torch.allclose(losses[0], r0, atol=1e-4)
+    assert torch.allclose(losses[1], r1, atol=1e-4)
+    _assert_grads_close(m, ref)
+    with torch.no_grad():
+        ilosses = m.infer_step([s1, s0])
+        assert torch.allclose(ilosses[0], ref(s1), atol=1e-4)
+        assert torch.allclose(ilosses[1], ref(s0), atol=1e-4)
+    nnscaler.uninit()
 
 
 @replace_all_device_with('cpu')
