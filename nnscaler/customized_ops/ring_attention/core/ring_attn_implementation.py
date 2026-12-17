@@ -3,8 +3,14 @@
 
 import torch
 import torch.distributed as dist
-from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
 from .utils import shuffle_input, recover_output, GlobalMemoryBuffer, get_default_args, all_gather, reduce_scatter
+from .torch_varlen_fallback import torch_flash_attn_forward_4d, torch_flash_attn_backward_4d
+
+try:
+    from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
+except ImportError:
+    _flash_attn_forward = None
+    _flash_attn_backward = None
 
 
 _GLOBAL_MEMORY_BUFFER = GlobalMemoryBuffer()
@@ -23,7 +29,12 @@ def ring_flash_attn_forward(
     deterministic=False,
 ):
     def forward(q, k, v, causal):
-        params = get_default_args(_flash_attn_forward).copy()
+        fwd_fn = (
+            _flash_attn_forward
+            if (_flash_attn_forward is not None and q.is_cuda)
+            else torch_flash_attn_forward_4d
+        )
+        params = get_default_args(fwd_fn).copy()
         params.update(
             {
                 "q": q,
@@ -45,7 +56,7 @@ def ring_flash_attn_forward(
                     "window_size_right": window_size[1],
                 }
             )
-        outputs = _flash_attn_forward(**params)
+        outputs = fwd_fn(**params)
         if len(outputs) == 8:
             block_out, _, _, _, _, block_lse, _, _ = outputs
         else:
@@ -109,9 +120,9 @@ def ring_flash_attn_backward(
     down_rank = max(keep_idx, dual_send_idx)
 
     dq = torch.zeros_like(q)
-    dk_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(k.size(), k.dtype, "bwd_dk")
+    dk_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(k.size(), k.dtype, "bwd_dk", device=k.device)
     dk_buffer.zero_()
-    dv_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(v.size(), v.dtype, "bwd_dv")
+    dv_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(v.size(), v.dtype, "bwd_dv", device=v.device)
     dv_buffer.zero_()
 
     up_q = q[:, :block_len]
@@ -126,7 +137,12 @@ def ring_flash_attn_backward(
         up_k, up_v = k, v
         up_dk, up_dv = dk_buffer, dv_buffer
 
-    params = get_default_args(_flash_attn_backward).copy()
+    bwd_fn = (
+        _flash_attn_backward
+        if (_flash_attn_backward is not None and q.is_cuda)
+        else torch_flash_attn_backward_4d
+    )
+    params = get_default_args(bwd_fn).copy()
     params.update(
         {
             "dout": up_dout,
@@ -154,15 +170,15 @@ def ring_flash_attn_backward(
                 "window_size_right": window_size[1],
             }
         )
-    _flash_attn_backward(**params)
+    bwd_fn(**params)
 
     down_q = q[:, block_len:]
     down_out = out[:, block_len:]
     down_dout = dout[:, block_len:]
     # TODO: optimize the buffer allocation
-    down_dk_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(k.size(), k.dtype, "bwd_down_dk")
+    down_dk_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(k.size(), k.dtype, "bwd_down_dk", device=k.device)
     down_dk_buffer.zero_()
-    down_dv_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(v.size(), v.dtype, "bwd_down_dv")
+    down_dv_buffer = _GLOBAL_MEMORY_BUFFER.get_tensor(v.size(), v.dtype, "bwd_down_dv", device=v.device)
     down_dv_buffer.zero_()
     if causal:
         down_k = k[:, :(down_rank + 1) * block_len]
@@ -173,7 +189,7 @@ def ring_flash_attn_backward(
         down_k, down_v = k, v
         down_dk, down_dv = down_dk_buffer, down_dv_buffer
 
-    params = get_default_args(_flash_attn_backward).copy()
+    params = get_default_args(bwd_fn).copy()
     params.update(
         {
             "dout": down_dout,
@@ -201,7 +217,7 @@ def ring_flash_attn_backward(
                 "window_size_right": window_size[1],
             }
         )
-    _flash_attn_backward(**params)
+    bwd_fn(**params)
     dk_buffer.add_(down_dk_buffer)
     dv_buffer.add_(down_dv_buffer)
 

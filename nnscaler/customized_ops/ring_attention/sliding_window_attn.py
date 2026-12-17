@@ -11,13 +11,22 @@ from nnscaler.graph.parser.register import register_op
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.ir import IRTensor
 from nnscaler.runtime.device import DeviceGroup
-from flash_attn import flash_attn_varlen_func
 from .core.sliding_window_attn_implementation import (
     prepare_sliding_window_metadata,
     sliding_window_attn_func,
 )
+from .core.torch_varlen_fallback import torch_flash_attn_varlen_func
 from .core.utils import call_flash_attn_cute_varlen_func, gen_head_anno, get_arg_by_name
 from .varlen_utils import select_sequence_group_cu_seqlens
+
+try:
+    from flash_attn import flash_attn_varlen_func as _fa_varlen_func
+except ImportError:
+    _fa_varlen_func = None
+
+flash_attn_varlen_func = (
+    _fa_varlen_func if _fa_varlen_func is not None else torch_flash_attn_varlen_func
+)
 
 try:
     from flash_attn.cute import flash_attn_varlen_func as flash_attn_cute_varlen_func
@@ -44,6 +53,8 @@ def wrap_sliding_window_attn_func(
         return_lse: bool = False,
         max_seqlen_q: Optional[int] = None,
         max_seqlen_k: Optional[int] = None,
+        cp_size: Optional[int] = None,
+        require_full_plan_sequence_partition: bool = False,
         *,
         sequence_parallel_size: int = None,
         sequence_group_count: int = 1,
@@ -81,6 +92,17 @@ def wrap_sliding_window_attn_func(
     assert not return_attn_probs, "return_attn_probs is not supported"
     if int(sequence_group_count) < 1:
         raise ValueError("sequence_group_count must be >= 1")
+    if cp_size is not None:
+        if int(cp_size) < 1:
+            raise ValueError(f"cp_size must be >= 1, got {cp_size}")
+        if sequence_parallel_size is not None and int(sequence_parallel_size) != int(cp_size):
+            raise ValueError(
+                f"cp_size ({cp_size}) conflicts with sequence_parallel_size ({sequence_parallel_size})"
+            )
+        if int(cp_size) == 1:
+            enable_ring = False
+        elif sequence_parallel_size is None:
+            sequence_parallel_size = int(cp_size)
     selected_sequence_group = False
     if process_group is not None and enable_ring:
         if sequence_parallel_size is not None and len(process_group) != sequence_parallel_size:
@@ -124,7 +146,12 @@ def wrap_sliding_window_attn_func(
                 return_lse=return_lse,
             )
         else:
-            result = flash_attn_varlen_func(
+            fn = (
+                torch_flash_attn_varlen_func
+                if (flash_attn_varlen_func is _fa_varlen_func and not q.is_cuda)
+                else flash_attn_varlen_func
+            )
+            result = fn(
                 q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
                 dropout_p=dropout_p,
                 softmax_scale=softmax_scale,
@@ -211,23 +238,51 @@ def emit_ring(node: IRDimops, args: List[str], kwargs: Dict[str, str], runtime_d
     sub_input = node.inputs()[0]
     full_input = sub_input.parent
     partition_dims = [(i, f // s) for i, (s, f) in enumerate(zip(sub_input.shape, full_input.shape)) if s != f]
-    assert len(partition_dims) <= 1, f"support no more than one partition dim, but got {partition_dims}"
-    if not partition_dims:
+    unsupported_dims = [d for d, _ in partition_dims if d not in (0, 1)]
+    if unsupported_dims:
+        raise ValueError(f"unsupported partition dim: {partition_dims}")
+    dim_degrees = dict(partition_dims)
+    seq_deg = dim_degrees.get(0, 1)
+    require_full = kwargs.get('require_full_plan_sequence_partition') == 'True'
+    if require_full and plan_ndevs > 1:
+        if seq_deg != plan_ndevs or len(partition_dims) != 1:
+            raise ValueError(
+                f"require_full_plan_sequence_partition=True requires sequence dim 0 "
+                f"partitioned across all {plan_ndevs} plan devices, got {partition_dims}"
+            )
+    configured_cp_size = kwargs.get('cp_size')
+    if seq_deg == 1:
+        if configured_cp_size not in (None, 'None') and int(configured_cp_size) > 1 and kwargs.get('enable_ring') != 'False':
+            raise ValueError(
+                f"cp_size={configured_cp_size} requires sequence dim 0 partitioning, got {partition_dims}"
+            )
         kw_pairs.append("process_group=None")
     else:
-        if partition_dims[0][0] == 0:  # partition on sequence dim
-            num = partition_dims[0][1]
-            configured_group_size = kwargs.get('sequence_parallel_size')
-            group_size = (
-                num if configured_group_size in (None, 'None')
-                else int(configured_group_size)
-            )
+        num = seq_deg
+        if len(partition_dims) > 1 and getattr(sub_input, "indmap", None):
+            start, end = tuple(sub_input.indmap)[0]
+            span = end - start
+            if span > 0 and (start // span) != (remainder % num):
+                raise ValueError(
+                    f"2D CP x TP requires CP along contiguous inner device ranks "
+                    f"(expected sequence chunk {remainder % num}, got {start // span} on dev {runtime_devid})"
+                )
+        configured_group_size = kwargs.get('sequence_parallel_size')
+        if configured_group_size in (None, 'None') and configured_cp_size not in (None, 'None'):
+            configured_group_size = configured_cp_size
+        group_size = (
+            num if configured_group_size in (None, 'None')
+            else int(configured_group_size)
+        )
+        if group_size == 1 and configured_cp_size not in (None, 'None') and int(configured_cp_size) == 1:
+            kw_pairs.append("process_group=None")
+        else:
             if group_size < 1 or num % group_size != 0:
                 raise ValueError(
                     f'sequence_parallel_size must divide the sequence partition degree, '
                     f'got sequence_parallel_size={group_size}, partition_degree={num}')
             group_count = int(kwargs.get('sequence_group_count', '1'))
-            if group_count != num // group_size:
+            if configured_cp_size in (None, 'None') and group_count != num // group_size:
                 raise ValueError(
                     f'sequence_group_count must equal partition_degree // sequence_parallel_size, '
                     f'got sequence_group_count={group_count}, partition_degree={num}, '
@@ -239,10 +294,6 @@ def emit_ring(node: IRDimops, args: List[str], kwargs: Dict[str, str], runtime_d
                 for local_rank in range(group_start, group_start + group_size)
             ]
             kw_pairs.append(f"process_group={scale_unit_dev_ids}")
-        elif partition_dims[0][0] == 1:
-            kw_pairs.append("process_group=None")
-        else:
-            raise ValueError(f'unsupported partition dim: {partition_dims[0]}')
 
     args = ", ".join(list(args) + kw_pairs)
     return f"{signature}({args})"
@@ -273,14 +324,17 @@ def flash_attention_anno(query_states, key_states, value_states, cu_seqlens_q, c
 
 def input_gen_fn(node: IRDimops):
     inputs = []
-    device = torch.cuda.current_device()
-    seqlen = node.inputs()[0].shape[0]
+    device = torch.cuda.current_device() if torch.cuda.is_available() else torch.device("cpu")
+    seqlen_q = node.inputs()[0].shape[0]
+    seqlen_k = node.inputs()[1].shape[0]
     for i, t in enumerate(node.inputs()):
         if i < 3:  # query, key, value
             inputs.append(torch.randn(t.shape, dtype=t.dtype, device=device, requires_grad=t.requires_grad))
-        elif i in [3, 4]:  # cu_seqlens
-            inputs.append(torch.Tensor([0, seqlen]).to(torch.int32).to(device))
-        elif i in [5]:  # optional alibi_slopes
+        elif i == 3:  # cu_seqlens_q
+            inputs.append(torch.tensor([0, seqlen_q], dtype=torch.int32, device=device))
+        elif i == 4:  # cu_seqlens_k
+            inputs.append(torch.tensor([0, seqlen_k], dtype=torch.int32, device=device))
+        elif i == 5:  # optional alibi_slopes
             if isinstance(t, IRTensor):
                 inputs.append(torch.randn(t.shape, dtype=t.dtype, device=device, requires_grad=t.requires_grad))
             else:
@@ -290,4 +344,60 @@ def input_gen_fn(node: IRDimops):
     return tuple(inputs)
 
 
-register_op(flash_attention_anno, emit_fn=emit_ring, input_gen_fn=input_gen_fn)(wrap_sliding_window_attn_func)
+def _sliding_window_attn_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    cu_seqlens_q: Tensor,
+    cu_seqlens_k: Tensor,
+    alibi_slopes: Tensor,
+    dropout_p: float = 0.0,
+    softmax_scale: Tensor = None,
+    causal: bool = True,
+    window_size: Tuple[int] = (-1, -1),
+    deterministic: bool = False,
+    return_attn_probs: bool = False,
+    enable_ring: bool = True,
+    use_cute: bool = False,
+    process_group: Tuple[int] = None,
+    return_lse: bool = False,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_k: Optional[int] = None,
+    cp_size: Optional[int] = None,
+    require_full_plan_sequence_partition: bool = False,
+    *,
+    sequence_parallel_size: int = None,
+    sequence_group_count: int = 1,
+):
+    assert not return_attn_probs, "return_attn_probs is not supported in sliding-window-attention"
+    if int(sequence_group_count) < 1:
+        raise ValueError("sequence_group_count must be >= 1")
+    if cp_size is not None and int(cp_size) < 1:
+        raise ValueError(f"cp_size must be >= 1, got {cp_size}")
+    needs_grad = torch.is_grad_enabled() and any(
+        isinstance(t, Tensor) and t.is_floating_point() and t.requires_grad
+        for t in (q, k, v, alibi_slopes)
+    )
+    out = torch.empty(
+        (q.shape[0], q.shape[1], v.shape[2]),
+        dtype=q.dtype,
+        device=q.device,
+        requires_grad=needs_grad,
+    )
+    if return_lse:
+        lse = torch.empty(
+            (q.shape[1], q.shape[0]),
+            dtype=torch.float32,
+            device=q.device,
+            requires_grad=needs_grad,
+        )
+        return out, lse
+    return out
+
+
+register_op(
+    flash_attention_anno,
+    emit_fn=emit_ring,
+    input_gen_fn=input_gen_fn,
+    fake_fn=_sliding_window_attn_fake,
+)(wrap_sliding_window_attn_func)

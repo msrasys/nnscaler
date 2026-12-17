@@ -8,11 +8,6 @@ import pytest
 import torch
 import torch.distributed as dist
 
-try:
-    from flash_attn import flash_attn_varlen_func  # noqa: F401
-except ImportError:
-    pytest.skip("flash_attn_varlen_func not available", allow_module_level=True)
-
 from nnscaler.customized_ops.ring_attention.ring_attn_varlen import (
     emit_ring as emit_varlen_ring,
     wrap_ring_attn_varlen_func,

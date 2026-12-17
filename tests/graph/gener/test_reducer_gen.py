@@ -780,6 +780,55 @@ def test_colocated_segments_weight_reducers(
     assert actual == expected
 
 
+class TwoDimTPCPModule(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(128, bias=False)
+        self.proj = torch.nn.Linear(128, 128, bias=False)
+
+    def forward(self, x):
+        h = self.norm(x)
+        y = self.proj(h)
+        return torch.sum(y)
+
+
+@replace_all_device_with('cpu')
+def test_2d_tp_cp_weight_reducers():
+    """Verify 2D (TP=2 x CP=2) weight reducers for both TP-replicated norms and TP-sharded linears."""
+    graph = build_graph(TwoDimTPCPModule)
+    fw_nodes = graph.select(ntype=IRFwOperation)
+    norm_node, proj_node, sum_node = fw_nodes
+
+    # Norm: replicated across TP=2 (outer), partitioned along sequence CP=2 (inner) -> 4 sub-ops
+    norm_tp = graph.replicate(norm_node, 2)
+    for tp_idx, sub_norm in enumerate(norm_tp):
+        cp_subs = graph.partition(sub_norm, sub_norm.algorithm('dim'), idx=0, dim=0, num=2)
+        for cp_idx, leaf in enumerate(cp_subs):
+            graph.assign(leaf, tp_idx * 2 + cp_idx)
+
+    # Linear: partitioned along out_features TP=2 (outer), then sequence CP=2 (inner) -> 4 sub-ops
+    proj_tp = graph.partition(proj_node, proj_node.algorithm('dim'), idx=1, dim=0, num=2)
+    for tp_idx, sub_proj in enumerate(proj_tp):
+        cp_subs = graph.partition(sub_proj, sub_proj.algorithm('dim'), idx=0, dim=0, num=2)
+        for cp_idx, leaf in enumerate(cp_subs):
+            graph.assign(leaf, tp_idx * 2 + cp_idx)
+
+    sum_subs = graph.replicate(sum_node, 4)
+    for dev, leaf in enumerate(sum_subs):
+        graph.assign(leaf, dev)
+
+    IRAdapterGener.gen_weight(graph)
+    reducers = graph.select(ntype=IRWeightReducer)
+
+    by_devices = {reducer.device: reducer for reducer in reducers}
+    # TP-sharded linear shards reduce within each CP subgroup (0, 1) and (2, 3) with nreplicas=1
+    assert (0, 1) in by_devices and by_devices[(0, 1)].nreplicas == 1
+    assert (2, 3) in by_devices and by_devices[(2, 3)].nreplicas == 1
+    # TP-replicated LayerNorm weight has complementary CP grad slices replicated k=2 times across (0, 1, 2, 3)
+    assert (0, 1, 2, 3) in by_devices and by_devices[(0, 1, 2, 3)].nreplicas == 2
+
+
+
 class ThreeConsumerNoReduce(SimpleModule2ConsumersSP3):
     def forward(self, x):
         x = no_grad_mul(x, self.param1)

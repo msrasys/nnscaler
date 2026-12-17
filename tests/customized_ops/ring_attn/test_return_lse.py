@@ -7,15 +7,6 @@ import inspect
 import pytest
 import torch
 
-# Skip all tests if flash_attn_func is not available
-try:
-    from flash_attn import flash_attn_func
-except ImportError:
-    pytest.skip("flash_attn_func not available", allow_module_level=True)
-
-
-pytest.importorskip("flash_attn")
-
 from nnscaler.customized_ops.ring_attention.core.utils import call_flash_attn_cute_varlen_func
 
 
@@ -87,3 +78,17 @@ def test_flash_attention_anno_marks_lse_shape_by_keyword_and_position(module_nam
     assert default_anno.endswith("-> l num_heads vd^")
     assert keyword_anno.endswith("-> l num_heads vd^, num_heads l")
     assert positional_anno.endswith("-> l num_heads vd^, num_heads l")
+
+
+def test_zigzag_allgather_cp_sharded_kv_anno():
+    module = importlib.import_module("nnscaler.customized_ops.ring_attention.zigzag_allgather_attn_varlen")
+    inputs = _annotation_inputs()
+
+    gathered_anno = module.flash_attention_anno(*inputs, cp_sharded_kv=False)
+    sharded_anno = module.flash_attention_anno(*inputs, cp_sharded_kv=True)
+    override_anno = module.flash_attention_anno(*inputs, cp_sharded_kv=True, kv_is_gathered=True)
+
+    assert gathered_anno == "l num_heads hd^, al^ num_heads hd^, al^ num_heads vd^, e^, e^, ? -> l num_heads vd^"
+    assert sharded_anno == "l num_heads hd^, l num_heads hd^, l num_heads vd^, e^, e^, ? -> l num_heads vd^"
+    assert override_anno == gathered_anno
+

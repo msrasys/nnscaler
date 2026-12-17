@@ -16,11 +16,20 @@ from typing import Tuple, Optional, List
 
 import torch
 import torch.distributed as dist
-from flash_attn.flash_attn_interface import (
-    _flash_attn_varlen_forward,
-    _flash_attn_varlen_backward,
-)
 from .utils import get_default_args
+from .torch_varlen_fallback import (
+    torch_flash_attn_varlen_forward,
+    torch_flash_attn_varlen_backward,
+)
+
+try:
+    from flash_attn.flash_attn_interface import (
+        _flash_attn_varlen_forward,
+        _flash_attn_varlen_backward,
+    )
+except ImportError:
+    _flash_attn_varlen_forward = None
+    _flash_attn_varlen_backward = None
 
 try:
     from flash_attn.cute.interface import _flash_attn_fwd, _flash_attn_bwd
@@ -294,7 +303,12 @@ def sliding_window_forward(
         })
         out, lse = _flash_attn_fwd(**params)
     else:
-        params = get_default_args(_flash_attn_varlen_forward).copy()
+        fwd_fn = (
+            _flash_attn_varlen_forward
+            if (_flash_attn_varlen_forward is not None and q.is_cuda)
+            else torch_flash_attn_varlen_forward
+        )
+        params = get_default_args(fwd_fn).copy()
         params.update({
             "q": q,
             "k": extended_k,
@@ -314,7 +328,7 @@ def sliding_window_forward(
         else:
             params["window_size_left"] = window_size[0]
             params["window_size_right"] = window_size[1]
-        outputs = _flash_attn_varlen_forward(**params)
+        outputs = fwd_fn(**params)
         if len(outputs) == 8:
             out, _, _, _, _, lse, _, _ = outputs
         else:
@@ -390,7 +404,12 @@ def sliding_window_backward(
         })
         _flash_attn_bwd(**params)
     else:
-        params = get_default_args(_flash_attn_varlen_backward).copy()
+        bwd_fn = (
+            _flash_attn_varlen_backward
+            if (_flash_attn_varlen_backward is not None and q.is_cuda)
+            else torch_flash_attn_varlen_backward
+        )
+        params = get_default_args(bwd_fn).copy()
         params.update({
             "dout": dout,
             "q": q,
@@ -416,7 +435,7 @@ def sliding_window_backward(
         else:
             params["window_size_left"] = window_size[0]
             params["window_size_right"] = window_size[1]
-        _flash_attn_varlen_backward(**params)
+        bwd_fn(**params)
 
     # Step 3: Split dk_extended into recv portion and local portion
     dk_recv = dk_extended[:recv_size] if recv_size > 0 else None

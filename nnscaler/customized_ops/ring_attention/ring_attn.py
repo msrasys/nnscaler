@@ -2,13 +2,21 @@
 #  Licensed under the MIT License.
 
 from typing import Tuple, List, Dict
+import torch
 from torch import Tensor
 
 from nnscaler.graph.parser.register import register_op
 from nnscaler.ir.operator import IRFwOperation
 from .core.ring_attn_implementation import RingFlashAttnFunc
-from .core.utils import gen_head_anno 
-from flash_attn import flash_attn_func
+from .core.torch_varlen_fallback import torch_flash_attn_func
+from .core.utils import gen_head_anno
+
+try:
+    from flash_attn import flash_attn_func as _fa_func
+except ImportError:
+    _fa_func = None
+
+flash_attn_func = _fa_func if _fa_func is not None else torch_flash_attn_func
 
 from nnscaler.runtime.device import DeviceGroup
 
@@ -35,7 +43,8 @@ def wrap_ring_attn_func(q: Tensor, k: Tensor, v: Tensor,
         # to the behavior of the original flash_attn_func.
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        output = flash_attn_func(q, k, v, softmax_scale=softmax_scale, causal=causal, window_size=window_size,)
+        fn = torch_flash_attn_func if (flash_attn_func is _fa_func and not q.is_cuda) else flash_attn_func
+        output = fn(q, k, v, softmax_scale=softmax_scale, causal=causal, window_size=window_size,)
         return output
 
     assert len(q.shape) == 4, "q must have shape [bs, ql, qh, dim]"
@@ -111,4 +120,31 @@ def flash_attention_anno(query_states, key_states, value_states, *args, **kwargs
     return f'b l {q_anno} hd^, b l {kv_anno} hd^, b l {kv_anno} vd^ -> b l {q_anno} vd^'
 
 
-register_op(flash_attention_anno, emit_fn=emit_ring)(wrap_ring_attn_func)
+def _ring_attn_fake(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    softmax_scale: Tensor = None,
+    dropout_p: float = 0.0,
+    causal: bool = True,
+    window_size: Tuple[int] = (-1, -1),
+    alibi_slopes: Tensor = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = False,
+    process_group: Tuple[int] = None,
+) -> Tensor:
+    assert alibi_slopes is None, "alibi_slopes is not supported in ring_attn_func"
+    assert return_attn_probs is False, "return_attn_probs is not supported in ring_attn_func"
+    needs_grad = torch.is_grad_enabled() and any(
+        isinstance(t, Tensor) and t.is_floating_point() and t.requires_grad
+        for t in (q, k, v)
+    )
+    return torch.empty(
+        (q.shape[0], q.shape[1], q.shape[2], v.shape[3]),
+        dtype=q.dtype,
+        device=q.device,
+        requires_grad=needs_grad,
+    )
+
+
+register_op(flash_attention_anno, emit_fn=emit_ring, fake_fn=_ring_attn_fake)(wrap_ring_attn_func)

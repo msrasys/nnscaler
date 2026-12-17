@@ -250,6 +250,8 @@ class IRAdapterGener:
             """Whether wrap_maybe_unshuffle partitions reading ftensor undo its zigzag order: in each
             aligned communicator group, local ranks must read the exact same sequence chunks (out of
             the same number of chunks) as the shuffle wrote."""
+            if ftensor not in origin:
+                return False
             if ftensor not in restored:
                 undone = group_chunks(
                     (op, op.input(0)) for op, idx in consumers.get(ftensor, [])
@@ -282,6 +284,10 @@ class IRAdapterGener:
                     # an unshuffle partitioned differently from the shuffle does not restore the order
                     mismatched.append(op)
                     known = False
+                elif is_sig(op, 'wrap_zigzag_allgather_attn_varlen_func') and idx in (1, 2):
+                    # K/V inputs to zigzag allgather attention are gathered as sequential keys/values;
+                    # they do not legitimately propagate zigzag row order (rejected below).
+                    continue
                 else:
                     known = (isinstance(op, IRDimops) and dim is not None
                              and idx < len(op.anno.inputs()) and dim < op.anno.input(idx).ndims)
@@ -340,6 +346,28 @@ class IRAdapterGener:
                                     f"{shuffle.signature}. Apply wrap_maybe_unshuffle partitioned like the "
                                     f"shuffle before slicing along the sequence dimension."
                                 )
+                    if is_sig(op, 'wrap_zigzag_allgather_attn_varlen_func'):
+                        if idx in (1, 2) and dim == 0:
+                            raise ValueError(
+                                f"Operator {op.signature} ({op.comment or op}) expects key/value tensors "
+                                f"in sequential row order along dimension 0, but input {idx} ({ft}) is in "
+                                f"the zigzag order made by {shuffle.signature}. Apply wrap_maybe_unshuffle "
+                                f"partitioned like the shuffle before {op.signature}."
+                            )
+                        if idx == 0 and dim == 0 and sub.shape[0] != ft.shape[0] and op.kwargs.get('enable_ring', True) is not False:
+                            q_pairs = [
+                                (peer, peer.input(0))
+                                for peer in fops
+                                if is_sig(peer, 'wrap_zigzag_allgather_attn_varlen_func')
+                                and isinstance(peer.input(0), IRSubTensor)
+                                and peer.input(0).parent is ft
+                            ]
+                            if group_chunks(q_pairs) != made:
+                                raise ValueError(
+                                    f"Operator {op.signature} ({op.comment or op}) partitions zigzag query {ft} "
+                                    f"differently from the wrap_maybe_shuffle ({shuffle.comment or shuffle}) "
+                                    f"that produced its zigzag layout."
+                                )
                     if op.name in order_sensitive_ops or op_tail in order_sensitive_ops:
                         # For ops like cumsum/flip, check whether the zigzag dim is Frozen ('^') or attention seq dim
                         from nnscaler.graph.function.dimops import DimAnno
@@ -355,6 +383,11 @@ class IRAdapterGener:
                         continue
                     for j, other_sub in enumerate(op.inputs()):
                         if j == idx or not isinstance(other_sub, IRSubTensor) or j >= len(op.anno.inputs()):
+                            continue
+                        if is_sig(op, 'wrap_zigzag_allgather_attn_varlen_func') and idx == 0 and dim == 0 and j in (1, 2):
+                            # With cp_sharded_kv=True, K/V share sequence partition identifier 'l' with Q so
+                            # each CP rank holds its sequential KV shard and gathers full sequential KV inside
+                            # the op; K/V are intentionally in sequential (non-zigzag) order.
                             continue
                         other_ft = other_sub.parent
                         for d_j, dim_anno_j in enumerate(op.anno.input(j).dims):
@@ -712,6 +745,68 @@ class IRAdapterGener:
                     return False
             return True
 
+        def _uniform_grad_replica_count(sub_ws: List[IRSubTensor]) -> Optional[int]:
+            """Return `k >= 1` when every `(segment, indmap)` scope covers `[0, 1)` uniformly `k` times.
+
+            In 1D SP/CP (`k == 1`), complementary value maps cover `[0, 1)` once.
+            In 2D `TP x CP` on weights replicated across `tp_size` and sequence-sharded across `cp_size`
+            (e.g. LayerNorm / MoE router weights), each TP replica contributes a complementary `cp_size`
+            partition so every sub-interval of `[0, 1)` is covered uniformly `k = tp_size` times, and
+            summing across all `tp_size * cp_size` devices with `nreplicas = k` yields the exact gradient.
+            Mixed or non-uniform coverage (e.g. `2` on `[0, 1/2)` and `1` on `[1/2, 1)`, or unequal
+            replica counts across pipeline segments) returns `None`.
+            """
+            from math import lcm
+
+            value_maps: Dict[Tuple[Any, Any], List[ValueMap]] = {}
+            for sub in sub_ws:
+                grad = sub.grad
+                key = (consumer_segments[sub.cell], grad.indmap)
+                value_maps.setdefault(key, []).append(grad.valmap)
+            if not value_maps:
+                return None
+
+            scope_counts: Set[int] = set()
+            for maps in value_maps.values():
+                vms = [vm.weight if isinstance(vm, ValueMap) else vm for vm in maps]
+                if not vms:
+                    return None
+                base = 1
+                for _, nchunks in vms:
+                    if nchunks <= 0:
+                        return None
+                    base = lcm(base, nchunks)
+                deltas: Dict[int, int] = {}
+                boundaries: Set[int] = {0, base}
+                for idx, nchunks in vms:
+                    if idx < 0 or idx >= nchunks:
+                        return None
+                    scale = base // nchunks
+                    s, e = idx * scale, (idx + 1) * scale
+                    deltas[s] = deltas.get(s, 0) + 1
+                    deltas[e] = deltas.get(e, 0) - 1
+                    boundaries.add(s)
+                    boundaries.add(e)
+                coords = sorted(boundaries)
+                if coords[0] != 0 or coords[-1] != base:
+                    return None
+                cov = 0
+                uniform_k: Optional[int] = None
+                for i in range(len(coords) - 1):
+                    cov += deltas.get(coords[i], 0)
+                    if cov <= 0:
+                        return None
+                    if uniform_k is None:
+                        uniform_k = cov
+                    elif cov != uniform_k:
+                        return None
+                assert uniform_k is not None
+                scope_counts.add(uniform_k)
+
+            if len(scope_counts) != 1:
+                return None
+            return scope_counts.pop()
+
         reducer_info: List[Tuple[IRSubTensor, list[int], int]] = []
         for weight in sub_weights:
             if weight not in weights_with_outputs:
@@ -726,7 +821,7 @@ class IRAdapterGener:
                 continue
 
             if not _is_pp_shared_weight(weight): # Non-PP case
-                if len(deduped_sub_ws) > 1: # all partitioned
+                if len(deduped_sub_ws) > 1: # all partitioned (1D TP/EP or 2D TP/EP x CP/SP)
                     # for example, 4 gpus, 3 consumers (c0, c1, c2), weights shape (4, 4)
                     # | rank | weight portions | gradient valmap |
                     # |------|-----------------| -----------------|
@@ -734,9 +829,19 @@ class IRAdapterGener:
                     # | 1    | [1:2]           | c0(0/2) c1(2/4) c2(3/4) |
                     # | 2    | [2:3]           | c0(0/2) c1(2/4) c2(3/4) |
                     # | 3    | [3:4]           | c0(0/2) c1(2/4) c2(3/4) |
-                    # all weights in different ranks are different (different portion of the full weight)
-                    # no reducer is needed
-                    if not _is_grad_complete(sub_ws):
+                    # In 1D TP/EP, each weight shard is locally complete on its single device.
+                    # In 2D TP/EP x CP/SP, each weight shard is replicated across its CP/SP
+                    # subgroup and its gradient is value-partitioned across those devices.
+                    if _is_grad_complete(sub_ws):
+                        if reduce_replicated_params:
+                            for sw in deduped_sub_ws:
+                                devices = sub_weight_devices[sw]
+                                reducer_info.append((sw, devices, len(devices)))
+                    elif (grad_replicas := _uniform_grad_replica_count(sub_ws)) is not None:
+                        for sw in deduped_sub_ws:
+                            devices = sub_weight_devices[sw]
+                            reducer_info.append((sw, devices, grad_replicas))
+                    else:
                         raise RuntimeError(f"Incomplete local gradients for weight {weight}")
                 elif _is_grad_complete(sub_ws): # replicated + no-grad-reduce
                     # Each device of each segment has the full gradient after local accumulation.
@@ -766,31 +871,17 @@ class IRAdapterGener:
                     else:
                         # no reducer is needed since the gradient is full
                         pass
-                else:  # replicated + grad-reduce
+                else:  # replicated + grad-reduce (1D SP/CP or 2D TP-replicated x CP/SP)
                     assert len(deduped_sub_ws) == 1
-                    if not _is_grad_complete(sub_ws, per_device=False):
+                    grad_replicas = _uniform_grad_replica_count(sub_ws)
+                    if grad_replicas is None:
                         raise RuntimeError(f"Incomplete reduced gradients for weight {weight}")
-                    # all gradients are partitioned
+                    # all gradients are partitioned (possibly replicated uniformly across outer TP groups)
                     # generate reducer to sum the partitioned gradients across device groups
-                    # for example, 4 gpus, 3 consumers (c0, c1, c2), weights shape (4, 4)
-                    # | rank | weight portions | gradient valmap |
-                    # |------|-----------------| -----------------|
-                    # | 0    | [0:4]           | c0(0/8) c1(8/16) c2(12/16) |
-                    # | 1    | [0:4]           | c0(1/8) c1(9/16) c2(13/16) |
-                    # | 2    | [0:4]           | c0(2/8) c1(10/16) c2(14/16) |
-                    # | 3    | [0:4]           | c0(3/8) c1(11/16) c2(15/16) |
-                    #
-                    # Two segments s0/s1 colocated on ranks (0, 1), same full weight:
-                    # | rank | s0 gradient valmap | s1 gradient valmap |
-                    # |------|--------------------|--------------------|
-                    # | 0    | c0(0/2)            | c1(1/2)            |
-                    # | 1    | c0(1/2)            | c1(0/2)            |
-                    # Combining maps across segments would falsely look complete
-                    # on each rank. Each segment is complete only across ranks:
-                    # SUM with replicas=1 produces g_s0 + g_s1.
+                    # and divide by `grad_replicas` (`1` for pure 1D SP/CP, `tp_size` for 2D TP x CP).
                     for sw in deduped_sub_ws:
                         devices = sub_weight_devices[sw]
-                        reducer_info.append((sw, devices, 1))
+                        reducer_info.append((sw, devices, grad_replicas))
             elif len(deduped_sub_ws) > 1: # PP + all partitioned
                 if not _is_grad_complete(sub_ws, per_device=False):
                     raise RuntimeError(f"Incomplete reduced gradients for weight {weight}")

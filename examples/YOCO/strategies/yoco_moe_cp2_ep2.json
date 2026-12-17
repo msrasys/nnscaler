@@ -1,0 +1,97 @@
+{
+  "name": "yoco_moe_cp2_ep2",
+  "description": "4-GPU 2D Hybrid Context x Expert/Tensor Parallelism (CP=2 x EP=2/TP=2) for YOCO-MoE (A0.4B / A2B).",
+  "mesh": {
+    "plan_ngpus": 4,
+    "runtime_ngpus": 4,
+    "pipeline_nstages": 1,
+    "pipeline_size": 1,
+    "pipeline_nmicros": 1,
+    "cp_size": 2,
+    "zero_stage": 0
+  },
+  "rewrites": {
+    "use_context_parallel": true,
+    "cp_size": 2,
+    "expand_moe_ops": false,
+    "sum_ce_loss": true
+  },
+  "default_partition": "auto",
+  "recompute_modules": [],
+  "stage_splits": [],
+  "rules": [
+    {
+      "name": "embed_vocab_tp",
+      "fqn_regex": "embed_tokens$",
+      "op_regex": "embedding",
+      "partition": "vocab_parallel"
+    },
+    {
+      "name": "attn_qkv_tp_col",
+      "fqn_regex": "layers\\.\\d+\\.(self_attn|cross_attn)\\.(q_proj|k_proj|v_proj)$",
+      "op_regex": "linear",
+      "partition": "tp_col",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "shared_kv_tp_col",
+      "fqn_regex": "cross_(k|v)_proj$",
+      "op_regex": "linear",
+      "partition": "tp_col",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "self_swa_cp_tp",
+      "op_regex": "wrap_sliding_window_attn_func",
+      "partition": "head_parallel",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "cross_zigzag_cp_tp",
+      "op_regex": "wrap_zigzag_allgather_attn_varlen_func",
+      "partition": "head_parallel",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "attn_o_proj_tp_row",
+      "fqn_regex": "layers\\.\\d+\\.(self_attn|cross_attn)\\.o_proj$",
+      "op_regex": "linear",
+      "partition": "tp_row",
+      "on_indivisible": "fallback_replicate"
+    },
+    {
+      "name": "moe_route_cp",
+      "op_regex": "yoco_moe_route",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "moe_experts_ep",
+      "op_regex": "yoco_moe_grouped_gemm",
+      "partition": "expert_parallel"
+    },
+    {
+      "name": "shared_expert_gate_up_tp_col",
+      "fqn_regex": "layers\\.\\d+\\.mlp\\.shared_experts\\.(gate_proj|up_proj)$",
+      "op_regex": "linear",
+      "partition": "tp_col"
+    },
+    {
+      "name": "shared_expert_down_tp_row",
+      "fqn_regex": "layers\\.\\d+\\.mlp\\.shared_experts\\.down_proj$",
+      "op_regex": "linear",
+      "partition": "tp_row"
+    },
+    {
+      "name": "shared_expert_scalar_gate",
+      "fqn_regex": "layers\\.\\d+\\.mlp\\.shared_expert_gate$",
+      "op_regex": "linear",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "lm_head_vocab_tp",
+      "fqn_regex": "lm_head$",
+      "op_regex": "linear",
+      "partition": "vocab_parallel"
+    }
+  ]
+}

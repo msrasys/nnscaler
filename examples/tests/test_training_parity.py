@@ -38,6 +38,10 @@ CASES = [
     ('qwen3p5', 'micro-moe', 'moe_ep4_tp1', 4, 32),
     ('qwen3p5', 'micro-moe', 'moe_expanded_ep2', 2, 32),
     ('qwen3p5', 'micro-vl', 'vl_tp2', 2, 32),
+    ('YOCO', 'micro-yoco-3b', 'yoco_dense_cp2_tp2', 2, 16),
+    ('YOCO', 'micro-yoco-moe', 'yoco_moe_cp2_ep2', 2, 16),
+    ('YOCO', 'micro-yoco-moe', 'yoco_moe_expanded_etp4', 2, 16),
+    ('YOCO', 'yoco-1.3b', 'yoco_cp4', 2, 64),
 ]
 
 
@@ -50,10 +54,18 @@ def _training_batch(template, step, vocab_size, image_token_id=None):
     samples['input_ids'] = tokens
     labels = torch.randint(vocab_size, samples['labels'].shape, generator=generator)
     labels[template['labels'] == -100] = -100
-    labels[0, -(2 + step % 3):] = -100
-    samples['labels'] = labels
-    if 'valid_token_count' in samples:
-        samples['valid_token_count'] = (labels[:, 1:] != -100).sum(dim=1, keepdim=True).float()
+    if labels.dim() == 1:
+        labels[-(2 + step % 3):] = -100
+        samples['labels'] = labels
+        if 'valid_token_count' in samples:
+            samples['valid_token_count'] = (
+                (labels != -100).sum().reshape_as(samples['valid_token_count']).to(samples['valid_token_count'].dtype)
+            )
+    else:
+        labels[0, -(2 + step % 3):] = -100
+        samples['labels'] = labels
+        if 'valid_token_count' in samples:
+            samples['valid_token_count'] = (labels[:, 1:] != -100).sum(dim=1, keepdim=True).float()
     if 'pixel_values' in samples:
         samples['pixel_values'] = torch.randn(samples['pixel_values'].shape, generator=generator)
     return samples
@@ -136,6 +148,10 @@ def test_nonpipeline_train_step(tmp_path, family, preset, strategy_name, batch_s
         from examples.Kimi.compile import compile_kimi as compile_model
         from examples.Kimi.policy import load_strategy_config
         kwargs = {'multimodal': preset == 'micro-kimi-k3-vl'}
+    elif family == 'YOCO':
+        from examples.YOCO.compile import compile_yoco as compile_model
+        from examples.YOCO.policy import load_strategy_config
+        kwargs = {'packed_varlen': strategy_name != 'yoco_moe_expanded_etp4'}
     else:
         from examples.qwen3p5.compile import compile_qwen3_5 as compile_model
         from examples.qwen3p5.policy.json_pas import load_strategy_config
@@ -145,6 +161,8 @@ def test_nonpipeline_train_step(tmp_path, family, preset, strategy_name, batch_s
     if single_rank:
         strategy.mesh.plan_ngpus = 1
         strategy.mesh.runtime_ngpus = 1
+        if hasattr(strategy.mesh, 'context_parallel_size'):
+            strategy.mesh.context_parallel_size = 1
     manifest = compile_model(preset, strategy, tmp_path, batch_size=batch_size, seq_len=seq_len,
                              weightless=True, **kwargs)
     assert manifest['codegen_validation']['all_ranks_present']
@@ -166,11 +184,15 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
         compile_model = driver.compile_deepseek
     elif family == 'Kimi':
         compile_model = driver.compile_kimi
+    elif family == 'YOCO':
+        compile_model = driver.compile_yoco
     else:
         compile_model = driver.compile_qwen3_5
     repo_root = Path(nnscaler.__file__).resolve().parent.parent
     strategy = driver.load_strategy_config(repo_root / 'examples' / family / 'strategies' / f'{strategy_name}.json')
     strategy.mesh.plan_ngpus = strategy.mesh.runtime_ngpus = 1
+    if hasattr(strategy.mesh, 'context_parallel_size'):
+        strategy.mesh.context_parallel_size = 1
     instance_name = f'{family}_{preset}_{strategy_name}_{optimizer_name}'.replace('-', '_')
     captured = {}
     original_parallelize = driver.parallelize
@@ -181,6 +203,9 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     elif family == 'Kimi':
         builder = driver
         rewrite_name = 'apply_kimi_rewrites'
+    elif family == 'YOCO':
+        builder = driver
+        rewrite_name = 'apply_yoco_rewrites'
     else:
         builder = importlib.import_module('examples.qwen3p5.rewrites.model_rewrites')
         rewrite_name = 'apply_qwen3_5_rewrites'
@@ -202,6 +227,8 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
         kwargs = {}
     elif family == 'Kimi':
         kwargs = {'multimodal': preset == 'micro-kimi-k3-vl'}
+    elif family == 'YOCO':
+        kwargs = {'packed_varlen': strategy_name != 'yoco_moe_expanded_etp4'}
     else:
         kwargs = {'multimodal': preset == 'micro-vl'}
     compile_model(preset, strategy, tmp_path, batch_size=2, seq_len=16,
@@ -215,6 +242,9 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     elif family == 'Kimi':
         from examples.Kimi.rewrites.model_rewrites import KimiCausalLMTaskWrapper
         golden = KimiCausalLMTaskWrapper(hf_model, sum_ce_loss=False)
+    elif family == 'YOCO':
+        from examples.YOCO.rewrites.model_rewrites import YOCOCausalLMTaskWrapper
+        golden = YOCOCausalLMTaskWrapper(hf_model, sum_ce_loss=False)
     else:
         from examples.qwen3p5.rewrites.model_rewrites import Qwen3_5CompileWrapper
         golden = Qwen3_5CompileWrapper(hf_model, loss_reduction='mean')
@@ -239,7 +269,25 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
     assert {attr.orig_name for attr in metadata.values() if attr.is_param} == {
         name for name, parameter in parameters.items() if parameter.requires_grad
     }
-    assert set(dict(golden.named_parameters())) == set(parameters)
+    golden_params = dict(golden.named_parameters())
+
+    def _golden_param_slice(orig_name: str, *, grad: bool):
+        if orig_name in golden_params:
+            p = golden_params[orig_name]
+            return p.grad if grad else p
+        if orig_name.endswith('.experts.gate_proj') or orig_name.endswith('.experts.up_proj'):
+            is_gate = orig_name.endswith('.experts.gate_proj')
+            suffix = 'gate_proj' if is_gate else 'up_proj'
+            gu_p = golden_params[orig_name[:-len(suffix)] + 'gate_up_proj']
+            inter = gu_p.shape[1] // 2
+            src = gu_p.grad if grad else gu_p
+            if src is None:
+                return None
+            return src[:, :inter, :] if is_gate else src[:, inter:, :]
+        raise KeyError(orig_name)
+
+    for orig_name in parameters:
+        _ = _golden_param_slice(orig_name, grad=False)
     optimizer_class = torch.optim.SGD if optimizer_name == 'sgd' else torch.optim.AdamW
     optimizer_kwargs = {'lr': 0.001} if optimizer_name == 'sgd' else {
         'lr': 0.0003, 'eps': 1e-6 if optimizer_name == 'adamw_eps1e6' else 1e-8,
@@ -273,7 +321,7 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
                 continue
             actual = generated.get_parameter(name).grad
             expected = reference.get_parameter(attr.orig_name).grad
-            hf_grad = golden.get_parameter(attr.orig_name).grad
+            hf_grad = _golden_param_slice(attr.orig_name, grad=True)
             assert (actual is None) == (expected is None), attr.orig_name
             assert (actual is None) == (hf_grad is None), attr.orig_name
             if expected is not None:
@@ -293,7 +341,7 @@ def test_micro_generated_training(tmp_path, monkeypatch, family, preset, strateg
             if attr.is_param:
                 actual = generated.get_parameter(name)
                 expected = reference.get_parameter(attr.orig_name)
-                hf_parameter = golden.get_parameter(attr.orig_name)
+                hf_parameter = _golden_param_slice(attr.orig_name, grad=False)
                 if attr.orig_name in permutations:
                     hf_parameter = hf_parameter.index_select(0, permutations[attr.orig_name])
                 torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5, msg=attr.orig_name)
@@ -360,6 +408,26 @@ def _distributed_training(family, preset, strategy_name, output_dir):
             },
         )
         pas_policy = driver.build_json_pas(strategy)
+    elif family == 'YOCO':
+        driver.register_all_yoco_ops()
+        raw_model = driver.build_model(preset, weightless=False, dtype=torch.float32)
+        eff_cp = strategy.mesh.resolved_cp_size()
+        rw_cfg = driver.RewriteConfig(
+            use_context_parallel=strategy.rewrites.use_context_parallel,
+            cp_size=eff_cp if strategy.rewrites.use_context_parallel else None,
+            expand_moe_ops=strategy.rewrites.expand_moe_ops,
+            sum_ce_loss=strategy.rewrites.sum_ce_loss,
+        )
+        driver.apply_yoco_rewrites(raw_model, rw_cfg)
+        source = driver.YOCOCausalLMTaskWrapper(raw_model, sum_ce_loss=rw_cfg.sum_ce_loss)
+        template = driver.build_dummy_samples(
+            raw_model.config,
+            batch_size=2,
+            seq_len=16,
+            packed_varlen=strategy_name != 'yoco_moe_expanded_etp4',
+        )
+        compute_config = driver.build_compute_config(strategy, trace_strategy='cpu', weightless=False)
+        pas_policy = driver.build_pas_policy(strategy)
     else:
         config_dict = driver.load_model_config_dict(preset)
         if family == 'Deepseek':

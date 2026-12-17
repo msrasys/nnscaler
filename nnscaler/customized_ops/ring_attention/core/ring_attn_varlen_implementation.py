@@ -5,16 +5,24 @@
 
 import torch
 import torch.distributed as dist
-from flash_attn.flash_attn_interface import (
-    _flash_attn_varlen_forward,
-    _flash_attn_varlen_backward,
-)
 from .utils import get_default_args, AllGatherComm as Comm
+from .torch_varlen_fallback import (
+    torch_flash_attn_varlen_forward,
+    torch_flash_attn_varlen_backward,
+)
+
+try:
+    from flash_attn.flash_attn_interface import (
+        _flash_attn_varlen_forward,
+        _flash_attn_varlen_backward,
+    )
+except ImportError:
+    _flash_attn_varlen_forward = None
+    _flash_attn_varlen_backward = None
 
 try:
     from flash_attn.cute.interface import _flash_attn_fwd, _flash_attn_bwd
-except ImportError as e:
-    print(f"flash_attn.cute not available: {e}")
+except ImportError:
     _flash_attn_fwd = None
     _flash_attn_bwd = None
 
@@ -153,7 +161,12 @@ def llama3_flash_attn_varlen_forward(
             )
             out, lse = _flash_attn_fwd(**params)
         else:
-            params = get_default_args(_flash_attn_varlen_forward).copy()
+            fwd_fn = (
+                _flash_attn_varlen_forward
+                if (_flash_attn_varlen_forward is not None and q_i.is_cuda)
+                else torch_flash_attn_varlen_forward
+            )
+            params = get_default_args(fwd_fn).copy()
             params.update(
                 {
                     "q": q_i,
@@ -179,7 +192,7 @@ def llama3_flash_attn_varlen_forward(
                         "window_size_right": window_size[1],
                     }
                 )
-            outputs = _flash_attn_varlen_forward(**params)
+            outputs = fwd_fn(**params)
             if len(outputs) == 8:
                 out, _, _, _, _, lse, _, _ = outputs
             else:
@@ -325,7 +338,12 @@ def llama3_flash_attn_varlen_backward(
             )
             _flash_attn_bwd(**params)
         else:
-            params = get_default_args(_flash_attn_varlen_backward).copy()
+            bwd_fn = (
+                _flash_attn_varlen_backward
+                if (_flash_attn_varlen_backward is not None and q_i.is_cuda)
+                else torch_flash_attn_varlen_backward
+            )
+            params = get_default_args(bwd_fn).copy()
             params.update(
                 {
                     "dout": dout_i,
@@ -357,7 +375,7 @@ def llama3_flash_attn_varlen_backward(
                         "window_size_right": window_size[1],
                     }
                 )
-            _flash_attn_varlen_backward(**params)
+            bwd_fn(**params)
 
         if heads_k_stride != nheads_k:
             # reduce_scatter needs contiguous buffer

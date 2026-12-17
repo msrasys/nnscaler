@@ -48,8 +48,9 @@ def test_static_shape_reads_do_not_gather_tensor_data(tmp_path):
     assert len(files) == 2
     for file in files:
         code = file.read_text()
-        assert 'all_gather(' not in code
-        assert 'allgather_' not in code
+        body = '\n'.join(line for line in code.splitlines() if not line.startswith('import '))
+        assert 'all_gather(' not in body
+        assert 'allgather_' not in body
         # the shapes are still read at runtime, from the local shard (hidden is split in 2 along dim 1)
         assert 'nnscaler.runtime.function.full_shape(' in code
         assert 'nnscaler.runtime.function.full_size(' in code
@@ -70,8 +71,9 @@ def test_dynamic_shape_reads_do_not_gather_tensor_data(tmp_path):
     assert len(files) == 2
     for file in files:
         code = file.read_text()
-        assert 'all_gather(' not in code
-        assert 'allgather_' not in code
+        body = '\n'.join(line for line in code.splitlines() if not line.startswith('import '))
+        assert 'all_gather(' not in body
+        assert 'allgather_' not in body
 
 
 class _BatchViewModel(torch.nn.Module):
@@ -408,9 +410,85 @@ def test_pp_cross_stage_shape_read_avoids_allgather(tmp_path):
     assert len(files) == 4
     for file in files:
         code = file.read_text()
-        assert 'all_gather(' not in code
-        assert 'allgather_' not in code
+        body = '\n'.join(line for line in code.splitlines() if not line.startswith('import '))
+        assert 'all_gather(' not in body
+        assert 'allgather_' not in body
     stage1_code = next(f for f in files if f.name == 'gencode2.py').read_text()
     assert 'nnscaler.runtime.function.full_size(' in stage1_code
     assert 'scale=(1, 2)' in stage1_code
+
+
+@pytest.mark.parametrize('shuffle_kv', [False, True])
+def test_zigzag_allgather_cp_sharded_kv_requires_sequential_kv(shuffle_kv):
+    from nnscaler.graph.function.dimops import IRDimops
+
+    q_src, q_shuf, k_src, v_src, attn_out, restored = [
+        IRFullTensor([8, 2, 4]) if i in (0, 1, 2, 3, 4) else IRFullTensor([8, 8])
+        for i in range(6)
+    ]
+    cu = IRFullTensor([2], dtype=torch.int32)
+    nodes = []
+    for rank in range(2):
+        idx3 = ((rank * 4, (rank + 1) * 4), (0, 2), (0, 4))
+        shuf = IRFwOperation('wrap_maybe_shuffle', _PREFIX + 'wrap_maybe_shuffle',
+                             [q_src.select(idx3, (0, 1))], 1)
+        shuf.set_output(0, q_shuf.select(idx3, (0, 1)))
+        shuf.device = (rank,)
+        nodes.append(shuf)
+
+    k_in = k_src
+    if shuffle_kv:
+        k_shuf = IRFullTensor([8, 2, 4])
+        for rank in range(2):
+            idx3 = ((rank * 4, (rank + 1) * 4), (0, 2), (0, 4))
+            shuf_k = IRFwOperation('wrap_maybe_shuffle', _PREFIX + 'wrap_maybe_shuffle',
+                                   [k_src.select(idx3, (0, 1))], 1)
+            shuf_k.set_output(0, k_shuf.select(idx3, (0, 1)))
+            shuf_k.device = (rank,)
+            nodes.append(shuf_k)
+        k_in = k_shuf
+
+    zig_sig = 'nnscaler.customized_ops.ring_attention.zigzag_allgather_attn_varlen.wrap_zigzag_allgather_attn_varlen_func'
+    for rank in range(2):
+        idx3 = ((rank * 4, (rank + 1) * 4), (0, 2), (0, 4))
+        attn = IRDimops(
+            lambda *a, **k: None,
+            'wrap_zigzag_allgather_attn_varlen_func',
+            zig_sig,
+            ['l h hd^, l h hd^, l h vd^, e^, e^, ? -> l h vd^'],
+            [
+                q_shuf.select(idx3, (0, 1)),
+                k_in.select(idx3, (0, 1)),
+                v_src.select(idx3, (0, 1)),
+                cu.tosub(),
+                cu.tosub(),
+                None,
+            ],
+            cp_sharded_kv=True,
+        )
+        attn.set_output(0, attn_out.select(idx3, (0, 1)))
+        attn.device = (rank,)
+        nodes.append(attn)
+
+    for rank in range(2):
+        idx3 = ((rank * 4, (rank + 1) * 4), (0, 2), (0, 4))
+        idx2 = ((rank * 4, (rank + 1) * 4), (0, 8))
+        unshuf = IRFwOperation('wrap_maybe_unshuffle', _PREFIX + 'wrap_maybe_unshuffle',
+                               [attn_out.select(idx3, (0, 1))], 1)
+        unshuf.set_output(0, restored.select(idx2, (0, 1)))
+        unshuf.device = (rank,)
+        nodes.append(unshuf)
+
+    graph = IRGraph(
+        nodes,
+        [q_src.tosub(), k_src.tosub(), v_src.tosub(), cu.tosub()],
+        [restored.tosub()],
+        'yoco_zigzag',
+    )
+    if shuffle_kv:
+        with pytest.raises(ValueError, match='sequential row order'):
+            IRAdapterGener.check_zigzag_order(graph)
+    else:
+        IRAdapterGener.check_zigzag_order(graph)
+
 

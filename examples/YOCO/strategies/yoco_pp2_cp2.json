@@ -1,0 +1,75 @@
+{
+  "name": "yoco_pp2_cp2",
+  "description": "4-GPU Pipeline x Context Parallelism (PP=2 x CP=2, 1F1B): Stage 0 runs Self-Decoder + shared KV; Stage 1 runs Cross-Decoder + Head.",
+  "mesh": {
+    "plan_ngpus": 4,
+    "runtime_ngpus": 4,
+    "pipeline_nstages": 2,
+    "pipeline_size": 2,
+    "pipeline_nmicros": 2,
+    "pipeline_scheduler": "1f1b",
+    "cp_size": 2,
+    "zero_stage": 0
+  },
+  "rewrites": {
+    "use_context_parallel": true,
+    "cp_size": 2,
+    "expand_moe_ops": false,
+    "sum_ce_loss": true
+  },
+  "default_partition": "auto",
+  "recompute_modules": [],
+  "stage_splits": [
+    { "layers": "0..13", "stage_id": 0 },
+    { "layers": "14..27", "stage_id": 1 }
+  ],
+  "rules": [
+    {
+      "name": "embed_tokens_cp",
+      "fqn_regex": "embed_tokens$",
+      "op_regex": "embedding",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "rotary_emb_cp",
+      "fqn_regex": "rotary_emb$",
+      "partition": "cp_seq",
+      "on_indivisible": "fallback_auto"
+    },
+    {
+      "name": "self_swa_cp",
+      "op_regex": "wrap_sliding_window_attn_func",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "zigzag_shuffle_cp",
+      "op_regex": "wrap_maybe_shuffle",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "cross_zigzag_cp",
+      "op_regex": "wrap_zigzag_allgather_attn_varlen_func",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "zigzag_unshuffle_cp",
+      "op_regex": "wrap_maybe_unshuffle",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "moe_route_cp",
+      "op_regex": "yoco_moe_route",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "moe_grouped_gemm_cp",
+      "op_regex": "yoco_moe_grouped_gemm",
+      "partition": "cp_seq"
+    },
+    {
+      "name": "loss_ce_cp",
+      "op_regex": "cross_entropy",
+      "partition": "cp_seq"
+    }
+  ]
+}

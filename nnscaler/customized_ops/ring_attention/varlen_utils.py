@@ -8,6 +8,7 @@ Contains shuffle and unshuffle functions for context parallel processing.
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import threading
 from typing import List, Optional
 
 import torch
@@ -27,6 +28,7 @@ class _A2AMeta:
 
 _A2A_CACHE_MAXSIZE = 128
 _A2A_CACHE = OrderedDict()
+_A2A_CACHE_LOCK = threading.Lock()
 
 
 def select_sequence_group_cu_seqlens(
@@ -139,9 +141,10 @@ def _compute_a2a_metadata(cu_seqlens_padded: Tensor, cp_size: int, cp_rank: int,
     Returns (shuffle_meta, unshuffle_meta) as _A2AMeta dataclasses.
     """
     cache_key = (tuple(cu_seqlens_padded.tolist()), cp_size, cp_rank)
-    if cache_key in _A2A_CACHE:
-        _A2A_CACHE.move_to_end(cache_key)
-        return _A2A_CACHE[cache_key]
+    with _A2A_CACHE_LOCK:
+        if cache_key in _A2A_CACHE:
+            _A2A_CACHE.move_to_end(cache_key)
+            return _A2A_CACHE[cache_key]
 
     total_slices = 2 * cp_size
     seq_lens = cu_seqlens_padded[1:] - cu_seqlens_padded[:-1]
@@ -219,9 +222,10 @@ def _compute_a2a_metadata(cu_seqlens_padded: Tensor, cp_size: int, cp_rank: int,
                               inv_recv_perm=unshuffle_inv_recv_perm)
 
     result = (shuffle_meta, unshuffle_meta)
-    if len(_A2A_CACHE) >= _A2A_CACHE_MAXSIZE:
-        _A2A_CACHE.popitem(last=False)
-    _A2A_CACHE[cache_key] = result
+    with _A2A_CACHE_LOCK:
+        if len(_A2A_CACHE) >= _A2A_CACHE_MAXSIZE:
+            _A2A_CACHE.popitem(last=False)
+        _A2A_CACHE[cache_key] = result
     return result
 
 

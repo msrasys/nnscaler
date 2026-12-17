@@ -5,8 +5,14 @@
 
 import torch
 import torch.distributed as dist
-from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
 from .utils import RingComm, update_out_and_lse, shuffle_input, recover_output, get_default_args
+from .torch_varlen_fallback import torch_flash_attn_forward_4d, torch_flash_attn_backward_4d
+
+try:
+    from flash_attn.flash_attn_interface import _flash_attn_forward, _flash_attn_backward
+except ImportError:
+    _flash_attn_forward = None
+    _flash_attn_backward = None
 
 '''
 Assume we have 4 GPUs A, B, C, D.
@@ -157,7 +163,12 @@ def zigzag_ring_flash_attn_forward(
     next_k, next_v = None, None
 
     def forward(q, k, v, causal):
-        params = get_default_args(_flash_attn_forward).copy()
+        fwd_fn = (
+            _flash_attn_forward
+            if (_flash_attn_forward is not None and q.is_cuda)
+            else torch_flash_attn_forward_4d
+        )
+        params = get_default_args(fwd_fn).copy()
         params.update(
             {
                 "q": q,
@@ -179,7 +190,7 @@ def zigzag_ring_flash_attn_forward(
                     "window_size_right": window_size[1],
                 }
             )
-        outputs = _flash_attn_forward(**params)
+        outputs = fwd_fn(**params)
         if len(outputs) == 8:
             block_out, _, _, _, _, block_lse, _, _ = outputs
         else:
@@ -278,7 +289,12 @@ def zigzag_ring_flash_attn_backward(
         seqlen_q = q.shape[1]
         seqlen_kv = k.shape[1]
 
-        params = get_default_args(_flash_attn_backward).copy()
+        bwd_fn = (
+            _flash_attn_backward
+            if (_flash_attn_backward is not None and q.is_cuda)
+            else torch_flash_attn_backward_4d
+        )
+        params = get_default_args(bwd_fn).copy()
         params.update(
             {
                 "dout": dout,
@@ -306,7 +322,7 @@ def zigzag_ring_flash_attn_backward(
                     "window_size_right": window_size[1],
                 }
             )
-        _flash_attn_backward(**params)
+        bwd_fn(**params)
 
     for step in range(kv_comm.world_size):
         if step + 1 != kv_comm.world_size:

@@ -9,6 +9,7 @@ import operator
 import inspect
 from functools import cache
 import random
+import threading
 
 import torch
 import torch.distributed as dist
@@ -148,19 +149,32 @@ class GlobalMemoryBuffer:
     are not used concurrently."""
 
     def __init__(self):
-        self.buffer = {}
+        self._tls = threading.local()
 
-    def get_tensor(self, tensor_shape, dtype, name):
+    @property
+    def buffer(self):
+        buf = getattr(self._tls, "buffer", None)
+        if buf is None:
+            buf = {}
+            self._tls.buffer = buf
+        return buf
+
+    def get_tensor(self, tensor_shape, dtype, name, device=None):
+        if device is None:
+            device = torch.cuda.current_device() if torch.cuda.is_available() else torch.device("cpu")
+        device = torch.device(device)
+        key = (name, dtype, device)
         required_len = reduce(operator.mul, tensor_shape, 1)
+        buf = self.buffer
         if (
-            self.buffer.get((name, dtype), None) is None
-            or self.buffer[(name, dtype)].numel() < required_len
+            buf.get(key, None) is None
+            or buf[key].numel() < required_len
         ):
-            self.buffer[(name, dtype)] = torch.empty(
-                required_len, dtype=dtype, device=torch.cuda.current_device(), requires_grad=False
+            buf[key] = torch.empty(
+                required_len, dtype=dtype, device=device, requires_grad=False
             )
 
-        return self.buffer[(name, dtype)][0:required_len].view(*tensor_shape)
+        return buf[key][0:required_len].view(*tensor_shape)
 
 
 def update_out_and_lse(
@@ -204,6 +218,14 @@ def update_out_and_lse(
     return out, lse
 
 
+def _group_local_to_global_rank(process_group: Optional[dist.ProcessGroup], local_rank: int, world_size: int) -> int:
+    if process_group is not None:
+        group_ranks = dist.get_process_group_ranks(process_group)
+        return group_ranks[local_rank]
+    offset = ((dist.get_rank() // world_size) * world_size)
+    return local_rank + offset
+
+
 class RingComm:
     def __init__(self, process_group: dist.ProcessGroup):
         self._process_group = process_group
@@ -219,9 +241,10 @@ class RingComm:
 
         self.revert_rank = self.ring_list.index(self.rank)
 
-        offset = ((dist.get_rank() // self.world_size) * self.world_size)
-        self.send_rank = self.ring_list[(self.revert_rank + 1) % self.world_size] + offset
-        self.recv_rank = self.ring_list[(self.revert_rank - 1) % self.world_size] + offset
+        send_local = self.ring_list[(self.revert_rank + 1) % self.world_size]
+        recv_local = self.ring_list[(self.revert_rank - 1) % self.world_size]
+        self.send_rank = _group_local_to_global_rank(self._process_group, send_local, self.world_size)
+        self.recv_rank = _group_local_to_global_rank(self._process_group, recv_local, self.world_size)
 
     def send_recv(
         self, to_send: torch.Tensor, recv_tensor: Optional[torch.Tensor] = None
@@ -284,13 +307,12 @@ def shuffle_input(to_send: torch.Tensor,
     res = torch.zeros_like(to_send_slice)
     
     _ops = []
-    offset = ((dist.get_rank() // world_size) * world_size)
-    # rank  src_rank
+    # rank  peer_local
     # 0     3
     # 1     2
     # 2     1
     # 3     0
-    src_rank = (world_size - rank - 1) % world_size + offset
+    src_rank = _group_local_to_global_rank(process_group, (world_size - rank - 1) % world_size, world_size)
     send_op = dist.P2POp(
         dist.isend, to_send_slice, src_rank, group=process_group
     )
@@ -342,8 +364,7 @@ def recover_output(to_send: torch.Tensor,
     assert res.is_contiguous()
     
     _ops = []
-    offset = ((dist.get_rank() // world_size) * world_size)
-    src_rank = (world_size - rank - 1) % world_size + offset
+    src_rank = _group_local_to_global_rank(process_group, (world_size - rank - 1) % world_size, world_size)
     send_op = dist.P2POp(
         dist.isend, to_send_slice, src_rank, group=process_group
     )

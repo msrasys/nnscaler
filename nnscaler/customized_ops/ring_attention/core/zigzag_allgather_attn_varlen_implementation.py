@@ -7,9 +7,17 @@ from typing import Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
-from flash_attn import flash_attn_varlen_func
-
 from .utils import call_flash_attn_cute_varlen_func
+from .torch_varlen_fallback import torch_flash_attn_varlen_func
+
+try:
+    from flash_attn import flash_attn_varlen_func as _fa_varlen_func
+except ImportError:
+    _fa_varlen_func = None
+
+flash_attn_varlen_func = (
+    _fa_varlen_func if _fa_varlen_func is not None else torch_flash_attn_varlen_func
+)
 
 try:
     from flash_attn.cute import flash_attn_varlen_func as flash_attn_cute_varlen_func
@@ -179,7 +187,12 @@ def _run_flash_attn_varlen(
             return_lse=return_lse,
         )
 
-    result = flash_attn_varlen_func(
+    fn = (
+        torch_flash_attn_varlen_func
+        if (flash_attn_varlen_func is _fa_varlen_func and not q.is_cuda)
+        else flash_attn_varlen_func
+    )
+    result = fn(
         q,
         k,
         v,
