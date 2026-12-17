@@ -4,6 +4,7 @@
 import ast
 import copy
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,9 @@ def model_case(ngpus):
 @replace_all_device_with('cpu')
 def test_fn_pipeline_generates_permuted_collectives(tmp_path, ngpus):
     source, policy, config = model_case(ngpus)
+    # The synchronous inter-stage cost model selects a permuted collective
+    # layout. The async planner can instead choose point-to-point moves.
+    config = replace(config, use_async_comm=False)
     parallelize(source, {'sample': {'x': torch.ones(8, 8)}},
                 policy, config, gen_savedir=tmp_path,
                 load_module=False, reuse='override')
@@ -93,10 +97,28 @@ def test_fn_pipeline_generates_permuted_collectives(tmp_path, ngpus):
                        for name, ranks in collectives)
 
 
-def pipeline_worker(ngpus=8):
+@replace_all_device_with('cpu')
+def test_default_pipeline_generates_async_transfers(tmp_path):
+    source, policy, config = model_case(8)
+    parallelize(source, {'sample': {'x': torch.ones(8, 8)}},
+                policy, config, gen_savedir=tmp_path,
+                load_module=False, reuse='override')
+    moves = [
+        node for path in tmp_path.rglob('gencode*.py')
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr == 'move'
+    ]
+    assert moves
+    for move in moves:
+        assert any(k.arg == 'async_op' and ast.literal_eval(k.value) is True for k in move.keywords)
+
+
+def pipeline_worker(ngpus=8, use_async_comm=True):
     nnscaler.init()
     torch.manual_seed(7)
     source, policy, config = model_case(ngpus)
+    config = replace(config, use_async_comm=use_async_comm)
     reference = copy.deepcopy(source).cuda()
     reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.001)
     reference_params = dict(reference.named_parameters())
@@ -132,5 +154,6 @@ def test_fn_mesh_matches_eager():
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason='requires 8 GPUs')
-def test_fn_pipeline_matches_eager():
-    assert all(launch_torchrun(8, pipeline_worker).values())
+@pytest.mark.parametrize('use_async_comm', [False, True])
+def test_fn_pipeline_matches_eager(use_async_comm):
+    assert all(launch_torchrun(8, pipeline_worker, 8, use_async_comm).values())

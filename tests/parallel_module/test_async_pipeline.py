@@ -45,7 +45,7 @@ def async_pipeline_policy(graph, cfg):
         yield OpPlan(op, stage_id=stage, partition=OpPartition(input=0, dim=0) if split else None)
 
 
-def worker_async_pipeline(scheduler, plan_ngpus, async_reducer):
+def worker_async_pipeline(scheduler, plan_ngpus, async_reducer, sync=False):
     # Exercise the public initializer, including eager NCCL on recent PyTorch.
     nnscaler.init()
     torch.manual_seed(7)
@@ -54,8 +54,10 @@ def worker_async_pipeline(scheduler, plan_ngpus, async_reducer):
     eager = copy.deepcopy(source).cuda()
     params = dict(eager.named_parameters())
     reference_optimizer = torch.optim.SGD(eager.parameters(), lr=0.01)
+    world_size = torch.distributed.get_world_size()
     cfg = ComputeConfig(
-        plan_ngpus, 4, use_end2end=True, use_async_comm=True,
+        plan_ngpus, world_size, use_end2end=True,
+        **({'use_async_comm': False} if sync else {}),
         use_async_reducer=async_reducer,
         pas_config={
             'pipeline_size': PIPELINE_SIZE,
@@ -83,7 +85,7 @@ def worker_async_pipeline(scheduler, plan_ngpus, async_reducer):
             expected = [eager(sample) for sample in samples]
             # Every data-parallel replica consumes the same samples, so reduced
             # gradients are the eager gradients scaled by the replica count.
-            (torch.stack(expected).sum() * (4 // plan_ngpus)).backward()
+            (torch.stack(expected).sum() * (world_size // plan_ngpus)).backward()
             torch.testing.assert_close(model.train_step(samples), expected)
             for name, meta in model.fullmap.items():
                 torch.testing.assert_close(getattr(model, name).grad, params[meta.orig_name].grad[meta.slicers])
@@ -98,7 +100,10 @@ def worker_async_pipeline(scheduler, plan_ngpus, async_reducer):
         with torch.no_grad():
             model.eval()
             torch.testing.assert_close(model.infer_step(samples), [eager(sample) for sample in samples])
-        assert send.call_count > 0 and recv.call_count > 0
+        if sync:
+            assert send.call_count == recv.call_count == 0
+        else:
+            assert send.call_count > 0 and recv.call_count > 0
         AsyncCommHandler().check_clear()
 
 
@@ -110,3 +115,9 @@ def worker_async_pipeline(scheduler, plan_ngpus, async_reducer):
 ])
 def test_async_pipeline_matches_eager(scheduler, plan_ngpus, async_reducer):
     torchrun(4, worker_async_pipeline, scheduler, plan_ngpus, async_reducer)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires 2 GPUs')
+@pytest.mark.parametrize('sync', [False, True])
+def test_pipeline_default_and_opt_out_match_eager(sync):
+    torchrun(2, worker_async_pipeline, '1f1b', 2, False, sync)

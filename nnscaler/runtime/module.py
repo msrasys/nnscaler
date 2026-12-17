@@ -524,6 +524,9 @@ class CubeModule(torch.nn.Module):
     def init_groups(self, ranks: List[List[int]]):
         return DeviceGroup().get_groups(ranks)
 
+    def init_p2p_groups(self, pairs: List[Tuple[int, int]]) -> None:
+        DeviceGroup().init_p2p_groups(pairs)
+
     def get_checkpoint(self, optimizer: torch.optim.Optimizer = None):
         state_dict = super().state_dict()
         # backward compatibility
@@ -1225,7 +1228,7 @@ class ParallelModuleConfig:
     def __post_init__(self):
         if isinstance(self.compute_config, dict):
             from nnscaler.parallel import ComputeConfig
-            self.compute_config = ComputeConfig(**self.compute_config)
+            self.compute_config = ComputeConfig._from_saved_dict(self.compute_config)
         self.param_area_map = {
             k: AttrMeta(**v) if isinstance(v, dict) else v
             for k, v in self.param_area_map.items()
