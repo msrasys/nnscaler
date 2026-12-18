@@ -24,6 +24,8 @@ def _batched_group_initialization_worker(mock_split):
         version = TorchVersion('2.11.0') if mock_split else torch.__version__
         split_context = patch.object(dist, 'split_group', wraps=dist.split_group) if mock_split else nullcontext()
         with patch.object(torch, '__version__', version), split_context as split_group:
+            # The VL-facing entry point initializes the same group cache used by the module.
+            assert device.init_groups(ranks) is None
             groups = module.init_groups(ranks)
             if mock_split:
                 assert split_group.call_count == 2
