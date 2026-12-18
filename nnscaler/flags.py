@@ -32,6 +32,8 @@ class CompileFlag:
     use_nnfusion = _to_bool('USE_NNFUSION')
     use_jit = _to_bool('USE_JIT')
     disable_code_line_info = _to_bool('DISABLE_CODE_LINE_INFO')  # will add original code information in generated code, note that this will make trace slow
+    # Bound simultaneous fullmodel shard writes during file-based code generation.
+    attr_save_workers = _to_int('ATTR_SAVE_WORKERS', default=8)
     # how to execute the functions during trace, available choices ['cpu', 'cuda', 'meta', 'cuda_run_cpu_offload', 'reuse_cache']
     trace_strategy = os.environ.get('TRACE_STRATEGY', default='cuda_run_cpu_offload')
     # reduce scatter adapter can reduce the communication cost, and improve the performance
