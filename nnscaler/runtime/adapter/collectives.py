@@ -16,7 +16,7 @@ import torch
 from nnscaler.runtime.device import DeviceGroup
 from nnscaler.profiler.timer import CudaTimer
 
-from nnscaler.runtime.executor import AsyncCommHandler
+from nnscaler.runtime.executor import AsyncCommHandler, _defer_release_after_send
 
 
 def _get_group_ranks(group):
@@ -112,9 +112,14 @@ def _sync_shape_broadcast(
 
 
 def move(tensor: Optional[torch.Tensor], shape: Tuple[Optional[int], ...], dtype: torch.dtype,
-         src: int, dst: int, async_op=False):
+         src: int, dst: int, async_op=False, release_after_send: Optional[torch.Tensor] = None):
     """
     Move a tensor from source device to destination device.
+
+    The source returns its contiguous send tensor. If ``release_after_send``
+    identifies a backward root, its data may be released after the last
+    declared send. When the returned tensor is that root, only use it for
+    backward after the transfer.
     """
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
@@ -123,15 +128,30 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[Optional[int], ...], dtype
     group = DeviceGroup().get_p2p_group(src, dst)
     shape = _sync_shape_p2p(tensor, shape, src, dst, async_op=async_op)
     if rank == src:
+        # Count the caller's root arguments before contiguous() can replace the buffer.
+        root_args = 2 if tensor is release_after_send else 1
         tensor = tensor.contiguous() if not tensor.is_contiguous() else tensor
         assert torch.is_tensor(tensor)
+        # Some backends keep the TensorImpl in their Work even after wait().
+        # Give them an alias of the sent storage so that completion can release
+        # the boundary root when it has no other autograd or Python owners.
+        send_buffer = tensor.detach() if async_op or release_after_send is not None else tensor
         if async_op:
-            work = torch.distributed.isend(tensor, dst, group=group)
-            # NOTE: we need to hold the work to AsyncCommHandler,
-            # otherwise the tensor can be freed before the communication starts.
-            AsyncCommHandler().hold_send(tensor, work)
+            work = torch.distributed.isend(send_buffer, dst, group=group)
+            AsyncCommHandler().hold_send(send_buffer, work, _defer_release_after_send(release_after_send))
         else:
-            torch.distributed.send(tensor, dst, group=group)
+            torch.distributed.send(send_buffer, dst, group=group)
+            release = _defer_release_after_send(release_after_send)
+            if release is not None:
+                returning_root = tensor is release_after_send
+                del release_after_send
+                if returning_root:
+                    # Keep only the caller's root and the completion handle
+                    # during the executor's ownership check.
+                    del tensor
+                    tensor = release(root_args=root_args)
+                else:
+                    release(root_args=root_args)
     else:
         assert rank == dst
         tensor = torch.empty(shape, dtype=dtype,
