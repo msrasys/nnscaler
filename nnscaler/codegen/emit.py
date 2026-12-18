@@ -2,16 +2,17 @@
 #  Licensed under the MIT License.
 
 import inspect
+import re
 from typing import Generator, Iterable, List, Any, Optional, Tuple, Dict
 import logging
 
 import torch
 
-from nnscaler.ir.cten import IRCell, IRTensor, IRObject, IRExpr
+from nnscaler.ir.cten import IR, IRCell, IRTensor, IRObject, IRExpr, SymExpr
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
-from nnscaler.ir.adapter.prim import CommPrim
+from nnscaler.ir.adapter.prim import CommPrim, ShapeCommPrim, dynamic_shape_template
 
 from nnscaler.graph.segment import IRSegment
 
@@ -19,8 +20,136 @@ from nnscaler.codegen.frontend_mapping import Sign2EmitRule
 from nnscaler.graph.parser.register import EmitContext, accepts_emit_context
 
 from nnscaler.flags import CompileFlag
+from nnscaler.utils import first_or
 
 _logger = logging.getLogger(__name__)
+
+
+def collect_known_vids(
+    var_name: str,
+    obj: Any,
+    known_vids: Dict[int, str],
+    shape_sources: Dict[str, str],
+    vid_to_svar: Optional[Dict[int, str]] = None,
+) -> None:
+    """
+    Populate `known_vids[value_id] -> runtime Python expression` from a live object,
+    recording every referenced `IRTensor` (standalone or nested inside a tuple/list/dict)
+    as a dedicated `_<var>_shape` variable in `shape_sources`
+    (`_<sanitized_var>_<tid>_shape` for a tensor nested in a container, see below).
+
+    if vid_to_svar is provided, it will be populated with the mapping from value IDs to their corresponding shape variable names.
+
+    For example:
+    1. For a tensor `t`:
+        shape_sources['_t_<tid>_shape'] = 't_<tid>.shape'   # the variable name `t_<tid>` has the tid
+        known_vids[t.dim_tracks[0].value_id] -> '_t_<tid>_shape[0]'
+    2. For `samples['tokens']`:
+        shape_sources['_samples_tokens_<tid>_shape'] = "samples['tokens'].shape"
+        known_vids[tokens.dim_tracks[0].value_id] -> '_samples_tokens_<tid>_shape[0]'
+    3. For an IR object `obj` with a tracked int value:
+        known_vids[obj.value_track.value_id] -> 'var_name'
+    4. For a nested structure (tuple, list, dict) containing tensors or IR objects:
+        known_vids for each element will be populated recursively.
+
+    Args:
+        var_name (str): the variable name corresponding to `obj`
+        obj (Any): the live object
+        known_vids (Dict[int, str]): mapping from value IDs to their corresponding expressions
+        shape_sources (Dict[str, str]): records `<shape_var> -> '<expr>.shape'`
+            for every `IRTensor` that contributes a new dynamic `value_id`.
+        vid_to_svar (Dict[int, str], optional): records `value_id -> <shape_var>` for tensor dims.
+    """
+    if isinstance(obj, IRTensor):
+        if obj.is_attr() or obj.is_scalar_tensor():
+            return
+        # Leading `_` guarantees a valid Python identifier even if `var_name` starts with `_<digit>`.
+        if var_name.isidentifier():
+            # A variable name is unique to its tensor (it already ends with the tid, e.g. `x_38`).
+            svar = f'_{var_name}_shape'
+        else:
+            # A tensor nested in a container (e.g. `samples['tokens']` or `t[0]`) keeps its tid:
+            # different expressions can be sanitized to the same name (e.g. `a['b_c']` and `a['b']['c']`).
+            svar = f"_{re.sub(r'[^0-9a-zA-Z_]+', '_', var_name).strip('_')}_{obj.tid}_shape"
+        added = False
+        for d, dt in enumerate(obj.dim_tracks):
+            if dt.is_constant or dt.value_id in known_vids:
+                continue
+            if isinstance(obj, IRSubTensor):
+                if obj.shape[d] <= 0 or obj.parent.shape[d] % obj.shape[d] != 0:
+                    # Skip this dimension if the shape is not positive or not divisible by the parent shape
+                    # which means we will need a runtime shape sync.
+                    continue
+                scale = obj.parent.shape[d] // obj.shape[d]
+            else:
+                scale = 1
+            known_vids[dt.value_id] = f'{svar}[{d}]' if scale == 1 else f'({svar}[{d}] * {scale})'
+            if vid_to_svar is not None:
+                vid_to_svar[dt.value_id] = svar
+            added = True
+        if added:
+            shape_sources.setdefault(svar, f'{var_name}.shape')
+        return
+    if IR.is_object(obj):
+        if isinstance(obj.value, int) and not isinstance(obj.value, bool):
+            if not obj.value_track.is_constant:
+                known_vids.setdefault(obj.value_track.value_id, var_name)
+            return
+        obj = obj.value
+    if isinstance(obj, (tuple, list)):
+        for i, elem in enumerate(obj):
+            collect_known_vids(f'{var_name}[{i}]', elem, known_vids, shape_sources, vid_to_svar)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, (str, int, float)):
+                collect_known_vids(f'{var_name}[{k!r}]', v, known_vids, shape_sources, vid_to_svar)
+
+
+def resolve_prim_shape_expr(
+    prim: ShapeCommPrim,
+    known_vids: Dict[int, str],
+    used_vids: Optional[set] = None,
+) -> Optional[str]:
+    """
+    Resolve the runtime `shape` expression for a dynamic `SHAPE_COMM_PRIMS` from `known_vids`.
+
+    For each dim, the expression is resolved
+    1. from `known_vids` if the value ID is known
+    2. from `sym_expr` if available and can be converted to a Python expression
+    3. otherwise it falls back to a runtime shape sync.
+
+    Args:
+        prim (ShapeCommPrim): the shape communication primitive
+        known_vids (Dict[int, str]): mapping from value IDs to their corresponding variable names
+        used_vids (set, optional): if given, collects the `value_id`s referenced from `known_vids`.
+
+    Returns:
+        Optional[str]: the resolved shape expression if possible, otherwise None
+    """
+    ref_t = first_or(prim.inputs() + prim.outputs(), lambda t: isinstance(t, IRSubTensor))
+    if ref_t is None:
+        return None
+    if ref_t.is_scalar_tensor():
+        return '()'
+    dim_exprs: List[str] = []
+    for d, prim_len in enumerate(prim.kwargs['shape']):
+        dt = ref_t.dim_tracks[d]
+        if dt.is_constant:
+            dim_exprs.append(repr(prim_len))
+            continue
+        full_expr = known_vids.get(dt.value_id)
+        if full_expr is not None:
+            if used_vids is not None:
+                used_vids.add(dt.value_id)
+        elif dt.sym_expr is not None:
+            full_expr = SymExpr.to_py_expr(dt.sym_expr, known_vids, used_vids)
+        # Fall back to runtime shape sync if the dim cannot be expressed, was traced as 0
+        # (e.g. empty tensor where shard ratio `0 / 0` is indeterminate), or has a non-integer ratio.
+        if full_expr is None or prim_len <= 0 or ref_t.parent.shape[d] % prim_len != 0:
+            return None
+        ratio = ref_t.parent.shape[d] // prim_len
+        dim_exprs.append(full_expr if ratio == 1 else f'({full_expr} // {ratio})')
+    return f'({dim_exprs[0]},)' if len(dim_exprs) == 1 else f'({", ".join(dim_exprs)})'
 
 
 class IRValue:
@@ -354,8 +483,13 @@ class FuncEmission(CodeEmission):
 
         return codes
 
+    @staticmethod
+    def shape_arg_name(prim_idx: int) -> str:
+        return f'_shape_{prim_idx}'
+
     def emit_adapter(self, node: IRAdapter, prefix_attr: Optional[str] = None,
-                     async_op: bool = False, autograd_extra_args: Optional[List[str]] = None) -> List[str]:
+                     async_op: bool = False, autograd_extra_args: Optional[List[str]] = None,
+                     use_shape_args: bool = False) -> List[str]:
         """
         Emit the statment of the adapter call
 
@@ -369,6 +503,8 @@ class FuncEmission(CodeEmission):
             async_op (bool): whether to enable async communication
             autograd_extra_args (List[str] | None): extra leading arguments of the `.apply(...)` call
                 of an autograd adapter (see `AutogradAdapterCodeGen.gen`).
+            use_shape_args (bool): if True, reference `_shape_0`, `_shape_1`, ... parameters for dynamic
+                shape-requiring CommPrims; otherwise emit the `(None | int, ...)` template directly.
         """
         codes = []
         assert len(node.device) == 1, f"Expected adapter to be dispatched:\n{node.extra_repr()}"
@@ -384,7 +520,7 @@ class FuncEmission(CodeEmission):
         # buffer before the data arrives and return a new tensor that no longer
         # maps to the registered handle, so later waits would be silent no-ops.
         pending = set()
-        for prim in prims:
+        for prim_idx, prim in enumerate(prims):
             if async_op:
                 for inp in prim.inputs():
                     if inp.tid not in pending:
@@ -399,6 +535,11 @@ class FuncEmission(CodeEmission):
             if is_autograd_adapter and autograd_extra_args:
                 itensors = ', '.join(autograd_extra_args + [itensors])
             prim_kwargs = dict(prim.kwargs)
+            if not is_autograd_adapter and (tmpl := dynamic_shape_template(prim)) is not None:
+                # `tmpl is not None` means that the shape of this prim is dynamic.
+                # Use `tmpl` (runtime shape sync) when `use_shape_args` is False.
+                # `is_autograd_adapter` handles dynamic shapes in `AutogradAdapterCodeGen.emit_prim`.
+                prim_kwargs['shape'] = self.shape_arg_name(prim_idx) if use_shape_args else tmpl
             if async_op and isinstance(prim, CommPrim):
                 prim_kwargs['async_op'] = True
                 pending.update(out.tid for out in prim.outputs() if isinstance(out, IRTensor))

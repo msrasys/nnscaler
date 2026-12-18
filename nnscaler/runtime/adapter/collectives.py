@@ -53,7 +53,66 @@ def _exchanged_shape(tensor: torch.Tensor, idim: int, odim: int, nranks: int) ->
     return shape
 
 
-def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, src: int, dst: int, async_op=False):
+def _check_divisible(dim_size: int, nranks: int, op_name: str, dim: int) -> None:
+    if dim_size % nranks != 0:
+        raise RuntimeError(
+            f'{op_name}: dimension {dim} of size {dim_size} is not divisible by {nranks}'
+        )
+
+
+def _sync_shape_p2p(
+    tensor: Optional[torch.Tensor],
+    shape: Tuple[Optional[int], ...],
+    src: int,
+    dsts,
+    async_op: bool = False,
+) -> Tuple[int, ...]:
+    if None not in shape:
+        return shape
+    rank = torch.distributed.get_rank()
+    dst_tuple = (dsts,) if isinstance(dsts, int) else tuple(dsts)
+    device = torch.cuda.current_device()
+    if rank == src:
+        shape_t = torch.tensor(tensor.shape, dtype=torch.int64, device=device)
+        works = [
+            torch.distributed.isend(shape_t, dst, group=DeviceGroup().get_p2p_group(src, dst))
+            for dst in dst_tuple
+        ]
+        if async_op:
+            for work in works:
+                AsyncCommHandler().hold_send(shape_t, work)
+        else:
+            for work in works:
+                work.wait()
+        return tuple(tensor.shape)
+    if rank in dst_tuple:
+        shape_t = torch.empty((len(shape),), dtype=torch.int64, device=device)
+        torch.distributed.recv(shape_t, src, group=DeviceGroup().get_p2p_group(src, rank))
+        return tuple(shape_t.tolist())
+    return shape
+
+
+def _sync_shape_broadcast(
+    tensor: Optional[torch.Tensor],
+    shape: Tuple[Optional[int], ...],
+    src: int,
+    group,
+) -> Tuple[int, ...]:
+    if None not in shape:
+        return shape
+    rank = torch.distributed.get_rank()
+    device = torch.cuda.current_device()
+    shape_t = (
+        torch.tensor(tensor.shape, dtype=torch.int64, device=device)
+        if rank == src
+        else torch.empty((len(shape),), dtype=torch.int64, device=device)
+    )
+    torch.distributed.broadcast(shape_t, src, group=group)
+    return tuple(tensor.shape) if rank == src else tuple(shape_t.tolist())
+
+
+def move(tensor: Optional[torch.Tensor], shape: Tuple[Optional[int], ...], dtype: torch.dtype,
+         src: int, dst: int, async_op=False):
     """
     Move a tensor from source device to destination device.
     """
@@ -62,6 +121,7 @@ def move(tensor: Optional[torch.Tensor], shape: Tuple[int], dtype: torch.dtype, 
     rank = torch.distributed.get_rank()
     work = None
     group = DeviceGroup().get_p2p_group(src, dst)
+    shape = _sync_shape_p2p(tensor, shape, src, dst, async_op=async_op)
     if rank == src:
         tensor = tensor.contiguous() if not tensor.is_contiguous() else tensor
         assert torch.is_tensor(tensor)
@@ -163,6 +223,7 @@ def reduce_scatter(tensor: torch.Tensor, dim: int,
     """ReduceScatter"""
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
+    _check_divisible(tensor.shape[dim], len(ranks), 'reduce_scatter', dim)
     itensors = list(tensor.chunk(len(ranks), dim))
     for idx, t in enumerate(itensors):
         itensors[idx] = t.contiguous() if not t.is_contiguous() else t
@@ -205,6 +266,7 @@ def all_to_all(tensor: torch.Tensor, idim: int, odim: int,
     """
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
+    _check_divisible(tensor.shape[odim], len(ranks), 'all_to_all', odim)
     dsts = _all_to_all_destinations(ranks, dsts)
     itensors = list(tensor.chunk(len(ranks), dim=odim))
     for idx, itensor in enumerate(itensors):
@@ -241,6 +303,7 @@ def all_to_all_single(tensor: torch.Tensor, idim: int, odim: int,
     """Single-buffer AllToAll with the same source/destination layouts as all_to_all."""
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
+    _check_divisible(tensor.shape[odim], len(ranks), 'all_to_all_single', odim)
     dsts = _all_to_all_destinations(ranks, dsts)
     otensor = _async_output(tensor, _exchanged_shape(tensor, idim, odim, len(ranks)))
     tensor = tensor.transpose(0, odim) if odim != 0 else tensor
@@ -277,6 +340,7 @@ def chunk(itensor: torch.Tensor, dim: int, ranks: Tuple[int], async_op=False) ->
 
     ranks (Tuple[int]): the order of split tensor.
     """
+    _check_divisible(itensor.shape[dim], len(ranks), 'chunk', dim)
     idx = tuple(ranks).index(torch.distributed.get_rank())
     with torch.no_grad():
         otensor = itensor.chunk(len(ranks), dim)[idx]
@@ -284,7 +348,7 @@ def chunk(itensor: torch.Tensor, dim: int, ranks: Tuple[int], async_op=False) ->
     return otensor
 
 
-def rdscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
+def rdscatter(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
               dim: int, src: int, dsts: Tuple[int], async_op=False):
     """
     RDScatter: split itensor at rank `src` along dim into `len(dsts)` chunks,
@@ -293,7 +357,9 @@ def rdscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     if async_op:
         CudaTimer().start(field_name='comm', predefined=True)
     rank = torch.distributed.get_rank()
+    shape = _sync_shape_p2p(itensor, shape, src, dsts, async_op=async_op)
     if rank == src:
+        _check_divisible(itensor.shape[dim], len(dsts), 'rdscatter', dim)
         with torch.no_grad():
             otensors = itensor.chunk(len(dsts), dim)
             for dst, otensor in zip(dsts, otensors):
@@ -307,6 +373,7 @@ def rdscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
         otensor = itensor
     else:
         assert rank in dsts
+        _check_divisible(shape[dim], len(dsts), 'rdscatter', dim)
         shape = list(shape)
         shape[dim] = shape[dim] // len(dsts)
         otensor = torch.empty(
@@ -324,7 +391,7 @@ def rdscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     return otensor
 
 
-def rvscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
+def rvscatter(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
               src: int, dsts: Tuple[int], async_op=False, *, ranks=None):
     """
     src: global rank
@@ -333,6 +400,7 @@ def rvscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
         CudaTimer().start(field_name='comm', predefined=True)
     group = DeviceGroup().get_group(ranks if ranks is not None else (src,) + tuple(dsts))
     rank = torch.distributed.get_rank()
+    shape = _sync_shape_broadcast(itensor, shape, src, group)
     tensor: torch.Tensor = itensor / len(dsts) if src == rank else torch.empty(
         shape,
         dtype=dtype,
@@ -351,7 +419,7 @@ def rvscatter(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     return tensor
 
 
-def rdgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
+def rdgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
              dim: int, srcs: Tuple[int], dst: int, async_op=False):
     """
     @param srcs Tuple[int]: global rank of each source device
@@ -360,6 +428,9 @@ def rdgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     if not async_op:
         CudaTimer().start(field_name='comm', predefined=True)
     rank = torch.distributed.get_rank()
+    # All source shards are assumed to have identical shapes (guaranteed by uniform partitioning),
+    # so syncing from `srcs[0]` suffices to size every receive buffer on `dst`.
+    shape = _sync_shape_p2p(itensor, shape, srcs[0], dst, async_op=async_op)
     if rank == dst:
         recv_tensors, works = [], []
         for src in srcs:
@@ -399,7 +470,7 @@ def rdgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     return otensor
 
 
-def rvgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
+def rvgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
              srcs: Tuple[int], dst: int, async_op=False, *, ranks=None):
     """
     @param srcs Tuple[int]: global rank of each source device
@@ -409,6 +480,7 @@ def rvgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
         CudaTimer().start(field_name='comm', predefined=True)
     rank = torch.distributed.get_rank()
     group = DeviceGroup().get_group(ranks if ranks is not None else tuple(srcs) + (dst,))
+    shape = _sync_shape_broadcast(itensor, shape, srcs[0], group)
     tensor = torch.zeros(
         shape,
         dtype=dtype,
@@ -427,7 +499,8 @@ def rvgather(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype,
     return tensor
 
 
-def broadcast(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype, src: int, ranks: List[int], async_op=False) -> torch.Tensor:
+def broadcast(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
+              src: int, ranks: List[int], async_op=False) -> torch.Tensor:
     """
     Broadcast
     @param src: the global rank that holds tensor for broadcasting
@@ -436,6 +509,7 @@ def broadcast(itensor: torch.Tensor, shape: Tuple[int], dtype: torch.dtype, src:
         CudaTimer().start(field_name='comm', predefined=True)
     rank = torch.distributed.get_rank()
     group = DeviceGroup().get_group(ranks)
+    shape = _sync_shape_broadcast(itensor, shape, src, group)
     if rank == src:
         tensor = itensor.contiguous() if not itensor.is_contiguous() else itensor
     else:

@@ -16,6 +16,7 @@ from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
 from nnscaler.ir.adapter.prim import (
     CollectivePrim, MovePrim, ObjectMovePrim, RDScatterPrim, RDGatherPrim,
+    dynamic_shape_template,
 )
 
 from nnscaler.graph.graph import IRSegment
@@ -582,6 +583,7 @@ class ModuleCodeGen(FuncEmission):
                 codes = self.emit_adapter(
                     node, prefix_attr='self.', async_op=CompileFlag.async_comm,
                     autograd_extra_args=self._autograd_extra_args,
+                    use_shape_args=True,
                 )
             elif isinstance(node, IRWeightReducer):
                 self.init_reducer(node, device, param_first_used_pos, param_num_segments, as_parallel_module)
@@ -609,6 +611,11 @@ class ModuleCodeGen(FuncEmission):
                         args.append(self.tensor_name(t, strip_star=False))
                 else:
                     args.append(self.tensor_name(t, strip_star=False))
+            if isinstance(node, IRAdapter) and not node.is_custom_autograd:
+                args.extend(
+                    f'{self.shape_arg_name(i)}={t!r}' for i, p in enumerate(node.prims)
+                    if (t := dynamic_shape_template(p)) is not None
+                )
             node_args.append(args)
 
         if outfile_attr_meta_map:

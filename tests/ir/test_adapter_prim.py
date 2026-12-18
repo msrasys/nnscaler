@@ -2,7 +2,9 @@
 #  Licensed under the MIT License.
 
 import inspect
+
 import pytest
+import torch
 
 from nnscaler.ir.adapter import IRAdapter
 from nnscaler.ir.adapter import prim as primitives
@@ -178,3 +180,45 @@ def test_value_collective_layout_metadata_matches_runtime(primitive, runtime):
         assert set(local.kwargs['ranks']) == {0, 1, 2, 3}
     key = 'dsts' if primitive is primitives.RVScatterPrim else 'srcs'
     assert prim.kwargs[key] == (3, 1, 2)
+
+
+def test_select_prim_dynamic_dims_and_divisibility():
+    from nnscaler.ir.cten import ValueTrack
+    from nnscaler.runtime.adapter import transform
+
+    full = IRFullTensor((8, 6))
+    full.dim_tracks = (ValueTrack(is_constant=False), ValueTrack.new([]))
+    itensor = _set_device(full.tosub(), 0)
+    otensor = _set_device(full.select(((4, 8), (0, 6)), (0, 1)), 0)
+    prim = primitives.SelectPrim(itensor, ((4, 8), (0, 6)), (0, 1), otensor)
+    # Dynamic dim 0 uses rational slice (1, 2, 2); static dim 1 keeps slice(0, 6)
+    assert prim.kwargs['indmap'] == ((1, 2, 2), slice(0, 6))
+
+    x = torch.arange(12 * 6).reshape(12, 6)
+    out = transform.select(x, prim.kwargs['indmap'], prim.kwargs['valmap'])
+    assert torch.equal(out, x[6:12, :])
+
+    # Non-divisible runtime dim raises RuntimeError instead of silently slicing wrong range
+    with pytest.raises(RuntimeError, match='not divisible'):
+        transform.select(torch.zeros(7, 6), prim.kwargs['indmap'], prim.kwargs['valmap'])
+
+
+def test_collect_known_vids_and_resolve_prim_shape_guards():
+    from nnscaler.ir.cten import ValueTrack
+    from nnscaler.codegen.emit import collect_known_vids, resolve_prim_shape_expr
+
+    # Zero-sized dynamic dim must not raise ZeroDivisionError
+    zero_full = IRFullTensor((0, 8))
+    zero_full.dim_tracks = (ValueTrack(is_constant=False), ValueTrack.new([]))
+    zero_sub = _set_device(zero_full.tosub(), 0)
+    known = {}
+    collect_known_vids('z', zero_sub, known, {})
+    assert zero_full.dim_tracks[0].value_id not in known
+
+    move_zero = primitives.MovePrim([zero_sub], [_set_device(zero_full.tosub(), 1)])
+    assert resolve_prim_shape_expr(move_zero, {zero_full.dim_tracks[0].value_id: 'a.shape[0]'}) is None
+
+    # Non-divisible runtime chunk raises RuntimeError
+    with pytest.raises(RuntimeError, match='not divisible'):
+        collectives.chunk(torch.zeros(7, 4), dim=0, ranks=(0, 1))
+
