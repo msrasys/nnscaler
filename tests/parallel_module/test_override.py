@@ -218,7 +218,8 @@ def test_override():
         cmodule2_p = dict(cmodule2.named_parameters())
         cmodule3_p = dict(cmodule3.named_parameters())
         keys = cmodule3_p.keys()
-        assert all(torch.equal(cmodule2_p[key], cmodule3_p[key]) for key in keys)
+        # A new package constructs fresh weights from the current RNG stream.
+        assert any(not torch.equal(cmodule2_p[key], cmodule3_p[key]) for key in keys)
 
         # MATCH  | unmatch | raise error
         _to_cube_model(MyModule, ComputeConfig(1, 1),tempdir, ReuseType.MATCH, 'm0')

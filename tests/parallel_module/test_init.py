@@ -80,12 +80,13 @@ def test_param_init_config():
     assert nnscaler.ParamInitStrategy is ParamInitStrategy
     config = ComputeConfig(1, 1)
     assert config.param_init_strategy == ParamInitStrategy.FILE
-    assert config.param_init_seed == 1234
+    assert config.param_init_seed is None
     for seed in (0, 2 ** 32 - 1):
         assert ComputeConfig(1, 1, param_init_seed=seed).param_init_seed == seed
 
     configs = {strategy: ComputeConfig(1, 1, param_init_strategy=strategy)
                for strategy in ('file', 'full', 'shard')}
+    assert configs['full'].param_init_seed == configs['shard'].param_init_seed == 1234
     assert configs['full'].graph_config == configs['shard'].graph_config
     assert configs['file'].graph_config != configs['full'].graph_config
     for strategy, config in configs.items():
@@ -100,11 +101,38 @@ def test_param_init_config():
     for value in (False, True, -1, 0, 1, 2, 1.0, None, '1', 'invalid', 'fullmodel', [], {},
                   'model', 'capture', 'custom')
 ] + [
-    ('param_init_seed', value) for value in (True, -1, 2 ** 32, 1.0, 1.5, '1234', None)
+    ('param_init_seed', value) for value in (True, -1, 2 ** 32, 1.0, 1.5, '1234')
 ])
 def test_param_init_config_invalid(field, value):
     with pytest.raises(ValueError, match=field):
         ComputeConfig(1, 1, **{field: value})
+
+
+@patch('torch.cuda.is_available', lambda: False)
+@pytest.mark.parametrize('seed', [None, 1234])
+def test_file_factory_rng(tmp_path, seed):
+    observed = []
+
+    def factory():
+        module = MyModule()
+        observed.append(module.linear.weight.detach().clone())
+        return module
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        torch.rand(7)
+        caller_state = torch.get_rng_state()
+        if seed is not None:
+            torch.manual_seed(seed)
+        expected = MyModule().linear.weight.detach().clone()
+        torch.set_rng_state(caller_state)
+        parallelize(
+            MyModule, {'x': torch.ones(2, 4)}, 'dp',
+            ComputeConfig(1, 1, trace_strategy='cpu', param_init_seed=seed),
+            module_fn=factory, gen_savedir=tmp_path, load_module=False,
+        )
+    assert len(observed) == 1
+    assert torch.equal(observed[0], expected)
 
 
 @pytest.mark.parametrize('callback', [

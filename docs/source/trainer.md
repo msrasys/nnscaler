@@ -701,7 +701,8 @@ debug:
   param_init_check: true
 ```
 
-`param_init_seed` defaults to `1234` and is separate from the training `seed`.
+With `file`, fresh compilation uses the trainer's RNG stream unless you set
+`param_init_seed`. The `full` and `shard` strategies default to an independent seed of `1234`.
 Set `debug.param_init_check: false` to skip replica checking; see
 [Debug Config](#debug-config) for what the check covers.
 For `full`, first initialization always checks that local non-persistent buffers
