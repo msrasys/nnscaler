@@ -17,7 +17,9 @@ from nnscaler import (
     merge_state_dicts,
     parallelize,
 )
+from nnscaler.cli.serialization import IndexCheckpointFormat
 from nnscaler.flags import RuntimeFlag
+from nnscaler.parallel import _merge_state_dicts
 from nnscaler.runtime import checkpoint
 from nnscaler.runtime.module import ParallelModule
 
@@ -63,6 +65,35 @@ def test_load_from_rank_state_dicts_cpu(tmp_path, monkeypatch):
         models, optimizers = [source.state_dict()], [source_opt.state_dict()]
         snapshot = copy.deepcopy([models, optimizers])
         full_model, full_opt = merge_state_dicts(models, optimizers)
+        lazy_model, lazy_opt = _merge_state_dicts(models, optimizers, lazy=True)
+        assert_equal((full_model, full_opt), IndexCheckpointFormat._materialize((lazy_model, lazy_opt)))
+        opt_with_flag = copy.deepcopy(optimizers)
+        next(iter(opt_with_flag[0]['state'].values()))['flag'] = True
+        assert_equal(
+            merge_state_dicts(models, opt_with_flag),
+            IndexCheckpointFormat._materialize(_merge_state_dicts(models, opt_with_flag, lazy=True)),
+        )
+        # Replicated parameter whose first replica has empty optimizer state and second replica has populated state.
+        dup_models = [copy.deepcopy(models[0]), copy.deepcopy(models[0])]
+        dup_opts = [copy.deepcopy(optimizers[0]), copy.deepcopy(optimizers[0])]
+        for r in (0, 1):
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['rank'] = r
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['compute_config']['plan_ngpus'] = 2
+            dup_models[r][ParallelModule.EXTRA_STATE_KEY]['compute_config']['runtime_ngpus'] = 2
+            dup_opts[r][ParallelModule.EXTRA_STATE_KEY]['rank'] = r
+            for cfg in dup_opts[r][ParallelModule.EXTRA_STATE_KEY]['parallel_module_configs'].values():
+                cfg['plan_ngpus'] = 2
+                cfg['runtime_ngpus'] = 2
+        dup_opts[0]['state'] = {}
+        eager_dup = merge_state_dicts(dup_models, dup_opts)
+        assert eager_dup[1]['state']
+        assert_equal(
+            eager_dup,
+            IndexCheckpointFormat._materialize(_merge_state_dicts(dup_models, dup_opts, lazy=True)),
+        )
+        # Missing highest-rank checkpoint (only rank 0 of a 2-rank group) must be rejected.
+        with pytest.raises(ValueError, match='Incomplete model checkpoints'):
+            _merge_state_dicts([dup_models[0]], [dup_opts[0]], lazy=True)
         target = type(source)()
         target_opt = build_optimizer(target, torch.optim.Adam, lr=0.03)
         load_merged_state_dict(target, full_model, target_opt, full_opt, device='cpu')
@@ -183,6 +214,8 @@ def _load_rank_checkpoint_worker(tmp_path, source_zero, target_zero, mixed):
     optimizers = [state['optimizer'] for state in reversed(checkpoints)]
     snapshot = copy.deepcopy([models, optimizers])
     full_model, full_opt = merge_state_dicts(models, optimizers)
+    lazy_model, lazy_opt = _merge_state_dicts(models, optimizers, lazy=True)
+    assert_equal((full_model, full_opt), IndexCheckpointFormat._materialize((lazy_model, lazy_opt)))
 
     target_config = ComputeConfig(
         1 if mixed else 4, 4, use_zero=target_zero, use_end2end=not mixed,

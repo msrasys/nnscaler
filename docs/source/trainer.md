@@ -848,6 +848,7 @@ Models with only selected parallel submodules are also covered there.
 
     where `checkpoint_files` is a list of checkpoint files to merge, and
     `output_file` is the output file path.
+    For large checkpoints, see [multi-file merge](#multi-file-merge).
 
 2.  When a checkpoint is saved, we will run validation on the validation
     dataset and save the validation loss to the checkpoint file. The
@@ -1265,6 +1266,48 @@ model:
   args:
     config: $!(vars.my_config)
     trainer_args: $!(self)
+```
+
+### Multi-file merge
+
+Merge a directory of per-rank checkpoints into a single file or a sharded `.index` checkpoint on CPU:
+
+```bash
+# Single process
+python -m nnscaler.cli.checkpoint merge last merged.ckpt.index
+
+# Multi-process / multi-node without torchrun (run each worker independently on shared storage)
+python -m nnscaler.cli.checkpoint merge last merged.ckpt.index --num-workers 4 --worker-id 0
+python -m nnscaler.cli.checkpoint merge last merged.ckpt.index --num-workers 4 --worker-id 1
+# ...
+
+# Or launch with torchrun (reads RANK / WORLD_SIZE without initializing a process group)
+torchrun --standalone --nproc-per-node=4 -m nnscaler.cli.checkpoint merge last merged.ckpt.index
+```
+
+With `--num-workers` / `--worker-id`, workers need no network coordination—only shared storage—and
+worker 0 writes the `.index` entry file. With `torchrun`, replace `--standalone` with
+`--nnodes=2 --node-rank=<0-or-1> --master-addr=<host> --master-port=<port>` for multiple nodes.
+The suffix before `.index` selects any registered shard format (e.g., `.ckpt.index` or `.safetensors.index`).
+If the source checkpoints were saved with a custom `SerializationRunner`, pass `--src-serializer`
+(a registered name or fully-qualified class path), `--src-serializer-args` (JSON dict), and/or `--init-module`.
+Use `--model-only` to export model weights without optimizer or training metadata, and
+`--max-shard-size` (default `4GB`; bare numbers default to binary MB, `1MB = 1024^2` bytes) to set the target shard size.
+The `.index` merge path reads one copy per replicated shard without cross-checking replica equality.
+The resulting `.index` file can be passed directly to `checkpoint.resume_from.checkpoint`,
+`distribute`, or `Checkpointer().load(...)` (if training uses a layout-changing custom
+`serializer` such as `split`, use the hybrid syntax `":<serializer>"` to load with the default runner).
+Note that writing `{stem}.<suffix>.index` removes all other `{stem}.*` files in the same directory
+that are not referenced by the new index.
+Because multi-worker merge performs no cross-worker synchronization, always verify all workers
+exit with status 0 and prefer a fresh output path (or unique stem) per run so a failed worker
+cannot leave stale shards from a previous merge behind:
+
+```bash
+# Deterministic token computed identically on every node from the shared source directory:
+TOKEN=$(stat -c '%n %s %Y' last/* | sort | sha256sum | cut -c1-8)
+# Or generate once in your job launcher (e.g. TOKEN=$(uuidgen)) and pass the same value to all nodes.
+torchrun --standalone --nproc-per-node=4 -m nnscaler.cli.checkpoint merge last "merged-${TOKEN}.ckpt.index"
 ```
 
 ### Checkpoint Distribution

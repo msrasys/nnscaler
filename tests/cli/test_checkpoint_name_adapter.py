@@ -9,6 +9,7 @@ import pytest
 import torch
 from torch import nn
 
+from nnscaler.cli.serialization import Checkpointer
 from nnscaler.cli.trainer import Trainer
 from nnscaler.policies import OpPartition, OpPlan, get_pas_ops
 from nnscaler.runtime.module import ExtraState, ParallelModule, Zero3AttrMeta
@@ -217,3 +218,136 @@ def _scalar_checkpoint_worker(savedir, save_type):
 @pytest.mark.parametrize('save_type', ['sharded', 'deduped'])
 def test_load_and_merge_scalar_checkpoint(tmp_path, save_type):
     launch_torchrun(2, _scalar_checkpoint_worker, str(tmp_path), save_type)
+
+
+class SplitRankRunner:
+    name: str = 'split_rank_test'
+
+    def __init__(self, require_opt: bool = False):
+        self.require_opt = require_opt
+
+    def run_load(self, load_func, f, *, device='cpu'):
+        other = load_func(f, device=device)
+        model = load_func(str(f) + '.model', device=device)
+        opt_path = Path(str(f) + '.opt')
+        if self.require_opt and not opt_path.exists():
+            raise FileNotFoundError(opt_path)
+        opt = load_func(opt_path, device=device) if opt_path.exists() else None
+        return {'model': model, 'optimizer': opt, **other}
+
+    def run_save(self, save_func, obj, f):
+        other = {k: v for k, v in obj.items() if k not in ('model', 'optimizer')}
+        save_func(obj['model'], str(f) + '.model')
+        if obj.get('optimizer') is not None:
+            save_func(obj['optimizer'], str(f) + '.opt')
+        save_func(other, f)
+
+    def flush(self):
+        pass
+
+
+def _merge_cli_source_worker(savedir):
+    savedir = Path(savedir)
+    trainer = _train(savedir, 2, 1, 'deduped', 'source', 1)
+    torch.save({
+        'model': {k: v.cpu() if isinstance(v, torch.Tensor) else v for k, v in trainer.model.state_dict().items()},
+        'optimizer': trainer.optimizer.state_dict(),
+    }, savedir / f'ref_rank_{trainer.rank}.pt')
+    torch.distributed.destroy_process_group()
+
+
+def _merge_cli_resume_worker(savedir, resume_path):
+    savedir = Path(savedir)
+    resumed = _train(savedir, 2, 1, 'deduped', 'resume', 2, resume_from=Path(resume_path))
+    ref = torch.load(savedir / f'ref_rank_{resumed.rank}.pt', map_location='cpu', weights_only=False)
+    assert resumed.resumed_train_steps == 1
+    _assert_model_state_equal(ref['model'], resumed.resumed_model_state)
+    _assert_optimizer_state_equal(ref['optimizer'], resumed.resumed_optimizer_state)
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason='lack of gpu devices')
+def test_checkpoint_merge_cli(tmp_path):
+    import json
+    import socket
+    import subprocess
+    import sys
+
+    launch_torchrun(2, _merge_cli_source_worker, str(tmp_path))
+    source_dir = tmp_path / 'source' / 'last'
+
+    # Distributed multi-process merge into a sharded .ckpt.index checkpoint
+    with socket.socket() as s:
+        s.bind(('', 0))
+        port = s.getsockname()[1]
+    merged_ckpt = tmp_path / 'merged' / 'merged.ckpt.index'
+    subprocess.run(
+        [
+            sys.executable, '-m', 'torch.distributed.run',
+            '--standalone', '--nproc_per_node=2', f'--master_port={port}',
+            '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(source_dir), str(merged_ckpt), '--max-shard-size', '0.00002MB',
+        ],
+        check=True,
+    )
+    index = json.loads(merged_ckpt.read_text())
+    assert len(index['model']) > 1
+    assert len(index['optimizer']) > 1
+
+    checkpointer = Checkpointer()
+    loaded = checkpointer.load(merged_ckpt)
+    assert loaded['train_args']['checkpoint']['save_type'] == 'merged'
+
+    # Verify Trainer can directly resume from merged.ckpt.index with zero extra config
+    launch_torchrun(2, _merge_cli_resume_worker, str(tmp_path), str(merged_ckpt))
+
+    # Standalone multi-worker merge via --num-workers / --worker-id (no torchrun / process group)
+    worker_ckpt = tmp_path / 'merged_workers' / 'merged.ckpt.index'
+    for wid in range(2):
+        subprocess.run(
+            [
+                sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+                str(source_dir), str(worker_ckpt),
+                '--num-workers', '2', '--worker-id', str(wid), '--max-shard-size', '0.00002MB',
+            ],
+            check=True,
+        )
+    worker_loaded = checkpointer.load(worker_ckpt)
+    assert_equal(loaded['model'], worker_loaded['model'])
+    assert_equal(loaded['optimizer'], worker_loaded['optimizer'])
+
+    # Single-process model-only sharded merge into .safetensors.index
+    st_ckpt = tmp_path / 'merged' / 'model_only.safetensors.index'
+    subprocess.run(
+        [
+            sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(source_dir), str(st_ckpt), '--model-only', '--max-shard-size', '0.00002MB',
+        ],
+        check=True,
+    )
+    st_loaded = checkpointer.load(st_ckpt)
+    assert set(st_loaded.keys()) == {'model'}
+    assert_equal(loaded['model'], st_loaded['model'])
+
+    # Custom source SerializationRunner via --src-serializer / --src-serializer-args
+    from nnscaler.cli.serialization import register_serialization_runner
+    register_serialization_runner(SplitRankRunner)
+    split_src = tmp_path / 'split_source'
+    split_src.mkdir()
+    split_cp = Checkpointer(serializer=SplitRankRunner.name)
+    for rank_file in sorted(source_dir.glob('*.ckpt')):
+        split_cp.save(checkpointer.load(rank_file), split_src / rank_file.name)
+    split_out = tmp_path / 'merged_from_split' / 'merged.ckpt.index'
+    subprocess.run(
+        [
+            sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(split_src), str(split_out),
+            '--src-serializer', 'tests.cli.test_checkpoint_name_adapter.SplitRankRunner',
+            '--src-serializer-args', '{"require_opt": true}',
+            '--max-shard-size', '0.00002MB',
+        ],
+        check=True,
+    )
+    split_loaded = checkpointer.load(split_out)
+    assert_equal(loaded['model'], split_loaded['model'])
+    assert_equal(loaded['optimizer'], split_loaded['optimizer'])
