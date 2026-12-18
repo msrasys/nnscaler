@@ -135,10 +135,11 @@ def test_object_adapter_covers_remote_consumers(tmp_path, monkeypatch, producer_
 def test_tensor_and_metadata_use_distinct_primitives(tmp_path):
     parallelize(TensorAndMetadata().double(), {'x': torch.ones(2, 4, dtype=torch.float64)},
                 metadata_policy, config(), gen_savedir=tmp_path, load_module=False, reuse='override')
-    for primitive in ('move', 'move_object'):
-        assert any(_gencode_contains(tmp_path, TensorAndMetadata, rank,
-                                     rf'nnscaler\.runtime\.adapter\.{primitive}\(')
-                   for rank in range(2))
+    for rank in range(2):
+        assert _gencode_contains(tmp_path, TensorAndMetadata, rank,
+                                 r'nnscaler\.runtime\.adapter\.move\([^\n]*async_op=True')
+        assert _gencode_contains(tmp_path, TensorAndMetadata, rank,
+                                 r'nnscaler\.runtime\.adapter\.move_object\([^\n]*dst=1\)')
 
 
 @replace_all_device_with('cpu')

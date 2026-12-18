@@ -40,7 +40,7 @@ class CompileFlag:
 
     # ============== runtime ====================
     dev_mode = _to_bool('SINGLE_DEV_MODE')  # allow to use python xx.py
-    async_comm = _to_bool('ASYNC_COMM')
+    async_comm = _to_bool('ASYNC_COMM', True)
     line_timer = _to_bool('LINE_TIMER')
 
     # ============== reducer ==================

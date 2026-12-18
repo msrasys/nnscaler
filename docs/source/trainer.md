@@ -195,6 +195,7 @@ For non-dataclass arguments, `__type` and `__value_type` will not be processed e
       use_zero: Optional[bool] = None
       zero_ngroups: Optional[int] = None
       zero_use_reduce_scatter: Optional[bool] = None
+      use_async_comm: Optional[bool] = None
       use_async_reducer: Optional[bool] = None
       reducer_bucket_cap_mb: Optional[float] = None
       use_end2end: Optional[bool] = None
@@ -1305,6 +1306,7 @@ class ComputeConfig:
     inference_only: bool = False
     use_end2end: bool = False
 
+    use_async_comm: bool = True
     use_async_reducer: bool = False
     reducer_bucket_cap_mb: Optional[float] = None
 
@@ -1410,6 +1412,11 @@ We can categorize the fields into 4 categories:
       it is true, the generated code cannot be used to train the model.
     - `use_end2end`: whether to use end2end training. For the
       requirement of end2end, see the description above.
+    - `use_async_comm` controls asynchronous tensor transfers between pipeline stages.
+      New configurations enable it by default. Set it to `False` for synchronous
+      transfers. Saved configurations without this field retain the previous
+      synchronous behavior. Object metadata still uses synchronous transfers.
+      This setting is independent of gradient reduction.
     - `use_async_reducer`: whether to use async all-reduce for gradients. Only effective when `use_end2end` is `True`. Default is `False`.
     - `reducer_bucket_cap_mb`: the maximum reducer bucket size in megabytes for one all-reduce call. Also effective for sync reducers. `None`/`0` uses the default (25 MB for async, no limit for sync). Default is `None`.
     - `pas_config`: the configuration for the PAS policy
