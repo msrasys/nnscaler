@@ -122,10 +122,9 @@ def _gpu_worker(tmp_path):
     # because only code is new generated.
     m = p(tempdir, 'all', '_6', load_module=False, reuse='graph')
     if node_rank != 0:
-        # only python files are broadcasted
-        # (plan_ngpus is 1, so one code file is shared by all ranks)
+        # The shared code (plan_ngpus=1), attribute map and config are regenerated together.
         assert set(f.name for f in Path(outdir6).glob('**/*') if f.is_file()) == {
-            'gencode0.py', 'compute_config.pt'
+            'gencode0.py', 'compute_config.pt', 'attr_meta.merged.pkl'
         }
 
     torch.distributed.barrier()
