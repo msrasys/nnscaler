@@ -1427,6 +1427,16 @@ def test_make_collection():
     # F.MakeSlice(s)
 
 
+def test_dict_update_invalidates_constant_entry_tracks():
+    default = IRObject(value=2, is_constant=True)
+    source = IRObject(value={'other': 3}, is_constant=False)
+    updated = F.DictUpdate({'scale': default}, source).output(0)
+    scale = F.GetItem(updated, 'scale', signature='operator.getitem').output(0)
+    assert default.is_constant and not scale.is_constant
+    assert source.value_track.value_id in updated.value_track.deps
+    assert updated.value_track.value_id in scale.value_track.deps
+
+
 def test_dict_keys_values_items():
     # normal dict
     d = {'a': 1, 'b': 2, 'c': 3}

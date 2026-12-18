@@ -306,6 +306,11 @@ class FxModuleParser:
 
         if SignFx2Op.exist(fsig):
             ir_node = SignFx2Op.map(fsig)(*input_vals, **kwargs)
+        elif node.target is dict and not input_vals:
+            # dict(a=x) is a literal container of its keyword arguments.
+            # Keep the original tensor edges, including writes via dict.update.
+            # A generic Python op would hide x in kwargs from lifetime analysis.
+            ir_node = kwargs
         else:
             # FIXME: handle cases for IRObject in kwargs
             # case1: unknown torch operator
