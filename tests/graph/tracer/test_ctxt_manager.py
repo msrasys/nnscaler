@@ -63,3 +63,21 @@ def test_requires_grad():
     assert hidden_mul_cos_node.inputs()[1].parent.requires_grad is False
     # output requires_grad is True
     assert hidden_mul_cos_node.outputs()[0].parent.requires_grad is True
+
+
+def test_autocast_info_reads_each_context_without_rechecking_version(monkeypatch):
+    from nnscaler.graph.tracer.metadata import AutocastInfo
+
+    class VersionProbe:
+        def __ge__(self, other):
+            raise AssertionError('version checks should run only at import')
+
+    monkeypatch.setattr(torch, '__version__', VersionProbe())
+    with torch.autocast('cpu', enabled=False):
+        before = AutocastInfo.from_context()
+        with torch.autocast('cpu', dtype=torch.bfloat16):
+            inside = AutocastInfo.from_context()
+        after = AutocastInfo.from_context()
+    assert before == after
+    assert not before.cpu_enabled
+    assert inside.cpu_enabled and inside.cpu_dtype == torch.bfloat16
