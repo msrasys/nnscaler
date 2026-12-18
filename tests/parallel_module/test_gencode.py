@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from typing import Union
 from functools import partial
 
+import dill
 import torch
 import torch.nn.functional as F
 import pytest
@@ -233,6 +234,34 @@ def test_codegen_legacy_emit_fn_disables_shared_code(tmp_path, caplog):
     for rank in range(3):
         assert _gencode_contains(tmp_path, LegacyEmitModule, rank, rf'rank = {rank}')
         assert _gencode_contains(tmp_path, LegacyEmitModule, rank, r'torch\.add\(')
+        assert _load_parallel_module_class(LegacyEmitModule, gen_savedir=tmp_path, rank=rank).rank == rank
+
+
+def test_codegen_metadata_reuses_only_identical_encodings_within_a_plan_rank():
+    from nnscaler.parallel import _decode_rank_metadata
+
+    data = {'weight': {'dtype': torch.float32, 'slicers': (slice(0, 16),)}}
+    first = dill.dumps(data, protocol=4)
+    alternate = dill.dumps(data, protocol=2)
+    assert first != alternate
+    changed = dill.dumps({'weight': {'dtype': torch.bfloat16}})
+    with patch('nnscaler.parallel.dill.loads', wraps=dill.loads) as decode:
+        result = dict(_decode_rank_metadata(enumerate([first, first, first, first, alternate, changed]), 2))
+    assert decode.call_count == 4
+    assert result[0] is result[2] and result[1] is result[3]
+    assert result[0] is not result[1]
+    assert result[4] == result[0] and result[5] != result[1]
+
+
+@replace_all_device_with('cpu')
+def test_codegen_worker_keeps_legacy_runtime_rank_files(tmp_path):
+    parallelize(
+        LegacyEmitModule(), {'x': torch.randn(2, 4), 'y': torch.randn(2, 4)},
+        'dp', ComputeConfig(1, 6), gen_savedir=tmp_path, load_module=False,
+        max_workers=2,
+    )
+    assert _gencode_files(tmp_path, LegacyEmitModule) == [f'gencode{i}.py' for i in range(6)]
+    for rank in range(6):
         assert _load_parallel_module_class(LegacyEmitModule, gen_savedir=tmp_path, rank=rank).rank == rank
 
 
