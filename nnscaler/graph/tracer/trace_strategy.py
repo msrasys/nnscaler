@@ -98,6 +98,11 @@ class _DeviceRedirect(TorchFunctionMode):
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = dict(kwargs) if kwargs else {}
+        if self.device == 'cuda' and getattr(func, '__self__', None) is torch.Tensor.shape:
+            # Dynamo can model the descriptor result as a Python list when it
+            # inlines a TorchFunctionMode, so a valid shape == (n,) check fails.
+            # Preserve the torch.Size type seen outside tracing as well as its dimensions.
+            return torch.Size(func(*args, **kwargs))
         if func in self.device_methods:
             # `x.cuda(device, non_blocking, memory_format)`: the device is the method itself
             kwargs = {key: value for key, value in kwargs.items() if key in ('non_blocking', 'memory_format')}
