@@ -199,10 +199,21 @@ class ModuleParallelizeConfigAdapter(PrecisionMixin, PolicyMixin):
 
     def resolve_compute_config(self):
         compute_config = copy.deepcopy(self.compute_config)
-        compute_config.pas_config['__pas_name'] = \
-            self.pas_policy \
-            if not callable(self.pas_policy) \
-            else f'{self.pas_policy.__module__}.{self.pas_policy.__qualname__}'
+        resolved = self.resolved_pas_policy
+        compute_config.pas_config['__pas_name'] = (
+            f'{resolved.__module__}.{resolved.__qualname__}'
+            if callable(resolved)
+            else resolved
+        )
+        if resolved == 'yaml':
+            spec = compute_config.pas_config.get('spec')
+            if self.pas_policy != 'yaml':
+                # pas_policy itself is spec yaml file path.
+                if spec is not None:
+                    raise ValueError("Cannot specify both a YAML pas_policy file and pas_config['spec']")
+                spec = self.pas_policy
+            if spec is not None:
+                compute_config.pas_config['spec'] = nnscaler.policies.load_spec(spec)
         # autodist configs
         compute_config.pas_config['update_freq'] = self.trainer_args.update_freq
         compute_config.pas_config['use_bf16'] = self.param_dtype == torch.bfloat16

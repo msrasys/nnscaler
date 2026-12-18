@@ -59,7 +59,7 @@ def test_single_update_freq_is_supported(monkeypatch, tmp_path, update_freq):
         captured['update_freq'] = autodist_config.update_freq
         return graph
 
-    monkeypatch.setattr('nnscaler.policies.parallelize_graph', fake_parallelize_graph)
+    monkeypatch.setattr('nnscaler.policies.legacy.parallelize_graph', fake_parallelize_graph)
     graph = object()
     config = ComputeConfig(
         1,
@@ -84,7 +84,7 @@ def test_inference_disables_auto_pipeline(monkeypatch, tmp_path):
         captured['pipeline_nstages'] = autodist_config.pipeline_nstages
         return graph
 
-    monkeypatch.setattr('nnscaler.policies.parallelize_graph', fake_parallelize_graph)
+    monkeypatch.setattr('nnscaler.policies.legacy.parallelize_graph', fake_parallelize_graph)
     graph = object()
     config = ComputeConfig(
         2,
