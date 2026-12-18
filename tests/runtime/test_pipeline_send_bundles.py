@@ -193,6 +193,22 @@ def test_native_async_move_keeps_backend_reference_off_backward_root(monkeypatch
     Executor.check_clear()
 
 
+def test_deployed_executor_explicit_stream_tracking():
+    x = torch.tensor([3.0], requires_grad=True)
+    y = executor.fexecute('segment', torch.square, x, track_stream=False)
+    dx = executor.backward('segment', [x], [y], [torch.ones_like(y)], track_stream=False)
+    torch.testing.assert_close(dx, torch.tensor([6.0]))
+    result = executor.aexecute(torch.square, x, requires_grad=False, track_stream=False)
+    assert result.item() == 9.0 and not result.requires_grad
+
+    for fn, args in [(executor.fexecute, ('unused', torch.square, x)),
+                     (executor.aexecute, (torch.square, x)),
+                     (executor.backward, ('unused', [x], [y], [torch.ones_like(y)]))]:
+        with pytest.raises(NotImplementedError, match='stream lifetime tracking'):
+            fn(*args, track_stream=True)
+    assert 'unused' not in Executor._detach
+
+
 @pytest.mark.skipif(not executor._release_storage_enabled, reason='Storage release unavailable')
 @pytest.mark.parametrize('async_op', [False, True])
 @pytest.mark.parametrize('holder', ['sole', 'python', 'autograd', 'separate_buffer'])

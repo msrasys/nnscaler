@@ -530,10 +530,19 @@ class Executor:
                 tensor.grad = grad if tensor.grad is None else tensor.grad + grad
 
     @staticmethod
-    def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True):
+    def _unsupported_stream_tracking() -> None:
+        # Some deployed single-stream schedules explicitly disable executor-level
+        # tracking. Multi-stream schedules using this protocol also need lifetime
+        # tracking for opaque owners, callbacks and matching backward calls.
+        raise NotImplementedError('This generated schedule requires executor-level CUDA stream lifetime tracking')
+
+    @staticmethod
+    def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True, track_stream=False):
         """
         forward the sub-graph.
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         input_tensors = Executor.sync_tensors(input_tensors)
 
         if not requires_grad:
@@ -559,10 +568,12 @@ class Executor:
         return outputs
 
     @staticmethod
-    def aexecute(subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True):
+    def aexecute(subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True, track_stream=False):
         """
         execute adapter
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         input_tensors = Executor.sync_tensors(input_tensors)
         if not requires_grad:
             with torch.no_grad():
@@ -579,7 +590,7 @@ class Executor:
     def backward(name: str,
                  input_tensors: List[torch.Tensor],
                  output_tensors: List[torch.Tensor],
-                 output_tensor_grads: List[torch.Tensor]) -> Tuple[torch.Tensor]:
+                 output_tensor_grads: List[torch.Tensor], *, track_stream=False) -> Tuple[torch.Tensor]:
         """
         Backward Procedure.
 
@@ -597,6 +608,8 @@ class Executor:
         @return gradients List[torch.Tensor]:
             gradient tensors corresponding to input_tensors.
         """
+        if track_stream:
+            Executor._unsupported_stream_tracking()
         output_tensor_grads = Executor.sync_tensors(output_tensor_grads)
 
         saved_pairs = Executor._detach[name].pop(0)
