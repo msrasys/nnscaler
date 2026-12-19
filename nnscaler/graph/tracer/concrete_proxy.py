@@ -307,7 +307,10 @@ class ConcreteAttrProxy(ConcreteProxy):
                 raise TypeError(f'update expected at most 1 argument, got {len(args)}')
             if args:
                 from nnscaler.runtime.function import dict_update
-                self.tracer.create_proxy('call_function', dict_update, (self.root, args[0]), {})
+                items = args[0]
+                if orig_func.type(items) is orig_func.dict:
+                    items = orig_func.tuple(items.items())
+                self.tracer.create_proxy('call_function', dict_update, (self.root, items), {})
             for key, value in kwargs.items():
                 self.root[key] = value
             return None

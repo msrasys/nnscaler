@@ -4261,6 +4261,10 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         assert obj.value is not None
         unwrap_index = _unwrap_value(index)
         val = obj.value[unwrap_index]
+        if (isinstance(obj.cell, IRPyFunc) and obj.cell.signature == 'nnscaler.runtime.function.dict_update'
+                and any_ir_object_satisfy(val, lambda item: isinstance(item, IRTensor) and item.requires_grad)):
+            raise ValueError('Dynamic dict.update cannot preserve gradients for a tensor lookup. '
+                             'Use a local dictionary with static update keys instead.')
         if isinstance(val, IRTensor) and not _dynamic_arg_objects(index):
             out = val
         elif IR.contains_object(val, lambda o: isinstance(o, IRTensor)):

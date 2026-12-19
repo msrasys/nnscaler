@@ -9,7 +9,7 @@ import nnscaler
 from nnscaler import ComputeConfig, parallelize
 from nnscaler.parallel import _load_parallel_module_class
 from ..launch_torchrun import launch_torchrun
-from ..utils import replace_all_device_with, new_empty
+from ..utils import replace_all_device_with, new_empty, raises_with_cause
 
 
 class UpdatedKwargs(torch.nn.Module):
@@ -123,6 +123,25 @@ def test_dynamic_update_can_override_unseen_key(tmp_path):
         torch.testing.assert_close(generated(x, source), model(x, source))
 
 
+class RuntimeKeyUpdate(torch.nn.Module):
+    def forward(self, value, name):
+        table = dict(x=value, a=2)
+        table.update({name: 7})
+        return value * table['a']
+
+
+@replace_all_device_with('cpu', force=True)
+def test_update_mapping_key_remains_dynamic(tmp_path):
+    model = RuntimeKeyUpdate()
+    value = torch.ones(2, 4)
+    parallelize(model, dict(value=value, name='a'), 'dp', ComputeConfig(1, 1, constant_folding=True),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(RuntimeKeyUpdate, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    for name in ('a', 'b'):
+        torch.testing.assert_close(generated(value, name), model(value, name))
+
+
 class PipelineUpdate(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -137,12 +156,20 @@ class PipelineUpdate(torch.nn.Module):
         return self.output(y).sum()
 
 
+class RuntimePipelineUpdate(PipelineUpdate):
+    def forward(self, sample):
+        table = dict(a=self.scale(sample['x']))
+        table.update(sample['source'])
+        return self.output(table['a']).sum()
+
+
 def pipeline_update_policy(graph, cfg):
     from nnscaler.policies import OpPlan, get_pas_ops
 
     stage = 0
     for node in get_pas_ops(graph):
-        if node.signature.endswith('.getitem') or node.get_module_fqn(torch.nn.Linear) == 'output':
+        lookup = node.signature.endswith('.getitem') and node.input(1) == 'a'
+        if lookup or node.get_module_fqn(torch.nn.Linear) == 'output':
             stage = 1
         yield OpPlan(node, stage_id=stage, partition=None)
 
@@ -150,6 +177,14 @@ def pipeline_update_policy(graph, cfg):
 def pipeline_update_config():
     return ComputeConfig(2, 2, use_end2end=True, constant_folding=True,
                          pas_config={'pipeline_nmicros': 2, 'pipeline_scheduler': '1f1b'})
+
+
+@replace_all_device_with('cpu', force=True)
+def test_pipeline_rejects_dynamic_update_hiding_activation(tmp_path):
+    sample = dict(x=torch.ones(2, 4), source={'other': 3})
+    with raises_with_cause(ValueError, match=r'Dynamic dict\.update cannot preserve gradients'):
+        parallelize(RuntimePipelineUpdate(), {'sample': sample}, pipeline_update_policy,
+                    pipeline_update_config(), gen_savedir=tmp_path, load_module=False)
 
 
 @replace_all_device_with('cpu', force=True)
