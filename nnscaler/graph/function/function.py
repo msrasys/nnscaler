@@ -4261,6 +4261,10 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
         assert obj.value is not None
         unwrap_index = _unwrap_value(index)
         val = obj.value[unwrap_index]
+        if (isinstance(obj.cell, IRPyFunc) and obj.cell.signature == 'nnscaler.runtime.function.dict_update'
+                and any_ir_object_satisfy(val, lambda item: isinstance(item, IRTensor) and item.requires_grad)):
+            raise ValueError('Dynamic dict.update cannot preserve gradients for a tensor lookup. '
+                             'Use a local dictionary with static update keys instead.')
         if isinstance(val, IRTensor) and not _dynamic_arg_objects(index):
             out = val
         elif IR.contains_object(val, lambda o: isinstance(o, IRTensor)):
@@ -5274,6 +5278,31 @@ def Item(input, signature = None):
         outputs=[IRObject('item', value=IRObject.missing_value, is_constant=False)],
         constant_foldable=False
     )
+
+
+def DictUpdate(mapping, items, signature=None):
+    # Like SetItem, a local dictionary and statically known keys can be
+    # updated in SSA form. Keep tensor aliases visible to pipeline backward.
+    result = dict(mapping.value if isinstance(mapping, IRObject) else mapping)
+    entries = items.value if isinstance(items, IRObject) else items
+    static_keys = not isinstance(items, IRObject)
+    if hasattr(entries, 'keys'):
+        result.update(entries)
+    else:
+        for pair in entries:
+            if isinstance(pair, IRObject):
+                static_keys = static_keys and pair.is_constant
+                pair = pair.value
+            key, value = pair
+            static_keys = static_keys and not _dynamic_arg_objects(key)
+            result[_unwrap_value(key)] = value
+    if not isinstance(mapping, IRObject) and static_keys:
+        return result
+
+    # A runtime source may overwrite *any* key, including one absent from the
+    # example. Unwrap the old per-entry tracks so reads depend on this update.
+    out = _derived_object('dict_update', _unwrap_value(result), (mapping, items))
+    return IRPyFunc('nnscaler.runtime.function.dict_update', [mapping, items], [out])
 
 
 def DictKeys(o: Union[Dict, IRObject], signature=None):
