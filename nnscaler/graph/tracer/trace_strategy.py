@@ -2,6 +2,7 @@
 #  Licensed under the MIT License.
 
 import builtins
+import copy
 import struct
 import time
 from typing import TYPE_CHECKING, Any, Tuple, Dict, Callable, Type
@@ -458,7 +459,7 @@ def _fake_input_key(value):
         return (orig_func.type(value), value.device, value.dtype, orig_func.tuple(value.shape), orig_func.tuple(value.stride()),
                 value.storage_offset(), value.requires_grad, value.is_conj(), value.is_neg(),
                 frozenset(get_dynamic(value)))
-    if orig_func.type(value) in (orig_func.tuple, orig_func.list, torch.Size):
+    if orig_func.type(value) in (orig_func.tuple, orig_func.list, orig_func.torch_Size):
         return orig_func.type(value), orig_func.tuple(_fake_input_key(v) for v in value)
     if orig_func.type(value) is orig_func.dict:
         return orig_func.dict, orig_func.tuple((_fake_input_key(k), _fake_input_key(v)) for k, v in value.items())
@@ -512,12 +513,10 @@ class ReuseCacheStrategy(CudaRunCpuOffloadStrategy):
             return super().run_cpu_fake(target, args, kwargs)
         args, kwargs = self._place_tensors_to(args, kwargs, device='cpu')
         try:
-            if torch.__version__ >= (2, 4, 0):
-                autocast = torch.is_autocast_enabled('cpu'), torch.get_autocast_dtype('cpu')
-            else:
-                autocast = torch.is_autocast_cpu_enabled(), torch.get_autocast_cpu_dtype()
+            autocast = metadata.AutocastInfo.from_context()
             key = (target, _fake_input_key(args), _fake_input_key(kwargs), torch.is_grad_enabled(),
-                   torch.get_default_dtype(), autocast)
+                   torch.get_default_dtype(), autocast.cpu_enabled, autocast.cpu_dtype,
+                   autocast.cuda_enabled, autocast.cuda_dtype)
         except TypeError:
             # Arbitrary Python objects and tensor layouts may carry extra state.
             return super().run_cpu_fake(target, args, kwargs)
@@ -526,7 +525,7 @@ class ReuseCacheStrategy(CudaRunCpuOffloadStrategy):
             output, state = entry
             if _fake_output_state(output) == state:
                 # Update the proxies using this call's arguments, never the older inputs.
-                return output, args, kwargs
+                return copy.deepcopy(output), args, kwargs
             del self._cpu_fake_cache[key]
         output, args, kwargs = super().run_cpu_fake(target, args, kwargs)
         state = _fake_output_state(output)

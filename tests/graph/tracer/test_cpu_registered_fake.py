@@ -6,20 +6,21 @@ import torch
 
 from nnscaler import register_op
 from nnscaler.flags import CompileFlag
+from nnscaler.graph.tracer.metadata import AutocastInfo
 from nnscaler.graph.tracer.trace_strategy import ReuseCacheStrategy
 
 _fake_calls = []
 
 
-def _pure_fake(x, weight):
+def _pure_fake(x, weight, *, shape):
     _fake_calls.append(1)
-    return torch.zeros_like(x, requires_grad=torch.is_grad_enabled() and (
+    return x.new_zeros(shape, requires_grad=torch.is_grad_enabled() and (
         x.requires_grad or weight.requires_grad))
 
 
 @register_op('n, n -> n', fake_fn=_pure_fake, fake_fn_on_cpu=True, fake_fn_cacheable=True)
-def _runtime_multiply(x, weight):
-    return x * weight
+def _runtime_multiply(x, weight, *, shape):
+    return (x * weight).reshape(shape)
 
 
 def test_registered_cache_keeps_real_graph_arguments(monkeypatch):
@@ -33,15 +34,15 @@ def test_registered_cache_keeps_real_graph_arguments(monkeypatch):
             self.w2 = torch.nn.Parameter(torch.full((8,), 2.))
 
         def forward(self, x):
-            return _runtime_multiply(x, self.w1), _runtime_multiply(x, self.w2)
+            return _runtime_multiply(x, self.w1, shape=x.shape), _runtime_multiply(x, self.w2, shape=x.shape)
 
     monkeypatch.setattr(CompileFlag, 'trace_strategy', 'reuse_cache')
     _fake_calls.clear()
     model, x = Model(), torch.arange(8.)
     graph = to_fx_graph(model, {'x': x})
     assert len(_fake_calls) == 1
-    calls = [node for node in graph.graph.nodes if node.op == 'call_function']
-    assert len(calls) == 2 and all(node.target is _runtime_multiply for node in calls)
+    calls = [node for node in graph.graph.nodes if node.target is _runtime_multiply]
+    assert len(calls) == 2
     actual = graph(x)
     torch.testing.assert_close(actual, model(x))
     torch.testing.assert_close(actual[0], x)
@@ -70,9 +71,52 @@ def test_cpu_fake_distinguishes_input_storage_offsets(monkeypatch, location):
     assert second.shape == (2,)
     # Equal metadata should still reuse outputs across distinct allocations.
     other = torch.full((8,), 42.)
-    assert run(other[:4]) is first
-    assert run(other[1:5]) is second
+    torch.testing.assert_close(run(other[:4]), first)
+    torch.testing.assert_close(run(other[1:5]), second)
     assert calls == [0, 1]
+
+
+def test_cpu_fake_hits_return_independent_tensors():
+    strategy = ReuseCacheStrategy(None)
+    calls = []
+
+    def fake(value):
+        calls.append(1)
+        return torch.full_like(value, 7, requires_grad=True)
+
+    def run(value):
+        return strategy.run_cpu_fake(fake, (value,), {}, cacheable=True)[0]
+
+    value = torch.ones(3, 5, requires_grad=True)
+    first = run(value)
+    chained = run(first)
+    repeated = run(value)
+    assert len(calls) == 1
+    assert chained.is_leaf and chained.requires_grad
+    assert chained.data_ptr() != first.data_ptr()
+    with torch.no_grad():
+        repeated.add_(1)
+    torch.testing.assert_close(chained, torch.full_like(value, 7))
+    torch.testing.assert_close(first, chained)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(), reason='requires CUDA BF16')
+def test_cpu_fake_cache_distinguishes_cuda_autocast():
+    strategy = ReuseCacheStrategy(None)
+    calls = []
+
+    def fake(value):
+        autocast = AutocastInfo.from_context()
+        dtype = autocast.cuda_dtype if autocast.cuda_enabled else value.dtype
+        calls.append(dtype)
+        return torch.zeros_like(value, dtype=dtype)
+
+    value = torch.ones(4)
+    for dtype in (None, torch.float16, torch.bfloat16, torch.float16):
+        with torch.autocast('cuda', enabled=dtype is not None, dtype=dtype or torch.float16):
+            output, _, _ = strategy.run_cpu_fake(fake, (value,), {}, cacheable=True)
+            assert output.dtype == (dtype or value.dtype)
+    assert calls == [torch.float32, torch.float16, torch.bfloat16]
 
 
 @pytest.mark.parametrize('mutation', ['add_', 'requires_grad_', 'transpose_'])
@@ -105,7 +149,7 @@ def test_updating_registered_fake_requires_explicit_purity_for_replacement(monke
         update_op(_runtime_multiply, fake_fn_on_cpu=False, fake_fn_cacheable=True)
     assert _customized_leaf_functions()[_runtime_multiply].fake_fn_cacheable
 
-    update_op(_runtime_multiply, fake_fn=lambda x, weight: x)
+    update_op(_runtime_multiply, fake_fn=lambda x, weight, *, shape: x)
     leaf = _customized_leaf_functions()[_runtime_multiply]
     assert not leaf.fake_fn_on_cpu and not leaf.fake_fn_cacheable
     update_op(_runtime_multiply, fake_fn_on_cpu=True)
