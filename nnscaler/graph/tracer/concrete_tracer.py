@@ -251,7 +251,8 @@ class ConcreteTracer(TracerBase):
                     name: Optional[str] = None, type_expr: Optional[Any] = None,
                     proxy_factory_fn: Optional[Callable[[Node], Any]] = None,
                     node_target: Optional[Target] = None,
-                    fake_result: Any = EmptyResult):
+                    fake_result: Any = EmptyResult,
+                    method_descriptor: Optional[Callable] = None):
         """
         similar to _symbolic_trace.Tracer.create_proxy.
         use the 'run_target' to actually execute the code, and store the value in 'value' field.
@@ -268,28 +269,35 @@ class ConcreteTracer(TracerBase):
             # Direct method calls provide only a name, so resolve their replacement from the receiver.
             method_execution_target = None
             if kind == 'call_method':
+                # Explicit Tensor.add(x, y) selects the base descriptor even when
+                # x.add is overridden. Only a direct x.add(y) uses its receiver.
+                if method_descriptor is None and args_unwrapped and isinstance(target, str):
+                    method_descriptor = getattr(type(args_unwrapped[0]), target, None)
+                leaf = self.autowrap_leaf_function.get(wrap_utils.unwrap(method_descriptor))
                 if callable(target):
-                    # A call_method target is normally a method name. A callable is a tracing-only replacement.
                     method_execution_target = target
-                elif args_unwrapped:
-                    runtime_fn = wrap_utils.unwrap(getattr(type(args_unwrapped[0]), target, None))
-                    leaf_info = self.autowrap_leaf_function.get(runtime_fn)
-                    method_execution_target = leaf_info.replacement if leaf_info is not None else None
+                elif leaf is not None:
+                    method_execution_target = leaf.replacement
+            else:
+                leaf = self.autowrap_leaf_function.get(node_target)
             # A lot of autograd functions are using torch.compile
             # We must revert the patcher to the original function so torch.compile can work.
             # (For non-torch.compile functions, this is not necessary, but it is safe to do so.)
             target_to_run = method_execution_target if method_execution_target is not None else target
             kind_to_run = 'call_function' if method_execution_target is not None else kind
 
+            def run_target():
+                if (fake_result is EmptyResult and leaf is not None and leaf.fake_fn_on_cpu
+                        and self.strategy.main_device == 'cpu' and target_to_run is leaf.replacement):
+                    return self.strategy.run_cpu_fake(target_to_run, args_unwrapped, kwargs_unwrapped,
+                                                      cacheable=leaf.fake_fn_cacheable)
+                return self.strategy.run_target(kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result)
+
             if self.need_revert(target_to_run) or wrap_utils.is_autograd_apply(target_to_run):
                 with self.patcher.revert():
-                    value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                        kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                    )
+                    value_unwrapped, args_run, kwargs_run = run_target()
             else:
-                value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                    kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                )
+                value_unwrapped, args_run, kwargs_run = run_target()
 
             # because setitem is an inplace operation and will not return the obj, so here is a workaound to record node result
             node_result = args_run[0] if kind == "call_function" and target == orig_func.setitem else value_unwrapped
@@ -811,6 +819,7 @@ class ConcreteTracer(TracerBase):
                     self.create_node('output', 'output', (self.create_arg(results),),
                                      {}, type_expr=fn.__annotations__.get('return', None), node_result=node_result)
         finally:
+            self.strategy.clear_fake_cache()
             _retain_weight_consistency(self.root)
             # clean up caches
             for func in self.cached_function:

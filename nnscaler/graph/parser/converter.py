@@ -40,6 +40,8 @@ def _customized_leaf_functions() -> Dict[Any, LeafWrapInfo]:
             leaf_info = LeafWrapInfo([], True, None, replace_traced_code=False)
             leaf_functions[runtime_fn] = leaf_info
         leaf_info.replacement = CustomizedOps.kOpFakeRuntime.get(signature)
+        leaf_info.fake_fn_on_cpu = CustomizedOps.kOpFakeRuntimeCPU.get(signature, False)
+        leaf_info.fake_fn_cacheable = CustomizedOps.kOpFakeRuntimeCacheable.get(signature, False)
 
         # find the location of the function in its namespace
         # Note if a function has multiple aliases
