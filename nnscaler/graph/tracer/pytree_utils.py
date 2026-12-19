@@ -13,18 +13,20 @@ import inspect
 from . import orig_func, _pytree
 from ._pytree import *
 
-import nnscaler.graph.tracer as cct
 
 
 # if pytree is a ConcreteProxy, type(pytree) will return the type of ConcreteProxy.value
 # so here we need add additional check for ConcreteProxy.
 # this function will override the `_get_node_type` function defined in the original pytree code
 def _get_node_type(pytree: _pytree.PyTree) -> Any:
-    if orig_func.isinstance(pytree, cct.ConcreteProxy):
-        return orig_func.type(pytree)
-    if _pytree._is_namedtuple_instance(pytree):
+    # The patched type() unwraps proxies. A tree must instead see the
+    # proxy as a leaf, even when its value is a named tuple. Only tuple
+    # subclasses can need the more expensive named-tuple check.
+    typ = orig_func.type(pytree)
+    if (typ is not orig_func.tuple and orig_func.issubclass(typ, orig_func.tuple)
+            and _pytree._is_namedtuple_instance(pytree)):
         return namedtuple
-    return type(pytree)
+    return typ
 
 _pytree._get_node_type = _get_node_type
 

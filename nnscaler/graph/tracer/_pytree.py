@@ -106,6 +106,7 @@ import sys
 import threading
 import types
 import warnings
+from . import orig_func as _orig
 from collections import defaultdict, deque, namedtuple, OrderedDict
 from typing import (
     Any,
@@ -816,7 +817,9 @@ class TreeSpec:
         return subtrees
 
     def unflatten(self, leaves: Iterable[Any]) -> PyTree:
-        if not isinstance(leaves, (list, tuple)):
+        # Child slices are ordinary lists. Avoid calling the tracer's
+        # patched isinstance(list, tuple) for each child in a large tree.
+        if _orig.type(leaves) is not _orig.list and not isinstance(leaves, (list, tuple)):
             leaves = list(leaves)
         if len(leaves) != self.num_leaves:
             raise ValueError(
