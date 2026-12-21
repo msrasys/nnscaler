@@ -16,7 +16,12 @@ import datetime
 from nnscaler.flags import CompileFlag
 
 
-def check_fake_requires_grad(signature: str, outputs: Tuple[Any, ...], traced: Tuple[bool, ...]) -> None:
+def check_fake_requires_grad(
+    signature: str,
+    outputs: Tuple[Any, ...],
+    traced: Tuple[bool, ...],
+    grad_inputs: Optional[Tuple[Any, ...]] = None,
+) -> None:
     """Compare the requires_grad flags of a custom operator's real outputs with the flags its
     fake_fn produced during tracing.
 
@@ -27,8 +32,17 @@ def check_fake_requires_grad(signature: str, outputs: Tuple[Any, ...], traced: T
     """
     if not torch.is_grad_enabled():
         return
+    all_grad_inputs_inactive = (
+        grad_inputs is not None
+        and len(grad_inputs) > 0
+        and not any(isinstance(inp, torch.Tensor) and inp.requires_grad for inp in grad_inputs)
+    )
     for idx, (out, want) in enumerate(zip(outputs, traced)):
-        if isinstance(out, torch.Tensor) and out.requires_grad != want:
+        if not isinstance(out, torch.Tensor):
+            continue
+        if all_grad_inputs_inactive and want and not out.requires_grad:
+            continue
+        if out.requires_grad != want:
             raise RuntimeError(
                 f"Output {idx} of custom operator {signature} has requires_grad={out.requires_grad} at runtime, "
                 f"but its fake_fn gave requires_grad={want} during tracing. nnScaler planned the backward "

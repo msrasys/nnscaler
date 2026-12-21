@@ -46,6 +46,12 @@ def test_check_fake_requires_grad():
         check_fake_requires_grad('op', (x * 2,), (True,))
     # non-tensor outputs are ignored
     check_fake_requires_grad('op', (3,), (True,))
+    # non-end2end forward inputs traced with autoset_requires_grad=True may have requires_grad=False at runtime
+    x_nograd = torch.randn(2, 4, requires_grad=False)
+    check_fake_requires_grad('op', (x_nograd * 2,), (True,), (x_nograd,))
+    # when the runtime input actually requires grad, detached real outputs still raise
+    with pytest.raises(RuntimeError, match='fake_fn gave requires_grad=True'):
+        check_fake_requires_grad('op', (y.detach(),), (True,), (x,))
 
 
 @pytest.mark.parametrize('inference_only', [False, True])

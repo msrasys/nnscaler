@@ -324,11 +324,16 @@ class FuncEmission(CodeEmission):
                 for im_output in im_outputs:
                     codes.append(f'del {im_output}')
 
-            codes.extend(self._fake_fn_check(node, irobj_path))
+            codes.extend(self._fake_fn_check(node, irobj_path, prefix_attr=prefix_attr))
 
         return codes
 
-    def _fake_fn_check(self, node: IRFwOperation, irobj_path: Dict[IRObject, list]) -> List[str]:
+    def _fake_fn_check(
+        self,
+        node: IRFwOperation,
+        irobj_path: Dict[IRObject, list],
+        prefix_attr: Optional[str] = None,
+    ) -> List[str]:
         """For a custom operator traced with a fake_fn, check at runtime that the real outputs have
         the requires_grad flags the fake gave, since gradients and communication were planned from them."""
         from nnscaler.graph.parser.register import CustomizedOps
@@ -336,14 +341,24 @@ class FuncEmission(CodeEmission):
             return []
         # without any input that requires grad at trace time (e.g. an inference-only compile),
         # no gradient is planned through this operator, so there is nothing to protect
-        if not any(isinstance(t, IRSubTensor) and t.requires_grad for t in IRCell.get_objects_from_complex(node.inputs())):
+        grad_inputs = [
+            t for t in IRCell.get_objects_from_complex((node.inputs(), node.kwargs))
+            if isinstance(t, IRSubTensor) and t.requires_grad
+        ]
+        if not grad_inputs:
             return []
         tensors = [t for t in irobj_path if isinstance(t, IRSubTensor)]
         if not tensors:
             return []
         names = ', '.join(self.tensor_name(t) for t in tensors)
         flags = ', '.join(str(bool(t.requires_grad)) for t in tensors)
-        return [f'nnscaler.runtime.function.check_fake_requires_grad({node.signature!r}, ({names},), ({flags},))']
+        if any(t.is_attr() for t in grad_inputs):
+            return [f'nnscaler.runtime.function.check_fake_requires_grad({node.signature!r}, ({names},), ({flags},))']
+        in_names = ', '.join(self.tensor_name(t, prefix_attr=prefix_attr) for t in grad_inputs)
+        return [
+            f'nnscaler.runtime.function.check_fake_requires_grad('
+            f'{node.signature!r}, ({names},), ({flags},), ({in_names},))'
+        ]
 
     def emit_adapter(self, node: IRAdapter, prefix_attr: Optional[str] = None,
                      async_op: bool = False) -> List[str]:
