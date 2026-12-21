@@ -104,6 +104,38 @@ def test_positional_update_reads_all_runtime_keys(tmp_path):
     torch.testing.assert_close(generated(**inputs), model(**inputs))
 
 
+class NestedSource(torch.nn.Module):
+    def forward(self, sample):
+        table = dict(x=sample['x'], scale=2)
+        table.update(sample['source'])
+        return sample['x'] * table['scale']
+
+
+class CopiedUpdate(torch.nn.Module):
+    def forward(self, sample):
+        table = dict(x=sample['x'], scale=2)
+        table.update(sample['nested']['source'], bias=1)
+        return sample['x'] * dict(table).get('scale')
+
+
+@replace_all_device_with('cpu', force=True)
+@pytest.mark.parametrize('model_type', [NestedSource, CopiedUpdate])
+def test_tensor_bearing_source_keeps_runtime_keys(tmp_path, model_type):
+    def sample(**extra):
+        source = dict(tensor=torch.ones(2, 4), other=3, **extra)
+        if model_type is CopiedUpdate:
+            return dict(x=torch.ones(2, 4), nested=dict(source=source))
+        return dict(x=torch.ones(2, 4), source=source)
+
+    model = model_type()
+    parallelize(model, {'sample': sample()}, 'dp', ComputeConfig(1, 1, constant_folding=True),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(model_type, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    for data in (sample(scale=7), sample()):
+        torch.testing.assert_close(generated(data), model(data))
+
+
 class OverrideDefault(torch.nn.Module):
     def forward(self, x, source):
         d = dict(x=x, scale=2)
@@ -157,10 +189,22 @@ class PipelineUpdate(torch.nn.Module):
 
 
 class RuntimePipelineUpdate(PipelineUpdate):
+    def __init__(self, lookup):
+        super().__init__()
+        self.lookup = lookup
+
     def forward(self, sample):
         table = dict(a=self.scale(sample['x']))
-        table.update(sample['source'])
-        return self.output(table['a']).sum()
+        if self.lookup == 'keyword':
+            table.update(sample['source'], b=0)
+        else:
+            table.update(sample['source'])
+        if self.lookup == 'copy':
+            table = dict(table)
+        elif self.lookup == 'method_copy':
+            table = table.copy()
+        value = table.get('a') if self.lookup == 'get' else table['a']
+        return self.output(value).sum()
 
 
 def pipeline_update_policy(graph, cfg):
@@ -180,10 +224,11 @@ def pipeline_update_config():
 
 
 @replace_all_device_with('cpu', force=True)
-def test_pipeline_rejects_dynamic_update_hiding_activation(tmp_path):
+@pytest.mark.parametrize('lookup', ['getitem', 'get', 'copy', 'method_copy', 'keyword'])
+def test_pipeline_rejects_dynamic_update_hiding_activation(tmp_path, lookup):
     sample = dict(x=torch.ones(2, 4), source={'other': 3})
     with raises_with_cause(ValueError, match=r'Dynamic dict\.update cannot preserve gradients'):
-        parallelize(RuntimePipelineUpdate(), {'sample': sample}, pipeline_update_policy,
+        parallelize(RuntimePipelineUpdate(lookup), {'sample': sample}, pipeline_update_policy,
                     pipeline_update_config(), gen_savedir=tmp_path, load_module=False)
 
 
