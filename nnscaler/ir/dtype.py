@@ -13,9 +13,9 @@ class DTypeInfo:
         priority (List[torch.dtype]): the priority of dtypes for promotion
     """
     bytes = {
-        torch.complex128: 128,
-        torch.complex64: 64,
-        torch.complex32: 32,
+        torch.complex128: 16,
+        torch.complex64: 8,
+        torch.complex32: 4,
         torch.float64: 8,
         torch.float32: 4,
         torch.bfloat16: 2,
@@ -27,6 +27,14 @@ class DTypeInfo:
         torch.uint8: 1,
         torch.bool: 1,
     }
+    # FP8 can occur at graph boundaries. Count its storage without adding
+    # promotion rules or requiring a PyTorch build with every FP8 variant.
+    for _name in (
+        'float8_e4m3fn', 'float8_e5m2', 'float8_e4m3fnuz', 'float8_e5m2fnuz', 'float8_e8m0fnu',
+    ):
+        if hasattr(torch, _name):
+            bytes[getattr(torch, _name)] = 1
+    del _name
 
     priority = [
         torch.float64, torch.float32, torch.bfloat16, torch.float16,
