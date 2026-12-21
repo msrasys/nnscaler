@@ -4,6 +4,8 @@
 """
 pytest unit_tests/runtime/test_reducer.py
 """
+import io
+
 import torch
 import logging
 from functools import partial
@@ -23,6 +25,8 @@ from nnscaler.runtime.adapter.reducer import (
     ParamBucketConfig,
     Reducer,
     ReducerParamInfo,
+    _get_reducer_bucket,
+    mark_reducer_grad_ready,
 )
 from nnscaler.runtime.device import DeviceGroup
 from ..launch_torchrun import torchrun
@@ -334,6 +338,56 @@ def test_flatten_param_info_cuda_device_and_synchronization(monkeypatch):
     assert synchronize_calls == 2
     assert cpu_unflattened[0].is_pinned()
     assert cpu_unflattened[0].equal(tensor)
+
+
+class _EmptyContribution(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight):
+        ctx.weight = weight
+        return weight.new_empty(0)
+
+    @staticmethod
+    def backward(ctx, grad):
+        assert mark_reducer_grad_ready(ctx.weight)
+        return None
+
+
+@mock_reducer_env(0, 2)
+def test_empty_contribution_counts_as_used_without_overwriting_accumulated_grad(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'synchronize', Mock())
+    p = torch.nn.Parameter(torch.ones(2))
+    q = torch.nn.Parameter(torch.ones(2))
+    reducer = Reducer([0, 1], async_op=True, use_none_grad=True)
+    for param in (p, q):
+        reducer.add_param(param)
+    reducer.build_buckets()
+    assert len(reducer.buckets) == 1
+    bucket = reducer.buckets[0]
+    assert _get_reducer_bucket(p) is bucket
+    assert not mark_reducer_grad_ready(torch.nn.Parameter(torch.ones(2)))
+    torch.save(p, io.BytesIO())
+
+    work = Mock()
+    all_reduce = Mock(return_value=work)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', all_reduce)
+    reducer.set_async_grad_expected_counts({p: 2, q: 1})
+    (3 * p).sum().backward()
+    _EmptyContribution.apply(p).sum().backward()
+    all_reduce.assert_not_called()
+    _EmptyContribution.apply(q).sum().backward()
+    assert all_reduce.call_count == 1
+    reducer.sync_grads()
+    work.wait.assert_called_once()
+    torch.testing.assert_close(p.grad, torch.full_like(p, 3))
+    torch.testing.assert_close(q.grad, torch.zeros_like(q))
+
+    # Transporting layout metadata must not pickle live parameters or change
+    # the running bucket's view of its optimizer parameters.
+    mapped = {param: torch.nn.Parameter(torch.empty_like(param, device='meta')) for param in (p, q)}
+    packed = reducer._pack(mapped)['_buckets'][0]
+    assert packed['_scheduled_grad_counts'] == {mapped[p]: 2, mapped[q]: 1}
+    assert set(bucket._flatten_param_info.params_info) == {p, q}
+    assert '_manual_grad_pending' not in packed
 
 
 @mock_reducer_env(0, 2)
