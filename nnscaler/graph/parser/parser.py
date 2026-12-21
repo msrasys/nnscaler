@@ -3,7 +3,6 @@
 
 import torch
 import logging
-import operator
 from enum import IntFlag
 from pathlib import Path
 from typing import Any, List, Tuple, Callable, Union, Dict, Type, Optional
@@ -87,8 +86,6 @@ class FxModuleParser:
 
         self.frame = Frame()
         self.value_tracker = ValueTracker()
-        self._dict_sources: set[torch.fx.Node] = set()
-        self._updated_dicts: set[torch.fx.Node] = set()
 
     def parse(self) -> Tuple[List[IRObject], List[IRFwOperation], List[IRObject]]:
         """Parse torch.fx module into cube IR
@@ -118,8 +115,6 @@ class FxModuleParser:
 
         # create IRObjects and IRTensors
         for node in self.module.graph.nodes:
-            if node.target is nnscaler.runtime.function.dict_update:
-                self._mark_dict_source(node.args[1])
             if node.op == 'placeholder':
                 self._init_objects(node, is_constant=False)
             else:
@@ -312,9 +307,6 @@ class FxModuleParser:
         if SignFx2Op.exist(fsig):
             ir_node = SignFx2Op.map(fsig)(*input_vals, **kwargs)
         elif node.target is dict and not input_vals:
-            # dict(a=x) is a literal container of its keyword arguments.
-            # Keep the original tensor edges, including writes via dict.update.
-            # A generic Python op would hide x in kwargs from lifetime analysis.
             ir_node = kwargs
         else:
             # FIXME: handle cases for IRObject in kwargs
@@ -429,9 +421,6 @@ class FxModuleParser:
                 assert not IR.contains_object(ir_node.output(i), lambda x: not isinstance(x, IRTensor) and x.is_value_missing()), \
                     f'Output {i} of node {node} contains missing value: {ir_node.output(i)}'
 
-        if isinstance(ir_node, IRPyFunc) and len(ir_node.outputs()) == 1:
-            self._track_dict_update(node, ir_node)
-
         # per-op value tracking via its annotation
         # TODO:
         # This may be not accurate because many ops in function.py are not properly annotated their value deps
@@ -507,31 +496,6 @@ class FxModuleParser:
             return []
         else:
             return [ir_node]
-
-    def _mark_dict_source(self, source):
-        """Keep the lookup path intact instead of rebuilding a mapping from its example keys."""
-        while isinstance(source, torch.fx.Node) and source not in self._dict_sources:
-            self._dict_sources.add(source)
-            if not source.args or source.target not in (operator.getitem, 'get', dict, 'copy', nnscaler.runtime.function.setitem):
-                break
-            source = source.args[0]
-
-    def _track_dict_update(self, node: torch.fx.Node, op: IRPyFunc):
-        """Keep runtime mappings whole and reject tensor reads that would lose backward edges."""
-        if node.target is nnscaler.runtime.function.dict_update:
-            self._updated_dicts.add(node)
-            return
-
-        output = op.output(0)
-        if node.args and isinstance(node.args[0], torch.fx.Node) and node.args[0] in self._updated_dicts:
-            if node.target in (dict, 'copy', nnscaler.runtime.function.setitem):
-                self._updated_dicts.add(node)
-            elif any_ir_object_satisfy(output, lambda item: isinstance(item, IRTensor) and item.requires_grad):
-                raise ValueError('Dynamic dict.update cannot preserve gradients for a tensor lookup. '
-                                 'Use a local dictionary with static update keys instead.')
-
-        if isinstance(output, dict) and (node in self._dict_sources or node in self._updated_dicts):
-            op.set_output(0, IRObject(name=node.name, value=IR.try_unwrap(output), is_constant=False))
 
     def _parse_prim_get_attr_node(self, node: torch.fx.Node) -> List[IRFwOperation]:
         """

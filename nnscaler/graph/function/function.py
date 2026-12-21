@@ -5276,31 +5276,6 @@ def Item(input, signature = None):
     )
 
 
-def DictUpdate(mapping, items, signature=None):
-    # Like SetItem, a local dictionary and statically known keys can be
-    # updated in SSA form. Keep tensor aliases visible to pipeline backward.
-    result = dict(mapping.value if isinstance(mapping, IRObject) else mapping)
-    entries = items.value if isinstance(items, IRObject) else items
-    static_keys = not isinstance(items, IRObject)
-    if hasattr(entries, 'keys'):
-        result.update(entries)
-    else:
-        for pair in entries:
-            if isinstance(pair, IRObject):
-                static_keys = static_keys and pair.is_constant
-                pair = pair.value
-            key, value = pair
-            static_keys = static_keys and not _dynamic_arg_objects(key)
-            result[_unwrap_value(key)] = value
-    if not isinstance(mapping, IRObject) and static_keys:
-        return result
-
-    # A runtime source may overwrite *any* key, including one absent from the
-    # example. Unwrap the old per-entry tracks so reads depend on this update.
-    out = _derived_object('dict_update', _unwrap_value(result), (mapping, items))
-    return IRPyFunc('nnscaler.runtime.function.dict_update', [mapping, items], [out])
-
-
 def DictKeys(o: Union[Dict, IRObject], signature=None):
     signature = 'nnscaler.runtime.function.dict_keys'
 

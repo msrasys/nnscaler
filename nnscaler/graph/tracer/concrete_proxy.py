@@ -301,17 +301,11 @@ class ConcreteAttrProxy(ConcreteProxy):
 
     def __call__(self, *args, **kwargs):
         if self.attr == 'update' and orig_func.type(self.root.value) is orig_func.dict:
-            # Keep each write in FX/SSA while preserving the original None return.
-            # A positional mapping or iterable can have different runtime keys.
-            if len(args) > 1:
-                raise TypeError(f'update expected at most 1 argument, got {len(args)}')
-            if args:
-                from nnscaler.runtime.function import dict_update
-                items = args[0]
-                if orig_func.type(items) is orig_func.dict:
-                    items = orig_func.tuple(items.items())
-                self.tracer.create_proxy('call_function', dict_update, (self.root, items), {})
-            for key, value in kwargs.items():
+            if args and orig_func.isinstance(args[0], ConcreteProxy):
+                raise ValueError('dict.update requires statically known keys; use a literal mapping or keyword arguments')
+            for key, value in orig_func.dict(*args, **kwargs).items():
+                if pytree_utils.tree_any(lambda part: orig_func.isinstance(part, ConcreteProxy), key):
+                    raise ValueError('dict.update requires statically known keys')
                 self.root[key] = value
             return None
         return self.tracer.create_proxy('call_method', self.attr, (self.root,) + args, kwargs)

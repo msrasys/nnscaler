@@ -1,4 +1,4 @@
-"""Dynamic dictionary updates must survive FX DCE and IR constant folding."""
+"""Trace static dictionary writes without freezing their values or hiding tensor edges."""
 
 import copy
 
@@ -12,34 +12,50 @@ from ..launch_torchrun import launch_torchrun
 from ..utils import replace_all_device_with, new_empty, raises_with_cause
 
 
-class UpdatedKwargs(torch.nn.Module):
+class AttentionKwargs(torch.nn.Module):
     def forward(self, sample):
-        kwargs = dict(scale=2, bias=0)
-        before = sample['x'] * kwargs['scale']
-        result = kwargs.update(sample['settings'], bias=sample['bias'])
+        options = dict(causal=True, max_seqlen_q=sample['default'])
+        before = options['max_seqlen_q']
+        result = options.update(max_seqlen_q=sample['query'], max_seqlen_k=sample['key'])
         assert result is None
-        return before + sample['x'] * kwargs['scale'] + kwargs['bias']
-
-
-class KeywordUpdate(torch.nn.Module):
-    def forward(self, sample):
-        kwargs = dict(causal=True)
-        kwargs.update(max_seqlen_q=sample['limit'])
-        return sample['x'] + kwargs['max_seqlen_q']
+        return sample['tokens'] * before + options['max_seqlen_q'] - options['max_seqlen_k']
 
 
 @replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('model_type', [UpdatedKwargs, KeywordUpdate])
-def test_generated_dict_updates_follow_runtime_values(tmp_path, model_type):
-    model = model_type()
-    def sample(scale, bias, limit):
-        return dict(x=torch.ones(2, 4), settings=dict(scale=scale, bias=99), bias=bias, limit=limit)
-    parallelize(model, {'sample': sample(3, 5, 8)}, 'dp', ComputeConfig(1, 1, constant_folding=True),
+def test_update_preserves_runtime_values(tmp_path):
+    model = AttentionKwargs()
+    example = dict(tokens=torch.ones(2, 4), default=2, query=8, key=4)
+    parallelize(model, {'sample': example}, 'dp', ComputeConfig(1, 1, constant_folding=True),
                 gen_savedir=tmp_path, load_module=False)
-    cls = _load_parallel_module_class(model_type, gen_savedir=tmp_path, rank=0)
+    cls = _load_parallel_module_class(AttentionKwargs, gen_savedir=tmp_path, rank=0)
     generated = new_empty(cls, device='cpu', init_params=True)
-    for data in [sample(7, 11, 16), sample(13, 17, 32)]:
-        torch.testing.assert_close(generated(data), model(data))
+    sample = dict(tokens=torch.ones(2, 4), default=3, query=16, key=7)
+    torch.testing.assert_close(generated(sample), model(sample))
+
+
+class RuntimeUpdate(torch.nn.Module):
+    def __init__(self, source_kind):
+        super().__init__()
+        self.source_kind = source_kind
+
+    def forward(self, sample):
+        table = dict(value=sample['tokens'], scale=2)
+        if self.source_kind == 'mapping':
+            table.update(sample['source'])
+        elif self.source_kind == 'key':
+            table.update({sample['name']: 7})
+        else:
+            table.update([(('prefix', sample['name']), 7)])
+        return table['value'] * table['scale']
+
+
+@replace_all_device_with('cpu', force=True)
+@pytest.mark.parametrize('source_kind', ['mapping', 'key', 'tuple_key'])
+def test_reject_runtime_update_keys(tmp_path, source_kind):
+    sample = dict(tokens=torch.ones(2, 4), source={'other': 3}, name='scale')
+    with raises_with_cause(ValueError, match=r'dict\.update requires statically known keys'):
+        parallelize(RuntimeUpdate(source_kind), {'sample': sample}, 'dp', ComputeConfig(1, 1),
+                    gen_savedir=tmp_path, load_module=False)
 
 
 class TensorUpdate(torch.nn.Module):
@@ -51,16 +67,14 @@ class TensorUpdate(torch.nn.Module):
         return before + x * data['scale'] + data['bias']
 
 
-class DynamicLookup(torch.nn.Module):
-    def forward(self, x, options, key):
-        return x * options['scales'][key]
-
-
 @replace_all_device_with('cpu', force=True)
 def test_updates_change_tensor_gradients_and_preserve_aliases(tmp_path):
     model = TensorUpdate()
-    def inputs(a, b, c):
-        return {k: torch.full((2, 4), v, requires_grad=True) for k, v in zip(('x', 'scale', 'bias'), (a,b,c))}
+
+    def inputs(*values):
+        return {name: torch.full((2, 4), value, requires_grad=True)
+                for name, value in zip(('x', 'scale', 'bias'), values)}
+
     parallelize(model, inputs(2., 3., 5.), 'dp', ComputeConfig(1, 1, constant_folding=True),
                 gen_savedir=tmp_path, load_module=False)
     generated = new_empty(_load_parallel_module_class(TensorUpdate, gen_savedir=tmp_path, rank=0),
@@ -72,106 +86,6 @@ def test_updates_change_tensor_gradients_and_preserve_aliases(tmp_path):
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual.sum(), tuple(args.values())),
                                torch.autograd.grad(expected.sum(), tuple(reference.values())))
-
-
-@replace_all_device_with('cpu', force=True)
-def test_nested_container_and_key_both_remain_dynamic(tmp_path):
-    model = DynamicLookup()
-    example = dict(x=torch.ones(2, 4), options={'scales': {'a': 3., 'b': 5.}}, key='a')
-    parallelize(model, example, 'dp', ComputeConfig(1, 1, constant_folding=True),
-                gen_savedir=tmp_path, load_module=False)
-    generated = new_empty(_load_parallel_module_class(DynamicLookup, gen_savedir=tmp_path, rank=0),
-                          device='cpu', init_params=True)
-    values = dict(x=torch.ones(2, 4), options={'scales': {'a': 7., 'b': 11.}}, key='b')
-    torch.testing.assert_close(generated(**values), model(**values))
-
-
-class PositionalUpdate(torch.nn.Module):
-    def forward(self, x, source, key):
-        table = dict(a=x)
-        table.update(source)
-        return x * table[key]
-
-
-@replace_all_device_with('cpu', force=True)
-def test_positional_update_reads_all_runtime_keys(tmp_path):
-    model = PositionalUpdate()
-    parallelize(model, dict(x=torch.ones(2, 4), source={'a': 3.}, key='a'), 'dp',
-                ComputeConfig(1, 1, constant_folding=True), gen_savedir=tmp_path, load_module=False)
-    generated = new_empty(_load_parallel_module_class(PositionalUpdate, gen_savedir=tmp_path, rank=0),
-                          device='cpu', init_params=True)
-    inputs = dict(x=torch.ones(2, 4), source={'a': 7., 'b': 11.}, key='b')
-    torch.testing.assert_close(generated(**inputs), model(**inputs))
-
-
-class NestedSource(torch.nn.Module):
-    def forward(self, sample):
-        table = dict(x=sample['x'], scale=2)
-        table.update(sample['source'])
-        return sample['x'] * table['scale']
-
-
-class CopiedUpdate(torch.nn.Module):
-    def forward(self, sample):
-        table = dict(x=sample['x'], scale=2)
-        table.update(sample['nested']['source'], bias=1)
-        return sample['x'] * dict(table).get('scale')
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('model_type', [NestedSource, CopiedUpdate])
-def test_tensor_bearing_source_keeps_runtime_keys(tmp_path, model_type):
-    def sample(**extra):
-        source = dict(tensor=torch.ones(2, 4), other=3, **extra)
-        if model_type is CopiedUpdate:
-            return dict(x=torch.ones(2, 4), nested=dict(source=source))
-        return dict(x=torch.ones(2, 4), source=source)
-
-    model = model_type()
-    parallelize(model, {'sample': sample()}, 'dp', ComputeConfig(1, 1, constant_folding=True),
-                gen_savedir=tmp_path, load_module=False)
-    generated = new_empty(_load_parallel_module_class(model_type, gen_savedir=tmp_path, rank=0),
-                          device='cpu', init_params=True)
-    for data in (sample(scale=7), sample()):
-        torch.testing.assert_close(generated(data), model(data))
-
-
-class OverrideDefault(torch.nn.Module):
-    def forward(self, x, source):
-        d = dict(x=x, scale=2)
-        d.update(source)
-        return x * d['scale']
-
-
-@replace_all_device_with('cpu', force=True)
-def test_dynamic_update_can_override_unseen_key(tmp_path):
-    model = OverrideDefault()
-    x = torch.ones(2, 4)
-    parallelize(model, dict(x=x, source={'other': 3}), 'dp',
-                ComputeConfig(1, 1, constant_folding=True), gen_savedir=tmp_path, load_module=False)
-    generated = new_empty(_load_parallel_module_class(OverrideDefault, gen_savedir=tmp_path, rank=0),
-                          device='cpu', init_params=True)
-    for source in ({'other': 3, 'scale': 7}, {'other': 11}):
-        torch.testing.assert_close(generated(x, source), model(x, source))
-
-
-class RuntimeKeyUpdate(torch.nn.Module):
-    def forward(self, value, name):
-        table = dict(x=value, a=2)
-        table.update({name: 7})
-        return value * table['a']
-
-
-@replace_all_device_with('cpu', force=True)
-def test_update_mapping_key_remains_dynamic(tmp_path):
-    model = RuntimeKeyUpdate()
-    value = torch.ones(2, 4)
-    parallelize(model, dict(value=value, name='a'), 'dp', ComputeConfig(1, 1, constant_folding=True),
-                gen_savedir=tmp_path, load_module=False)
-    generated = new_empty(_load_parallel_module_class(RuntimeKeyUpdate, gen_savedir=tmp_path, rank=0),
-                          device='cpu', init_params=True)
-    for name in ('a', 'b'):
-        torch.testing.assert_close(generated(value, name), model(value, name))
 
 
 class PipelineUpdate(torch.nn.Module):
@@ -188,25 +102,6 @@ class PipelineUpdate(torch.nn.Module):
         return self.output(y).sum()
 
 
-class RuntimePipelineUpdate(PipelineUpdate):
-    def __init__(self, lookup):
-        super().__init__()
-        self.lookup = lookup
-
-    def forward(self, sample):
-        table = dict(a=self.scale(sample['x']))
-        if self.lookup == 'keyword':
-            table.update(sample['source'], b=0)
-        else:
-            table.update(sample['source'])
-        if self.lookup == 'copy':
-            table = dict(table)
-        elif self.lookup == 'method_copy':
-            table = table.copy()
-        value = table.get('a') if self.lookup == 'get' else table['a']
-        return self.output(value).sum()
-
-
 def pipeline_update_policy(graph, cfg):
     from nnscaler.policies import OpPlan, get_pas_ops
 
@@ -221,15 +116,6 @@ def pipeline_update_policy(graph, cfg):
 def pipeline_update_config():
     return ComputeConfig(2, 2, use_end2end=True, constant_folding=True,
                          pas_config={'pipeline_nmicros': 2, 'pipeline_scheduler': '1f1b'})
-
-
-@replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('lookup', ['getitem', 'get', 'copy', 'method_copy', 'keyword'])
-def test_pipeline_rejects_dynamic_update_hiding_activation(tmp_path, lookup):
-    sample = dict(x=torch.ones(2, 4), source={'other': 3})
-    with raises_with_cause(ValueError, match=r'Dynamic dict\.update cannot preserve gradients'):
-        parallelize(RuntimePipelineUpdate(lookup), {'sample': sample}, pipeline_update_policy,
-                    pipeline_update_config(), gen_savedir=tmp_path, load_module=False)
 
 
 @replace_all_device_with('cpu', force=True)

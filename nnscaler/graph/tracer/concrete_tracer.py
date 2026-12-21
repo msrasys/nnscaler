@@ -1029,8 +1029,6 @@ def concrete_trace(root : Union[torch.nn.Module, Callable[..., Any]],
     Returns:
         fx.GraphModule: a Module created from the recorded operations from ``root``.
     """
-    from nnscaler.runtime.function import dict_update
-
     dce_ignored_function = dce_ignored_function if isinstance(dce_ignored_function, set) else set()
     assert all(callable(ignore_func) for ignore_func in dce_ignored_function)
 
@@ -1078,8 +1076,7 @@ def concrete_trace(root : Union[torch.nn.Module, Callable[..., Any]],
             # there may be more than listed here
             default_extra_side_effectful_functions = {
                 builtins.next,
-                *side_effectful_inplace_ops,
-                dict_update
+                *side_effectful_inplace_ops
             }
             extra_side_effectful_functions = default_extra_side_effectful_functions | dce_ignored_function
             with ExtraSEFPatcher(extra_side_effectful_functions):
