@@ -42,7 +42,9 @@ from .frame_utils import get_frame_record
 from .function_patcher import FunctionPatcher
 from .metadata import EmptyResult, extract_metadata
 from .operator_patcher import OperatorPatcherContext
-from .torch_fx_patcher import TorchFXPatcher, ExtraSEFPatcher, side_effectful_inplace_ops
+from .torch_fx_patcher import (
+    TorchFXPatcher, ExtraSEFPatcher, side_effectful_inplace_ops, side_effectful_inplace_methods,
+)
 from .trace_strategy import create_trace_strategy
 
 # pyright: reportGeneralTypeIssues=false
@@ -291,8 +293,14 @@ class ConcreteTracer(TracerBase):
                     kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
                 )
 
-            # because setitem is an inplace operation and will not return the obj, so here is a workaound to record node result
-            node_result = args_run[0] if kind == "call_function" and target == orig_func.setitem else value_unwrapped
+            # setitem and inplace container methods (e.g. `dict.update`) return None instead of the modified object,
+            # so record the modified object as node result,
+            # which gives the node the receiver's metadata and the parser the value after the write.
+            returns_receiver = (kind == "call_function" and target == orig_func.setitem) or (
+                kind == "call_method" and bool(args_run)
+                and (orig_func.type(args_run[0]), target) in side_effectful_inplace_methods
+            )
+            node_result = args_run[0] if returns_receiver else value_unwrapped
             # here update the origin args/kwargs to prevent inplace operator to the input
             args = update_tree_proxy_value(args, args_run)
             kwargs = update_tree_proxy_value(kwargs, kwargs_run)
@@ -397,6 +405,10 @@ class ConcreteTracer(TracerBase):
             # here we directly flat all values as a list,
             # for the create_arg do not support (dict_keys_type, dict_values_type, dict_items_type)
             a = list(a)
+
+        # FX's create_arg only maps dict values, so a traced key would leak into the graph as a raw ConcreteProxy.
+        if orig_func.isinstance(a, orig_func.dict) and any(orig_func.isinstance(k, ep.ConcreteProxy) for k in a.keys()):
+            raise ValueError('dict requires statically known keys, but got a traced key')
 
         return super().create_arg(a)
 

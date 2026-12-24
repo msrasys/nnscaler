@@ -204,11 +204,13 @@ class SignFx2Op:
         'builtins.getattr': function.GetAttr,
         'builtins.tuple': function.MakeTuple,
         'builtins.list': function.MakeList,
+        'builtins.dict': function.MakeDict,
         'builtins.slice': function.MakeSlice,
         'builtins.len': function.Len,
         'builtins.dict.keys': function.DictKeys,
         'builtins.dict.values': function.DictValues,
         'builtins.dict.items': function.DictItems,
+        'builtins.dict.update': function.DictUpdate,
 
         # # torch nn functional
         '_operator.matmul': function.Matmul,
