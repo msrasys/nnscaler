@@ -16,6 +16,10 @@ from typing import Tuple, Optional
 def _instructions(code):
     # Code objects are immutable, including when a function is replaced or
     # patched. Bound the cache because tracing can generate many functions.
+    # Keys compare by content, so code re-compiled by operator patching still hits,
+    # within one trace and across traces.
+    # Content equality ignores co_filename (and co_lnotab before 3.10);
+    # callers only use opcode/opname/offset, which are the same for content-equal code.
     return tuple(dis.get_instructions(code))
 
 
@@ -106,8 +110,13 @@ def get_frame_record() -> Optional[FrameRecord]:
             filename = frame.f_code.co_filename
             if not any(p in filename for p in ignore_dirs):
                 lineno = frame.f_lineno
-                linecache.checkcache(filename)
-                line = linecache.getline(filename, lineno, frame.f_globals).strip()
+                # f_lineno is None on instructions without a line number (Python 3.11+),
+                # and linecache.getline would raise TypeError on it.
+                if lineno is None:
+                    line = None
+                else:
+                    linecache.checkcache(filename)
+                    line = linecache.getline(filename, lineno, frame.f_globals).strip()
                 return FrameRecord(filename, lineno, line, frame.f_code.co_name)
             frame = frame.f_back
         return None
