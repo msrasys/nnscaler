@@ -196,11 +196,19 @@ class CopyNested(torch.nn.Module):
         return sample['x'] * copied['m'] + copied['t'].sum() + copied['plan']
 
 
+class CopyInputWithKeywords(torch.nn.Module):
+    def forward(self, x, ctx):
+        # Keywords sharing names with IRPyFunc parameters are still dict entries.
+        copied = dict(ctx, signature=2, inputs=3, constant_foldable=4)
+        return x * copied['m'] + copied['signature'] + copied['inputs'] + copied['constant_foldable']
+
+
 @replace_all_device_with('cpu', force=True)
 @pytest.mark.parametrize('model_type, make_inputs', [
     (InputUpdate, lambda v: dict(x=torch.ones(2), ctx={'m': v})),
     (CopyInput, lambda v: dict(x=torch.ones(2), ctx={'m': v, 't': torch.full((2,), v)})),
     (CopyNested, lambda v: dict(sample=dict(x=torch.ones(2), ctx={'m': v, 't': torch.full((2,), v)}, plan=v))),
+    (CopyInputWithKeywords, lambda v: dict(x=torch.ones(2), ctx={'m': v})),
 ])
 def test_dict_copies_and_input_updates_follow_runtime_values(tmp_path, model_type, make_inputs):
     parallelize(model_type(), make_inputs(3.), 'dp', ComputeConfig(1, 1, constant_folding=True),

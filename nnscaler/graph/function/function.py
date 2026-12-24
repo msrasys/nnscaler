@@ -4554,7 +4554,11 @@ def MakeDict(*args, **kwargs):
             output = IRObject.missing
         else:
             output = _derived_object('dict', _unwrap_value(value), (args[0], kwargs))
-        return IRPyFunc('builtins.dict', inputs=list(args), outputs=[output], **kwargs)
+        op = IRPyFunc('builtins.dict', inputs=list(args), outputs=[output])
+        # Add keywords after construction, so names like `signature` or `inputs` stay dict entries
+        # instead of binding to IRPyFunc's own parameters.
+        op.kwargs.update(kwargs)
+        return op
     return _static_dict_entries('dict', args, kwargs)
 
 
