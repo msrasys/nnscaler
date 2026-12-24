@@ -1,6 +1,7 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+import inspect
 from typing import Callable, Tuple, Union
 from functools import partial
 
@@ -19,7 +20,11 @@ class SignFx2Op:
             return CustomizedOps.map(signature)
         if signature in SignFx2Op.kOpMap:
             function = SignFx2Op.kOpMap[signature]
-            return partial(function, signature=signature)
+            # Only bind `signature` for functions that take it,
+            # so ops like `dict(...)` can keep every user keyword (including `signature`) as data.
+            if 'signature' in inspect.signature(function).parameters:
+                return partial(function, signature=signature)
+            return function
         raise KeyError(f"{signature} is not supported yet")
 
     @staticmethod

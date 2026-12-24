@@ -4541,9 +4541,10 @@ def _static_dict_entries(op_name: str, args: Tuple[Any, ...], kwargs: Dict[str, 
     return entries
 
 
-def MakeDict(*args, signature=None, **kwargs):
+def MakeDict(*args, **kwargs):
     """
     builtins.dict
+    There is no `signature` parameter, so every keyword (e.g. `dict(signature=...)`) is a dict entry.
     1. An opaque IRObject mapping (e.g. `dict(ctx)` for a module input) is copied at runtime as an IRPyFunc, like `MakeList`.
     2. Otherwise the entries have compile-time keys (see `_static_dict_entries`), so return a plain dict.
     """
@@ -4553,7 +4554,7 @@ def MakeDict(*args, signature=None, **kwargs):
             output = IRObject.missing
         else:
             output = _derived_object('dict', _unwrap_value(value), (args[0], kwargs))
-        return IRPyFunc(signature, inputs=list(args), outputs=[output], **kwargs)
+        return IRPyFunc('builtins.dict', inputs=list(args), outputs=[output], **kwargs)
     return _static_dict_entries('dict', args, kwargs)
 
 
@@ -5321,9 +5322,11 @@ def Item(input, signature = None):
     )
 
 
-def DictUpdate(mapping: Union[Dict, IRObject], *args, signature=None, **kwargs):
+def DictUpdate(mapping: Union[Dict, IRObject], /, *args, **kwargs):
     """
     builtins.dict.update, with compile-time keys (see `_static_dict_entries`).
+    The receiver is positional-only and there is no `signature` parameter,
+    so every keyword (e.g. `d.update(mapping=..., signature=...)`) is a dict entry.
     1. A plain dict (e.g. one built in `forward`) returns the updated copy, so later lookups fold to the written values.
     2. An IRObject dict (e.g. a module input) is updated at runtime as an IRPyFunc, like `SetItem`,
        so the caller still observes the write.
@@ -5332,13 +5335,12 @@ def DictUpdate(mapping: Union[Dict, IRObject], *args, signature=None, **kwargs):
     if not isinstance(mapping, IRObject):
         return {**mapping, **entries}
 
-    signature = 'nnscaler.runtime.function.dict_update'
     value = {**mapping.value, **entries}
     if IR.contains_object(value, lambda o: isinstance(o, IRTensor)):
         output = IRObject.missing
     else:
         output = _derived_object('dict', _unwrap_value(value), (mapping, entries))
-    return IRPyFunc(signature, [mapping, entries], [output])
+    return IRPyFunc('nnscaler.runtime.function.dict_update', [mapping, entries], [output])
 
 
 def DictKeys(o: Union[Dict, IRObject], signature=None):

@@ -21,6 +21,27 @@ class AttentionKwargs(torch.nn.Module):
         return sample['tokens'] * before + options['max_seqlen_q'] - options['max_seqlen_k']
 
 
+class KeywordEntries(torch.nn.Module):
+    def forward(self, sample):
+        # Keywords sharing names with lowering parameters are still plain dict entries.
+        options = dict(signature=sample['default'])
+        result = options.update(mapping=sample['query'])
+        return sample['tokens'] * options['signature'] + options['mapping'], result
+
+
+@replace_all_device_with('cpu', force=True)
+def test_update_keyword_entries_and_none_result(tmp_path):
+    example = dict(tokens=torch.ones(2, 4), default=2, query=8)
+    parallelize(KeywordEntries(), {'sample': example}, 'dp', ComputeConfig(1, 1, constant_folding=True),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(KeywordEntries, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    sample = dict(tokens=torch.ones(2, 4), default=3, query=16)
+    actual, result = generated(sample)
+    torch.testing.assert_close(actual, KeywordEntries()(sample)[0])
+    assert result is None
+
+
 @replace_all_device_with('cpu', force=True)
 def test_update_preserves_runtime_values(tmp_path):
     model = AttentionKwargs()
@@ -44,13 +65,15 @@ class RuntimeUpdate(torch.nn.Module):
             table.update(sample['source'])
         elif self.source_kind == 'key':
             table.update({sample['name']: 7})
+        elif self.source_kind == 'tuple_key':
+            table.update({('prefix', sample['name']): 7})
         else:
             table.update([(sample['name'], 7)])
         return table['value'] * table['scale']
 
 
 @replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('source_kind', ['mapping', 'key', 'pair_key'])
+@pytest.mark.parametrize('source_kind', ['mapping', 'key', 'tuple_key', 'pair_key'])
 def test_reject_runtime_update_keys(tmp_path, source_kind):
     sample = dict(tokens=torch.ones(2, 4), source={'other': 3}, name='scale')
     with raises_with_cause(ValueError, match=r'requires statically known keys'):

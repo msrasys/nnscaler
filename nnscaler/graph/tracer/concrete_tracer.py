@@ -316,8 +316,11 @@ class ConcreteTracer(TracerBase):
             with wrap_utils.do_temp_call_origin():
                 node.meta['frame_record'] = get_frame_record()
 
-        proxy = self.proxy(value_unwrapped, node)
-        return proxy
+        # For inplace ops returning None (setitem, dict.update), the node stands for the modified receiver,
+        # because the parser's SSA rewrite routes later reads of the receiver to it.
+        # Return the real `None` rather than a proxy bound to the node;
+        # otherwise code using the result (e.g. `return d.update(...)`) would get the modified receiver.
+        return value_unwrapped if returns_receiver else self.proxy(value_unwrapped, node)
 
     @compatibility(is_backward_compatible=True)
     def create_arg(self, a: Any) -> Union[Node, Any]:
@@ -406,8 +409,11 @@ class ConcreteTracer(TracerBase):
             # for the create_arg do not support (dict_keys_type, dict_values_type, dict_items_type)
             a = list(a)
 
-        # FX's create_arg only maps dict values, so a traced key would leak into the graph as a raw ConcreteProxy.
-        if orig_func.isinstance(a, orig_func.dict) and any(orig_func.isinstance(k, ep.ConcreteProxy) for k in a.keys()):
+        # Dictionary keys are compile-time constants in the graph,
+        # so reject traced values anywhere inside a key (e.g. `{('prefix', proxy): v}`) with one consistent error.
+        if orig_func.isinstance(a, orig_func.dict) and any(
+            pytree_utils.tree_any(lambda part: orig_func.isinstance(part, ep.ConcreteProxy), k) for k in a.keys()
+        ):
             raise ValueError('dict requires statically known keys, but got a traced key')
 
         return super().create_arg(a)
