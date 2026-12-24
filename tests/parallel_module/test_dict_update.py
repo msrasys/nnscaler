@@ -21,6 +21,27 @@ class AttentionKwargs(torch.nn.Module):
         return sample['tokens'] * before + options['max_seqlen_q'] - options['max_seqlen_k']
 
 
+class KeywordEntries(torch.nn.Module):
+    def forward(self, sample):
+        # Keywords sharing names with lowering parameters are still plain dict entries.
+        options = dict(signature=sample['default'])
+        result = options.update(mapping=sample['query'])
+        return sample['tokens'] * options['signature'] + options['mapping'], result
+
+
+@replace_all_device_with('cpu', force=True)
+def test_update_keyword_entries_and_none_result(tmp_path):
+    example = dict(tokens=torch.ones(2, 4), default=2, query=8)
+    parallelize(KeywordEntries(), {'sample': example}, 'dp', ComputeConfig(1, 1, constant_folding=True),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(KeywordEntries, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    sample = dict(tokens=torch.ones(2, 4), default=3, query=16)
+    actual, result = generated(sample)
+    torch.testing.assert_close(actual, KeywordEntries()(sample)[0])
+    assert result is None
+
+
 @replace_all_device_with('cpu', force=True)
 def test_update_preserves_runtime_values(tmp_path):
     model = AttentionKwargs()
@@ -44,16 +65,18 @@ class RuntimeUpdate(torch.nn.Module):
             table.update(sample['source'])
         elif self.source_kind == 'key':
             table.update({sample['name']: 7})
+        elif self.source_kind == 'tuple_key':
+            table.update({('prefix', sample['name']): 7})
         else:
-            table.update([(('prefix', sample['name']), 7)])
+            table.update([(sample['name'], 7)])
         return table['value'] * table['scale']
 
 
 @replace_all_device_with('cpu', force=True)
-@pytest.mark.parametrize('source_kind', ['mapping', 'key', 'tuple_key'])
+@pytest.mark.parametrize('source_kind', ['mapping', 'key', 'tuple_key', 'pair_key'])
 def test_reject_runtime_update_keys(tmp_path, source_kind):
     sample = dict(tokens=torch.ones(2, 4), source={'other': 3}, name='scale')
-    with raises_with_cause(ValueError, match=r'dict\.update requires statically known keys'):
+    with raises_with_cause(ValueError, match=r'requires statically known keys'):
         parallelize(RuntimeUpdate(source_kind), {'sample': sample}, 'dp', ComputeConfig(1, 1),
                     gen_savedir=tmp_path, load_module=False)
 
@@ -151,3 +174,48 @@ def _pipeline_update_worker(tmp_path):
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason='requires 2 GPUs')
 def test_pipeline_update_gradients_match_eager(tmp_path):
     launch_torchrun(2, _pipeline_update_worker, tmp_path)
+
+
+class InputUpdate(torch.nn.Module):
+    def forward(self, x, ctx):
+        ctx.update(scale=ctx['m'] + 1)
+        return x * ctx['scale']
+
+
+class CopyInput(torch.nn.Module):
+    def forward(self, x, ctx):
+        copied = dict(ctx)
+        copied['plan'] = 1
+        return x * copied['m'] + copied['t'].sum() + copied['plan']
+
+
+class CopyNested(torch.nn.Module):
+    def forward(self, sample):
+        copied = dict(sample['ctx'])
+        copied['plan'] = sample['plan']
+        return sample['x'] * copied['m'] + copied['t'].sum() + copied['plan']
+
+
+class CopyInputWithKeywords(torch.nn.Module):
+    def forward(self, x, ctx):
+        # Keywords sharing names with IRPyFunc parameters are still dict entries.
+        copied = dict(ctx, signature=2, inputs=3, constant_foldable=4)
+        return x * copied['m'] + copied['signature'] + copied['inputs'] + copied['constant_foldable']
+
+
+@replace_all_device_with('cpu', force=True)
+@pytest.mark.parametrize('model_type, make_inputs', [
+    (InputUpdate, lambda v: dict(x=torch.ones(2), ctx={'m': v})),
+    (CopyInput, lambda v: dict(x=torch.ones(2), ctx={'m': v, 't': torch.full((2,), v)})),
+    (CopyNested, lambda v: dict(sample=dict(x=torch.ones(2), ctx={'m': v, 't': torch.full((2,), v)}, plan=v))),
+    (CopyInputWithKeywords, lambda v: dict(x=torch.ones(2), ctx={'m': v})),
+])
+def test_dict_copies_and_input_updates_follow_runtime_values(tmp_path, model_type, make_inputs):
+    parallelize(model_type(), make_inputs(3.), 'dp', ComputeConfig(1, 1, constant_folding=True),
+                gen_savedir=tmp_path, load_module=False)
+    generated = new_empty(_load_parallel_module_class(model_type, gen_savedir=tmp_path, rank=0),
+                          device='cpu', init_params=True)
+    actual_inputs, expected_inputs = make_inputs(7.), make_inputs(7.)
+    torch.testing.assert_close(generated(**actual_inputs), model_type()(**expected_inputs))
+    # An update of an input dict must stay visible to the caller.
+    torch.testing.assert_close(actual_inputs, expected_inputs)
