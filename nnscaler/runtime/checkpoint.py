@@ -13,12 +13,208 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Protocol, Tupl
 import torch
 
 from nnscaler.utils import first, first_or, get_member_by_name
-from nnscaler.runtime.module import AttrMeta, ExtraState, ParallelModule, Zero3AttrMeta
+from nnscaler.runtime.module import (
+    AttrMeta, ExtraState, ParallelModule, Zero3AttrMeta, _check_optimizer_state, _OptimizerBuckets,
+)
 
 if TYPE_CHECKING:
     from nnscaler.parallel import ParallelOptimizer
 
 logger = logging.getLogger(__name__)
+
+
+# Keep this optional rank-local identity metadata outside OptimizerExtraState so
+# readers of the earlier dataclass can still deserialize the checkpoint.
+_OPTIMIZER_NON_PARALLEL_NAMES_KEY = '_nnscaler_non_parallel_param_names'
+_OPTIMIZER_PARALLEL_SLOTS_KEY = '_nnscaler_parallel_optimizer_slots'
+_MERGED_NON_PARALLEL_LOCS_KEY = '_nnscaler_non_parallel_param_locs'
+_MERGED_HYBRID_ROUTES_KEY = '_nnscaler_hybrid_param_routes'
+
+
+def _save_optimizer_slots(optimizer, state):
+    if optimizer._non_parallel_param_names:
+        state[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(optimizer._non_parallel_param_names)
+    if optimizer._parallel_slots:
+        state[_OPTIMIZER_PARALLEL_SLOTS_KEY] = copy.deepcopy(optimizer._parallel_slots)
+
+
+def _preserve_optimizer_slots(state_dict_fn, optimizer):
+    state = state_dict_fn()
+    _save_optimizer_slots(optimizer, state)
+    return state
+
+
+def _save_merged_optimizer_layout(merged, locations, sources, layouts, extras, ordinary_keys):
+    names = sources[0].get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+    if layouts[0].non_parallel_extra_state is not None:
+        # ZeRO stores its original order separately from its flattened slots.
+        original = layouts[0].non_parallel_extra_state.origin_param_names
+        if names is not None and names != original:
+            raise ValueError('Inconsistent non-parallel optimizer parameter names in ZeRO metadata')
+        names = original
+    if names is None and locations and 'children' in merged['param_groups'][0]:
+        names = _legacy_hybrid_names(ordinary_keys, len(locations))
+    if names is not None:
+        if len(names) != len(locations):
+            raise ValueError('Invalid non-parallel optimizer parameter names')
+        merged[_OPTIMIZER_NON_PARALLEL_NAMES_KEY] = list(names)
+        merged[_MERGED_NON_PARALLEL_LOCS_KEY] = list(locations)
+    if 'children' in merged['param_groups'][0]:
+        routes = {}
+        for source, layout in zip(sources, layouts):
+            _collect_hybrid_routes(routes, source, layout, extras, ordinary_keys)
+        merged[_MERGED_HYBRID_ROUTES_KEY] = routes
+
+
+def _align_merged_optimizer_state(optimizer, saved):
+    """Reindex sparse slots before trimming them to the target layout."""
+    if _MERGED_HYBRID_ROUTES_KEY in saved:
+        _check_hybrid_routes(getattr(optimizer, '_param_routes', None), saved[_MERGED_HYBRID_ROUTES_KEY])
+    names = saved.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+    if names is None:
+        # Old merged files have only positional IDs. Preserve their original convention.
+        return saved
+    old = saved.get(_MERGED_NON_PARALLEL_LOCS_KEY, [])
+    new = optimizer._merged_non_parallel_locs
+    target = optimizer._non_parallel_param_names
+    count = len(saved['param_groups'][0]['params'])
+    if (len(names) != len(old) or len(names) != len(target) or set(names) != set(target)
+            or old != sorted(set(old)) or any(i < 0 or i >= count for i in old + new)):
+        raise ValueError('Cannot match non-parallel optimizer parameters to the target model')
+    if names == target and old == new:
+        return saved
+
+    # Parallel layers keep their relative order. Non-parallel slots may move
+    # across a layer, including a layer absent from this rank.
+    by_name = dict(zip(names, old))
+    source_slots = {i: by_name[name] for i, name in zip(new, target)}
+    old_slots = set(old)
+    parallel = (i for i in range(count) if i not in old_slots)
+    states = {}
+    for i in range(count):
+        src = source_slots[i] if i in source_slots else next(parallel)
+        if src in saved['state']:
+            states[i] = saved['state'][src]
+    return dict(saved, state=states)
+
+
+def _check_non_parallel_param_order(optimizer, state_dict):
+    saved = state_dict.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+    if saved is not None and saved != optimizer._non_parallel_param_names:
+        raise ValueError('Cannot load optimizer: non-parallel parameter order changed')
+
+
+def _finalize_optimizer_layout(optimizer, state_dict, total=None):
+    """Set local identities on a newly trimmed shard. Never rewrite an input rank file."""
+    _save_optimizer_slots(optimizer, state_dict)
+    if not getattr(optimizer, 'is_hybrid', False):
+        return
+
+    # The state tensors have already been mapped by name to destination slots.
+    # Keep saved group options (e.g. LR), but the source's local IDs no longer apply.
+    group, = state_dict['param_groups']
+    children = group.get('children', {})
+    target = optimizer._child_param_ids
+    if total is None:
+        total = len(group['params'])
+    if (total != len(optimizer._param_map) or children.keys() != target.keys()
+            or any(len(children[i]) != len(groups) for i, groups in target.items())):
+        raise ValueError('Cannot convert incompatible Hybrid optimizer group layout')
+    for i, groups in target.items():
+        for child, ids in zip(children[i], groups):
+            child['params'] = ids.copy()
+    group['param_map'] = optimizer._param_map.copy()
+    group['reverse_param_map'] = optimizer._reverse_param_map.copy()
+
+
+def _validate_broadcast_layouts(saved, metadata):
+    """Validate every destination stage on the sender before any peer starts receiving."""
+    ordinary = metadata[0][3]
+    for _, layout, target_routes, names_and_positions in metadata:
+        if layout is None:
+            raise ValueError('Optimizer must be provided when loading optimizer state dict.')
+        if names_and_positions != ordinary:
+            raise ValueError('Non-parallel optimizer layout differs across destination ranks')
+        if _MERGED_HYBRID_ROUTES_KEY in saved:
+            _check_hybrid_routes(target_routes, saved[_MERGED_HYBRID_ROUTES_KEY])
+
+
+def _check_hybrid_routes(target_routes, routes):
+    if target_routes is None:
+        raise ValueError('Cannot load Hybrid optimizer layout into another optimizer type')
+    for name, target in target_routes.items():
+        route = routes.get(name)
+        if route is not None and target != route:
+            raise ValueError(f'Hybrid optimizer layout changed for {name}')
+
+
+def _legacy_hybrid_names(ordinary_keys, count):
+    # Old files used model registration order. Buffers or frozen parameters
+    # leave more possible names than slots, so ownership cannot be verified.
+    if len(ordinary_keys) != count:
+        raise ValueError('Cannot verify legacy Hybrid optimizer layout for non-parallel parameters')
+    return list(ordinary_keys)
+
+
+def _collect_hybrid_routes(routes, source, layout, extras, ordinary_keys):
+    """Check logical child/group membership even when rank-local IDs must change."""
+    from nnscaler.parallel import _NON_PARALLEL_MODULE_ATTR_NAME
+
+    group, = source['param_groups']
+    by_slot = {}
+    for child, groups in group.get('children', {}).items():
+        for pg, params in enumerate(groups):
+            for index in params['params']:
+                slot = group.get('reverse_param_map', {}).get((child, index))
+                if (slot is None or slot in by_slot or group.get('param_map', {}).get(slot) != (child, index)):
+                    raise ValueError('Inconsistent Hybrid optimizer layout in source rank checkpoint')
+                by_slot[slot] = (child, pg)
+    if (sorted(by_slot) != group['params'] or len(by_slot) != len(group.get('param_map', {}))
+            or len(by_slot) != len(group.get('reverse_param_map', {}))):
+        raise ValueError('Incomplete Hybrid optimizer layout in source rank checkpoint')
+
+    def check(name, slot):
+        if slot not in by_slot or routes.setdefault(name, by_slot[slot]) != by_slot[slot]:
+            raise ValueError(f'Hybrid optimizer layout changed for {name} on source rank {layout.rank}')
+
+    for prefix, loc in layout.parallel_module_locs.items():
+        if not loc.count:
+            continue
+        slots = source.get(_OPTIMIZER_PARALLEL_SLOTS_KEY, {}).get(prefix)
+        if prefix == _NON_PARALLEL_MODULE_ATTR_NAME:
+            extra = layout.non_parallel_extra_state
+            prefix = ''
+        else:
+            extra = extras[tuple(prefix.split('.')) if prefix else ()][layout.rank]
+        # cube_param_names includes frozen parameters. Only the slots
+        # supplied to the optimizer have a child and group assignment.
+        active = {slot: i for i, slot in enumerate(slots)} if slots is not None else None
+        covered = set()
+        for i, name in enumerate(extra.cube_param_names):
+            local = extra.model_idx2opt_idx[i] if extra.zero else i
+            slot = local if isinstance(local, int) else local[0]
+            if active is not None:
+                if slot not in active:
+                    continue
+                slot = active[slot]
+            if not 0 <= slot < loc.count:
+                raise ValueError(f'Cannot verify Hybrid optimizer layout for {name} on source rank {layout.rank}')
+            covered.add(slot)
+            original = extra.param_area_map[name].orig_name
+            check(f'{prefix}.{original}' if prefix else original, loc.offset + slot)
+        if len(covered) != loc.count:
+            raise ValueError(f'Incomplete Hybrid optimizer layout for {prefix} on source rank {layout.rank}')
+
+    if layout.non_parallel_extra_state is None:
+        parallel = {i for loc in layout.parallel_module_locs.values() for i in range(loc.offset, loc.offset + loc.count)}
+        slots = [i for i in group['params'] if i not in parallel]
+        names = source.get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+        if names is None:
+            names = _legacy_hybrid_names(ordinary_keys, len(slots)) if slots else []
+        if len(names) != len(slots):
+            raise ValueError('Incomplete Hybrid optimizer layout for non-parallel parameters')
+        for name, slot in zip(names, slots):
+            check(name, slot)
 
 
 class _LazyStateDict(Mapping[str, Any]):
@@ -276,6 +472,10 @@ class _ModuleStateReader:
         self.extra_states = extra_states
         self.model_states = model_states
         self.optimizer_states = optimizer_states
+        self._buckets = _OptimizerBuckets(
+            [extra.param_area_map for extra in extra_states], optimizer_states,
+            [extra.zero3_param_metadata for extra in extra_states],
+        )
         # original name -> its local attributes on every rank
         self.entries: Dict[str, List[_Entry]] = defaultdict(list)
         for rank, extra in enumerate(extra_states):
@@ -318,7 +518,9 @@ class _ModuleStateReader:
             data = self.model_states[rank][local_name]
             shard_flat = None
             zero3 = (self.extra_states[rank].zero3_param_metadata or {}).get(local_name)
-            if zero3 is not None and tuple(data.shape) != tuple(meta.sub_shape):
+            if zero3 is not None:
+                if zero3.start >= zero3.end:
+                    continue
                 shard_flat = (int(zero3.start), int(zero3.end))
             shards.setdefault((_track_id(meta.slicers), shard_flat), _Shard(meta.slicers, shard_flat, data))
         if not shards:
@@ -333,45 +535,35 @@ class _ModuleStateReader:
         """Optimizer states holding parts of `name`, one per distinct shard."""
         if self.optimizer_states is None:
             return []
-        sources, seen = [], set()
+        sources, seen, expected = [], set(), set()
         for entry in self.entries[name]:
             rank, index, meta = entry.rank, entry.param_index, entry.meta
-            track = _track_id(meta.slicers)
-            if index is None or rank >= len(self.optimizer_states) or track in seen:
+            if index is None:
                 continue
-            seen.add(track)
+            track = _track_id(meta.slicers)
+            expected.add(track)
+            if rank >= len(self.optimizer_states) or track in seen:
+                continue
             extra = self.extra_states[rank]
             opt_idx = extra.model_idx2opt_idx[index] if extra.zero else index
             if isinstance(opt_idx, int):
                 state = self.optimizer_states[rank]['state'].get(opt_idx)
                 if state:
                     sources.append(_OptimizerSource(meta.slicers, None, state, None))
+                    seen.add(track)
                 continue
-            # The parameter lives in [pstart, pend) of a reducer bucket that is spread over `ranks`.
-            opt_idx, pstart, pend, _ = opt_idx
+            # Only mark a slice as seen after finding actual state. An empty
+            # replica must not hide a later copy in a deduplicated checkpoint.
+            opt_idx, start, end, _ = opt_idx
             ranks, bucket_size = extra.opt_idx2ranks[opt_idx]
-            slice_len, total = pend - pstart, math.prod(meta.sub_shape)
-            for i, r in enumerate(ranks):
-                state = self.optimizer_states[r]['state'].get(opt_idx)
-                if not state:
-                    continue
-                if extra.zero == 1:
-                    # Each rank holds one equal chunk of the whole bucket.
-                    chunk = bucket_size // len(ranks)
-                    lo, hi = max(pstart, i * chunk), min(pend, (i + 1) * chunk)
-                    if lo < hi:
-                        # full_tensor[meta.slicers].view(-1)[lo - pstart:hi - pstart]
-                        #  = state[(lo - i * chunk):(hi - i * chunk)]
-                        sources.append(_OptimizerSource(meta.slicers, (lo - pstart, hi - pstart), state, (lo - i * chunk, hi - i * chunk)))
-                else:
-                    # ZeRO-3: each rank holds the i-th slice of length `slice_len` of the parameter.
-                    lo = i * slice_len
-                    if lo >= total:
-                        break
-                    hi = min(lo + slice_len, total)
-                    # full_tensor[meta.slicers].view(-1)[lo:hi]
-                    #  = state[pstart:pstart + hi - lo]
-                    sources.append(_OptimizerSource(meta.slicers, (lo, hi), state, (pstart, pstart + hi - lo)))
+            for lo, hi, offset, state in self._buckets.pieces(
+                    meta, opt_idx, start, end, ranks, bucket_size, extra.zero):
+                sources.append(_OptimizerSource(meta.slicers, (lo, hi), state, (offset, offset + hi - lo)))
+                seen.add(track)
+        if sources and seen != expected:
+            raise ValueError(f'Incomplete checkpoint shards for optimizer state of {name}')
+        for source in sources[1:]:
+            _check_optimizer_state(sources[0].state, source.state, f'for parameter {name}')
         return sources
 
     def has_optimizer(self, name: str) -> bool:
@@ -483,6 +675,11 @@ def load_from_rank_state_dicts(
         # HybridOptimizer packs its children into one group in the state dict, as merge_state_dicts expects.
         if len(opt_metadata['param_groups']) != 1:
             raise ValueError("Only a single optimizer parameter group is supported.")
+        if getattr(optimizer, 'is_hybrid', False):
+            routes = {}
+            for state, layout in zip(optimizer_state_dicts, opt_extra_states):
+                _collect_hybrid_routes(routes, state, layout, extra_states, non_parallel_states)
+            _check_hybrid_routes(optimizer._param_routes, routes)
 
     # non-parallel modules
     model_getters = {
@@ -501,8 +698,12 @@ def load_from_rank_state_dicts(
         else: # no zero
             # Non-parallel parameters outside ZeRO buckets retain their registration order.
             # we will read the non-parallel optimizer state from rank 0
-            target_param_names = {name for name, param in module.named_parameters() if param.requires_grad}
-            non_parallel_names = [name for name in non_parallel_states if name in target_param_names]
+            non_parallel_names = optimizer_state_dicts[0].get(_OPTIMIZER_NON_PARALLEL_NAMES_KEY)
+            if non_parallel_names is None:
+                # Legacy checkpoints had only positional states. Keep their original
+                # convention when the model's parameter registration is unchanged.
+                target_param_names = {name for name, param in module.named_parameters() if param.requires_grad}
+                non_parallel_names = [name for name in non_parallel_states if name in target_param_names]
             locations = opt_extra_states[0].parallel_module_locs.values()
             parallel_indices = {index for loc in locations for index in range(loc.offset, loc.offset + loc.count)}
             source_indices = [
@@ -593,6 +794,7 @@ def load_from_rank_state_dicts(
                 key: value[tuple(slice(0, n) for n in value.shape)] if isinstance(value, LazyTensor) else value
                 for key, value in optimizer_getters[name]().items()
             }
+    _finalize_optimizer_layout(optimizer, opt_metadata, total)
     opt_metadata['state'] = local_optimizer_state
     opt_metadata['param_groups'][0]['params'] = list(range(total))
     optimizer.load_state_dict(opt_metadata)
@@ -674,7 +876,9 @@ def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'modul
     return name_map
 
 
-def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_dict: Dict[str, Any]) -> None:
+def _check_optimizer_layout(
+    optimizer: torch.optim.Optimizer, optimizer_state_dict: Dict[str, Any], *, allow_legacy: bool = False,
+) -> None:
     """
     Raise ValueError unless the per-rank optimizer state dict fits the optimizer built by
     `build_optimizer`. The model's extra states do not cover the optimizer side: the parameter
@@ -688,14 +892,30 @@ def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_di
         raise ValueError("Cannot check the optimizer state dict: the optimizer must be created by build_optimizer")
     if ParallelModule.EXTRA_STATE_KEY not in optimizer_state_dict:
         raise ValueError(f"Cannot check the optimizer state dict: missing {ParallelModule.EXTRA_STATE_KEY}")
+    _check_non_parallel_param_order(optimizer, optimizer_state_dict)
     saved = OptimizerExtraState(**optimizer_state_dict[ParallelModule.EXTRA_STATE_KEY])
+    if optimizer_state_dict.get(_OPTIMIZER_PARALLEL_SLOTS_KEY, {}) != optimizer._parallel_slots:
+        raise ValueError('Cannot load optimizer: trainable parallel parameter slots changed')
+    if (not allow_legacy and optimizer._non_parallel_param_names and _OPTIMIZER_NON_PARALLEL_NAMES_KEY not in optimizer_state_dict
+            and saved.non_parallel_extra_state is None):
+        # Positional loading cannot tell which ordinary parameter owned a legacy
+        # optimizer slot. The trainer can rebuild these slots from the rank files.
+        raise ValueError('Cannot verify the order of legacy non-parallel optimizer parameters')
     for field_name in ('parallel_module_locs', 'non_parallel_param_locs'):
-        if asdict(saved)[field_name] != asdict(current)[field_name]:
+        if getattr(saved, field_name) != getattr(current, field_name):
             raise ValueError(f"Cannot load the optimizer state dict: {field_name} changed")
     if (saved.non_parallel_extra_state is None) != (current.non_parallel_extra_state is None):
         raise ValueError("Cannot load the optimizer state dict: ZeRO for non-parallel parameters was turned on or off")
     if saved.non_parallel_extra_state is not None:
         align_extra_states(saved.non_parallel_extra_state, current.non_parallel_extra_state, 'non-parallel parameters')
+    if getattr(optimizer, 'is_hybrid', False):
+        groups = optimizer_state_dict['param_groups']
+        if (len(groups) != 1 or groups[0].get('params') != list(range(len(optimizer._param_map)))
+                or groups[0].get('param_map') != optimizer._param_map
+                or groups[0].get('reverse_param_map') != optimizer._reverse_param_map
+                or {i: [pg.get('params') for pg in child] for i, child in groups[0].get('children', {}).items()}
+                != optimizer._child_param_ids):
+            raise ValueError('Cannot load optimizer: Hybrid parameter-group layout changed')
 
 
 def align_state_dict_names(
