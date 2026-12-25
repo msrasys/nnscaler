@@ -111,6 +111,11 @@ def save(obj: Any, f, *, format="safetensors") -> None:
             return idx
         return o
     metadata = transform_recursively(obj, transform_fn, target_types=(torch.Tensor,))
+    if not tensors:
+        # safetensors <= 0.4.3 fails to deserialize files with an empty tensor map
+        # (InvalidHeaderDeserialization) even when metadata is present.
+        # LazyLoader only reads keys referenced by `_Index`, so this sentinel is ignored on load.
+        tensors['__empty__'] = torch.empty(0, dtype=torch.uint8)
     _remove_before_save(f)
     save_file(tensors, f, metadata={
         'obj': base64.b64encode(pickle.dumps(metadata)).decode('utf-8'),
