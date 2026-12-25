@@ -680,6 +680,10 @@ An end2end module is a module which satisfies:
   `module.forward` function.
 - the first return value of `module.forward` is the loss (scalar tensor)
 
+In compile mode the exported package includes a `gencode<N>.py` path for every
+runtime rank. Scale units that share code use hard links on filesystems that
+support them. This lets deployment tools enumerate ranks before copying the package.
+
 #### Weight initialization
 
 To avoid saving and loading `fullmodel.pt.*`, set `param_init_strategy`:
