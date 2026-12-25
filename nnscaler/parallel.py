@@ -1365,6 +1365,7 @@ def parallelize(
     dummy_forward_args: Dict[str, Any],
     pas_policy: Union[
         str,
+        os.PathLike,
         Callable[[IRGraph, ComputeConfig], IRGraph],
         Callable[[IRGraph, ComputeConfig], Iterable[policies.OpPlan]]
     ],
@@ -1441,11 +1442,12 @@ def parallelize(
     Args:
         module_or_module_class (Union[torch.nn.Module, Type[torch.nn.Module]]): the module or module class to be compiled
         dummy_forward_args (Dict[str, Any]): the dummy input for the module forward
-        pas_policy (Union[str,
+        pas_policy (Union[str, os.PathLike,
             Callable[[IRGraph, ComputeConfig], IRGraph],
             Callable[[IRGraph, ComputeConfig], Iterable[policies.OpPlan]]
         ]): the pas policy,
-            it can be a name of builtin policies, or a custom policy function.
+            it can be a name of builtin policies, a ``.yaml``/``.yml`` policy file path (or ``os.PathLike``),
+            or a custom policy function.
         compute_config (ComputeConfig): the environment resource
         reuse (ReuseType): specify which part can be reused.
         gen_savedir (Union[str, Path]): the directory to save generated code
@@ -1500,12 +1502,17 @@ def parallelize(
         raise ValueError(f"max_workers must be >= 1, but got {max_workers}")
 
     if isinstance(pas_policy, str):
-        if not pas_policy in _PREDEFINED_POLICIES:
+        if pas_policy in _PREDEFINED_POLICIES:
+            pas_policy = partial(policies.fn, policy=_PREDEFINED_POLICIES[pas_policy])
+        elif pas_policy.endswith(('.yaml', '.yml')):
+            pas_policy = partial(policies.fn, policy=pas_policy)
+        else:
             raise ValueError(f"Invalid pas_policy: {pas_policy}")
-        pas_policy = partial(policies.fn, policy=_PREDEFINED_POLICIES[pas_policy])
+    elif isinstance(pas_policy, os.PathLike):
+        pas_policy = partial(policies.fn, policy=pas_policy)
     else:
         if not callable(pas_policy):
-            raise ValueError("pas_policy should be a callable or a predefined policy name")
+            raise ValueError("pas_policy should be a callable, a predefined policy name, or a YAML file path")
         pas_policy = partial(policies.fn, policy=pas_policy)
 
     is_module_class = inspect.isclass(module_or_module_class)
