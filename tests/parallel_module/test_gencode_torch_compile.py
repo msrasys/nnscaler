@@ -230,6 +230,11 @@ def _checked_rows_leaf(logits, labels):
     return _CheckedRows.apply(logits.float(), labels)
 
 
+@torch.compile(backend=_counting_backend)
+def _simple_compiled_leaf(x):
+    return x + 1
+
+
 @torch.compile(backend='eager')
 def _explicit_devices_leaf(x, other):
     host = torch.ones(3, device='cpu')
@@ -252,7 +257,8 @@ def test_trace_disables_torch_compile_and_keeps_shape_and_device_semantics(strat
 
     class _LeafModel(torch.nn.Module):
         def forward(self, logits, labels):
-            return _checked_rows_leaf(logits, labels)
+            out = _checked_rows_leaf(logits, labels)
+            return _simple_compiled_leaf(out)
 
     device = strategy
     logits = torch.randn(32, 192, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -261,14 +267,19 @@ def test_trace_disables_torch_compile_and_keeps_shape_and_device_semantics(strat
     traced = concrete_trace(
         _LeafModel(),
         {'logits': logits, 'labels': labels},
-        autowrap_leaf_function={_checked_rows_leaf: wrap_utils.LeafWrapInfo([], True, None)},
+        autowrap_leaf_function={
+            _checked_rows_leaf: wrap_utils.LeafWrapInfo([], True, None),
+            _simple_compiled_leaf: wrap_utils.LeafWrapInfo([], True, None),
+        },
         strategy=strategy,
     )
     assert _checked_rows_compile_hits == 0
 
-    # Calling the compiled leaf outside tracing must still compile normally.
+    # Calling a compiled leaf outside tracing must still compile normally.
     result = _checked_rows_leaf(logits, labels)
     torch.testing.assert_close(result, logits.float().sum(-1))
+    out = _simple_compiled_leaf(result)
+    torch.testing.assert_close(out, result + 1)
     assert _checked_rows_compile_hits > 0
     assert traced is not None
 
