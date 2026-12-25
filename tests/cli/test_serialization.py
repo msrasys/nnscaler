@@ -1,14 +1,123 @@
+import json
+
 import pytest
 import torch
 from pathlib import Path
 
 from nnscaler.cli.serialization import (
     convert_format, SerializationRunner, register_serialization_runner,
-    Checkpointer
+    Checkpointer, IndexCheckpointFormat, register_format
 )
 from nnscaler.cli.trainer import Trainer
 from tests.launch_torchrun import launch_torchrun
 from tests.parallel_module.common import assert_equal
+
+
+@pytest.mark.parametrize('suffix', ['.ckpt', '.safetensors'])
+def test_index_checkpoint(tmp_path, caplog, suffix):
+    cp = Checkpointer()
+    state = {
+        'model': {'a': torch.randn(3000), 'b': torch.randn(1024)},
+        'optimizer': {
+            'state': {i: {'step': torch.tensor(5), 'exp_avg': torch.randn(1200)} for i in (0, 2)},
+            'param_groups': [{'params': [0, 1, 2]}],
+        },
+        'train_status': {'step': 5},
+    }
+    out_dir = tmp_path / 'nested' / 'out'
+    path = out_dir / f'merged{suffix}.index'
+    IndexCheckpointFormat.save(state, path, max_shard_size=8192 / (1 << 20))
+    assert 'exceeding max_shard_size=8192' in caplog.text
+    index = json.loads(path.read_text())
+    assert len(index['model']) == len(index['optimizer']) == 2
+    assert all(name.endswith(suffix) for files in index.values() for name in files)
+
+    loaded = cp.load(path)
+    assert_equal(state, loaded)
+
+    # Default Checkpointer().save(..., '*.index') uses default 4GB shard size and leaves unrelated files untouched
+    unrelated = out_dir / 'merged.yaml'
+    unrelated.write_text('keep: true\n', encoding='utf-8')
+    cp.save(state, path)
+    assert unrelated.exists()
+    assert_equal(loaded, state)
+    new_index = json.loads(path.read_text())
+    assert len(new_index['model']) == len(new_index['optimizer']) == 1
+    assert_equal(state, cp.load(path))
+    (out_dir / new_index['optimizer'][0]).unlink()
+    with pytest.raises(FileNotFoundError):
+        cp.load(path)
+
+
+def test_index_checkpoint_validation(tmp_path):
+    cp = Checkpointer()
+    state = {'model': {}, 'optimizer': {'state': {}, 'param_groups': []}}
+    for name in ('model.index', 'model.unknown.index', 'model.index.index'):
+        with pytest.raises(ValueError, match='registered shard suffix'):
+            cp.save(state, tmp_path / name)
+    with pytest.raises(ValueError, match=r'Expected \.index suffix'):
+        IndexCheckpointFormat.save(state, tmp_path / 'model.ckpt.foo')
+    bad_index = tmp_path / 'bad.ckpt.index'
+    bad_index.write_text(json.dumps({'metadata': [], 'optimizer': []}), encoding='utf-8')
+    with pytest.raises(ValueError, match='Missing optimizer metadata'):
+        cp.load(bad_index)
+    with pytest.raises(ValueError):
+        IndexCheckpointFormat.parse_size(0)
+
+
+def test_index_checkpoint_custom_format(tmp_path, monkeypatch):
+    class CustomFormat:
+        name = 'custom'
+        suffix = '.custom'
+
+        @staticmethod
+        def save(obj, f):
+            Path(f).write_text(json.dumps(obj), encoding='utf-8')
+
+        @staticmethod
+        def load(f, *, device='cpu'):
+            return json.loads(Path(f).read_text(encoding='utf-8'))
+
+    for name in ('NAME_MAP', 'SUFFIX_MAP', 'SUFFIX_HANDLERS'):
+        monkeypatch.setattr(Checkpointer, name, getattr(Checkpointer, name).copy())
+    register_format(CustomFormat)
+    cp = Checkpointer()
+    state = {'model': {'weight': [1, 2]}}
+    path = tmp_path / 'merged.custom.index'
+    cp.save(state, path)
+    part = tmp_path / json.loads(path.read_text())['model'][0]
+    assert json.loads(part.read_text()) == state['model']
+    assert cp.load(path) == state
+
+
+def test_index_checkpoint_bypasses_custom_runner(tmp_path, monkeypatch):
+    from nnscaler.cli.trainer_args import CheckpointConfig, SerializerOptions
+
+    class CustomSplitRunner:
+        name = 'custom_split'
+
+        def __init__(self, mark: str = ''):
+            self.mark = mark
+
+        def run_load(self, load_func, f, *, device='cpu'):
+            raise AssertionError("Per-rank runner must not wrap .index loads")
+
+        def run_save(self, save_func, obj, f):
+            raise AssertionError("Per-rank runner must not wrap .index saves")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(Checkpointer, 'REGISTERED_RUNNERS', Checkpointer.REGISTERED_RUNNERS.copy())
+    register_serialization_runner(CustomSplitRunner)
+    cfg = CheckpointConfig(serializer=SerializerOptions(name='custom_split', args={'mark': 'v1'}))
+    cp = Checkpointer(cfg.format, cfg.serializer.name, cfg.serializer.args)
+    state = {'model': {'w': torch.randn(4)}}
+    path = tmp_path / 'merged.ckpt.index'
+    cp.save(state, path)
+    assert_equal(state, cp.load(path))
+    # Hybrid syntax validation in CheckpointConfig remains supported.
+    assert CheckpointConfig(serializer=SerializerOptions(name=':custom_split')).serializer.name == ':custom_split'
 
 
 def test_runner(tmp_path):
