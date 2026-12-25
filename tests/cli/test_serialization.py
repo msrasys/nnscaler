@@ -249,3 +249,88 @@ def trainer_split_serializer_worker(tmp_path, symblink):
 @pytest.mark.parametrize('symblink', [True, False])
 def test_trainer_split_serializer(tmp_path, symblink):
     launch_torchrun(4, trainer_split_serializer_worker, tmp_path, symblink)
+
+
+@pytest.mark.parametrize('hybrid', [False, True])
+@pytest.mark.parametrize('setting', [None, False, True])
+def test_runner_mmap_opt_out_reaches_all_torch_files(tmp_path, monkeypatch, hybrid, setting):
+    class SplitReader:
+        name = "split_reader"
+
+        def __init__(self, mmap_load=None):
+            self.mmap_load = mmap_load
+
+        def run_load(self, load_func, f, *, device):
+            return [load_func(str(f) + suffix, device=device) for suffix in ('', '.model', '.opt')]
+
+    monkeypatch.setitem(Checkpointer.REGISTERED_RUNNERS, 'split_reader', SplitReader)
+    path = tmp_path / '0.ckpt'
+    for suffix in ('', '.model', '.opt'):
+        torch.save(torch.arange(4), str(path) + suffix)
+    serializer = 'split_reader:split_reader' if hybrid else 'split_reader'
+    args = {} if setting is None else {'mmap_load': setting}
+    if hybrid:
+        args = {'load_args': args, 'save_args': {'mmap_load': setting is False}}
+    checkpointer = Checkpointer(serializer=serializer, serializer_args=args)
+    from unittest.mock import patch
+    with patch('torch.load', wraps=torch.load) as reader:
+        values = checkpointer.load(path)
+    assert all(torch.equal(t, torch.arange(4)) for t in values)
+    expected = setting is not False and torch.__version__ >= (2, 1)
+    assert [call.kwargs.get('mmap', False) for call in reader.call_args_list] == [expected] * 3
+
+
+def test_mmap_opt_out_preserves_custom_handler(tmp_path, monkeypatch):
+    class Reader:
+        def __init__(self, mmap_load):
+            self.mmap_load = mmap_load
+
+        def run_load(self, load_func, path, *, device):
+            return load_func(path, device=device)
+
+    monkeypatch.setitem(Checkpointer.REGISTERED_RUNNERS, 'custom_reader', Reader)
+    monkeypatch.setitem(Checkpointer.SUFFIX_HANDLERS, '.custom', (lambda path, device: (path, device), None))
+    loader = Checkpointer(serializer='custom_reader', serializer_args={'mmap_load': False})
+    path = tmp_path / '0.custom'
+    assert loader.load(path) == (path, 'cpu')
+
+
+def test_split_load_mmap_support_is_cached_by_torch_version(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+    from torch.torch_version import TorchVersion
+    from nnscaler.cli.serialization import _torch_load
+    from nnscaler.runtime.serialization import _torch_load_supports_mmap
+
+    path = tmp_path / '0.ckpt'
+    torch.save(torch.arange(4), path)
+    reader = Mock()
+    monkeypatch.setattr(torch, 'load', reader)
+    _torch_load_supports_mmap.cache_clear()
+    for version, expected in [('2.0.1', [None, None, None]),
+                              ('2.1.0', [False, False, True]),
+                              ('2.0.1', [None, None, None])]:
+        monkeypatch.setattr(torch, '__version__', TorchVersion(version))
+        reader.reset_mock()
+        _torch_load(path, mmap=False)
+        _torch_load(path, mmap=False)
+        _torch_load(path)
+        assert [c.kwargs.get('mmap') for c in reader.call_args_list] == expected
+        if version == '2.0.1':
+            assert all('mmap' not in c.kwargs for c in reader.call_args_list)
+    assert _torch_load_supports_mmap.cache_info().misses == 3
+    _torch_load_supports_mmap.cache_clear()
+
+
+@pytest.mark.parametrize('serializer,args', [
+    ('', {'mmap_load': False}),
+    (':', {'load_args': {'mmap_load': False}}),
+])
+def test_default_runner_can_disable_mmap(tmp_path, serializer, args):
+    from unittest.mock import patch
+
+    loader = Checkpointer(serializer=serializer, serializer_args=args)
+    path = tmp_path / '0.ckpt'
+    loader.save(torch.arange(4), path)
+    with patch('torch.load', wraps=torch.load) as reader:
+        assert torch.equal(loader.load(path), torch.arange(4))
+    assert reader.call_args.kwargs.get('mmap', False) is False
