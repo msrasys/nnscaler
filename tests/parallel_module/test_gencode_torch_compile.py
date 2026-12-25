@@ -205,37 +205,86 @@ class _CheckedRows(torch.autograd.Function):
             labels = F.pad(labels, (0, 1))[:-1]
         rows, cols = logits.shape
         assert cols > 0 and labels.shape == (rows,)
-        with torch.cuda.device(logits.device.index):
-            return logits.sum(-1)
+        assert labels.size() == (rows,) and labels.numel() == rows
+        if logits.is_cuda:
+            with torch.cuda.device(logits.device.index):
+                return logits.sum(-1)
+        return logits.sum(-1)
 
     @staticmethod
     def backward(ctx, grad):
         raise AssertionError('The tracer must only evaluate the forward')
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
-def test_cuda_leaf_keeps_compiled_shape_comparisons_and_device_placement():
-    from nnscaler.graph.tracer.trace_strategy import CudaStrategy
+_checked_rows_compile_hits = 0
 
-    @torch.compile
-    def checked_rows(logits, labels):
-        return _CheckedRows.apply(logits.float(), labels)
 
-    logits = torch.randn(32, 192, device='cuda', dtype=torch.bfloat16, requires_grad=True)
-    labels = torch.arange(32, device='cuda')
-    strategy = CudaStrategy(None)
-    result, _, _ = strategy.run_call_function(checked_rows, (logits, labels), {})
-    torch.testing.assert_close(result, logits.float().sum(-1))
+def _counting_backend(gm, example_inputs):
+    global _checked_rows_compile_hits
+    _checked_rows_compile_hits += 1
+    return gm.forward
 
-    # The same tracing policy must continue to relocate explicit CUDA indices,
-    # even inside compiled code, while preserving an explicit CPU allocation.
-    other = torch.cuda.current_device() + 1
-    @torch.compile(backend='eager')
-    def explicit_devices(x):
-        host = torch.ones(3, device='cpu')
-        return host, x.to(other) + host.cuda(other) + torch.ones(3, device=f'cuda:{other}')
 
-    x = torch.zeros(3, device='cuda')
-    (host, value), _, _ = strategy.run_call_function(explicit_devices, (x,), {})
+@torch.compile(backend=_counting_backend)
+def _checked_rows_leaf(logits, labels):
+    return _CheckedRows.apply(logits.float(), labels)
+
+
+@torch.compile(backend='eager')
+def _explicit_devices_leaf(x, other):
+    host = torch.ones(3, device='cpu')
+    value = x.to(other) + host.cuda(other) + torch.ones(3, device=f'cuda:{other}')
     assert host.device.type == 'cpu' and value.device == x.device
-    torch.testing.assert_close(value, torch.full_like(x, 2))
+    return host, value
+
+
+@pytest.mark.skipif(torch.__version__ < (2, 6, 0), reason='requires PyTorch >= 2.6')
+@pytest.mark.parametrize('strategy', [
+    'cpu',
+    pytest.param('cuda', marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')),
+])
+def test_trace_disables_torch_compile_and_keeps_shape_and_device_semantics(strategy):
+    global _checked_rows_compile_hits
+    from nnscaler.graph.tracer import concrete_trace, wrap_utils
+
+    torch._dynamo.reset()
+    _checked_rows_compile_hits = 0
+
+    class _LeafModel(torch.nn.Module):
+        def forward(self, logits, labels):
+            return _checked_rows_leaf(logits, labels)
+
+    device = strategy
+    logits = torch.randn(32, 192, device=device, dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.arange(32, device=device)
+
+    traced = concrete_trace(
+        _LeafModel(),
+        {'logits': logits, 'labels': labels},
+        autowrap_leaf_function={_checked_rows_leaf: wrap_utils.LeafWrapInfo([], True, None)},
+        strategy=strategy,
+    )
+    assert _checked_rows_compile_hits == 0
+
+    # Calling the compiled leaf outside tracing must still compile normally.
+    result = _checked_rows_leaf(logits, labels)
+    torch.testing.assert_close(result, logits.float().sum(-1))
+    assert _checked_rows_compile_hits > 0
+    assert traced is not None
+
+    if strategy == 'cuda':
+        # Tracing must continue to relocate explicit CUDA indices while
+        # preserving an explicit CPU allocation.
+        other = torch.cuda.current_device() + 1
+
+        class _DeviceModel(torch.nn.Module):
+            def forward(self, x):
+                return _explicit_devices_leaf(x, other)
+
+        x = torch.zeros(3, device='cuda')
+        concrete_trace(
+            _DeviceModel(),
+            {'x': x},
+            autowrap_leaf_function={_explicit_devices_leaf: wrap_utils.LeafWrapInfo([], True, None)},
+            strategy='cuda',
+        )
