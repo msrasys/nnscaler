@@ -306,6 +306,8 @@ class FxModuleParser:
 
         if SignFx2Op.exist(fsig):
             ir_node = SignFx2Op.map(fsig)(*input_vals, **kwargs)
+        elif node.target is dict and not input_vals:
+            ir_node = kwargs
         else:
             # FIXME: handle cases for IRObject in kwargs
             # case1: unknown torch operator

@@ -300,6 +300,14 @@ class ConcreteAttrProxy(ConcreteProxy):
         return self._node
 
     def __call__(self, *args, **kwargs):
+        if self.attr == 'update' and orig_func.type(self.root.value) is orig_func.dict:
+            if args and orig_func.isinstance(args[0], ConcreteProxy):
+                raise ValueError('dict.update requires statically known keys; use a literal mapping or keyword arguments')
+            for key, value in orig_func.dict(*args, **kwargs).items():
+                if pytree_utils.tree_any(lambda part: orig_func.isinstance(part, ConcreteProxy), key):
+                    raise ValueError('dict.update requires statically known keys')
+                self.root[key] = value
+            return None
         return self.tracer.create_proxy('call_method', self.attr, (self.root,) + args, kwargs)
 
 
