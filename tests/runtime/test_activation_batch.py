@@ -130,7 +130,7 @@ def test_scope_abort_releases_pending_sources_without_cyclic_gc(monkeypatch):
 def test_restore_queue_deduplicates_views_retries_budget_and_skips_dead_values():
     stats = Counter()
     store = SimpleNamespace(config=CPUOffloadConfig(max_prefetch_bytes=8),
-                            pool=SimpleNamespace(stats=stats),
+                            pool=SimpleNamespace(stats=stats, prefetched=0),
                             transport=SimpleNamespace(prefetch_batch=nullcontext))
     a, b, oversized, dead = [Record(i, size) for i, size in enumerate((4, 4, 9, 4))]
     for r in (a, b, oversized, dead):
@@ -147,6 +147,32 @@ def test_restore_queue_deduplicates_views_retries_budget_and_skips_dead_values()
     assert queue.prefetch(from_schedule=True) is True
     assert b.prefetch_calls == [True,True] and a.prefetch_calls == [True]
     assert stats['scope_prefetch_oversize_bytes'] == 9
+
+
+@pytest.mark.parametrize('change', ['capacity', 'demand', 'expired'])
+def test_blocked_scope_retries_when_budget_or_head_changes(change):
+    pool = SimpleNamespace(stats=Counter(), prefetched=8)
+    store = SimpleNamespace(config=CPUOffloadConfig(max_prefetch_bytes=8), pool=pool,
+                            transport=SimpleNamespace(prefetch_batch=nullcontext))
+    first = Record(0, 4, admitted=False)
+    following = Record(1, 2)
+    first.d2h_event = following.d2h_event = object()
+    queue = ScopeRestoreQueue(store)
+    queue.seal([SimpleNamespace(records=[weakref.ref(following), weakref.ref(first)])])
+    assert not queue.prefetch(from_schedule=True)
+    pool.prefetched = 6
+    assert not queue.prefetch()
+    assert first.prefetch_calls == [True] and not following.prefetch_calls
+    if change == 'expired':
+        del first
+    else:
+        first.admitted = True
+        if change == 'capacity':
+            pool.prefetched = 4
+        else:
+            first.device_tensor = object()
+    assert queue.prefetch()
+    assert following.prefetch_calls == [False]
 
 
 def test_scope_restore_submits_consumer_groups_together_in_backward_order():

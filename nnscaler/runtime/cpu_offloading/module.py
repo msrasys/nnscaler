@@ -67,8 +67,6 @@ class _OffloadGroup(ActivationBatch):
     def __init__(self, scope):
         # The scope owns its groups for schedule lookahead. A strong reverse
         # link would leak every group's metadata when cyclic GC is disabled.
-        # Backward only needs the manager and previous-group chain; the scope
-        # itself is needed only while packing tensors in the active forward.
         super().__init__(scope.manager)
         self._scope = weakref.ref(scope)
         self.manager = scope.manager
@@ -92,7 +90,10 @@ class _OffloadGroup(ActivationBatch):
         if self.transfer is not None:
             # Refill the current logical backward unit after demand consumes
             # prefetch capacity; the queue never rescans already staged values.
-            self.transfer.prefetch()
+            if self.transfer.prefetch():
+                scope = self.scope
+                if scope is not None and scope.retry_next is not None and scope.retry_next():
+                    scope.retry_next = None
             return
         self.prefetch()
         group = self.previous
@@ -133,17 +134,22 @@ def mark_retained_scope_tensors(values):
 
 
 class _ForwardScope:
-    def __init__(self, manager, immediate_backward=False, backward_distance=None, pipeline=False):
+    def __init__(self, manager, key, immediate_backward, backward_distance, pipeline):
         self.manager = manager
         self.pipeline = pipeline
         self.backward_distance = backward_distance
         self.immediate_backward = immediate_backward
         whole = manager.config.restore_unit(pipeline=pipeline) == 'scope'
-        self.keep_resident = ((backward_distance is not None
-                              and backward_distance < manager.config.min_offload_gap)
-                             or (whole and immediate_backward))
-        self.resident_reason = ('immediate_backward_resident_bytes' if whole and immediate_backward
-                                else 'short_scope_resident_bytes')
+        self.resident_reason = None
+        if whole and immediate_backward:
+            self.resident_reason = 'immediate_backward_resident_bytes'
+        elif backward_distance is not None and backward_distance < manager.config.min_offload_gap:
+            self.resident_reason = 'short_scope_resident_bytes'
+        elif (pipeline and manager.config.skip_first_microbatches and isinstance(key, tuple) and len(key) == 2
+              and isinstance(key[1], int) and 0 <= key[1] < manager.config.skip_first_microbatches):
+            self.resident_reason = 'initial_microbatch_resident_bytes'
+        self.keep_resident = self.resident_reason is not None
+        self.retry_next = None
         self.transfer = ScopeRestoreQueue(manager) if whole else None
         self.commits = ForwardCommitQueue(manager, unit=manager.config.commit_unit(pipeline=pipeline),
                                           target_bytes=manager.config.commit_batch_bytes)
@@ -209,7 +215,7 @@ class ActivationOffloadManager(ActivationStore):
         if key is None and current is not None and current.manager is self:
             yield current
             return
-        scope = _ForwardScope(self, immediate_backward, backward_distance, pipeline)
+        scope = _ForwardScope(self, key, immediate_backward, backward_distance, pipeline)
         if key is not None:
             if key in self.scopes:
                 raise RuntimeError(f'Duplicate activation forward scope: {key}')
@@ -245,7 +251,12 @@ class ActivationOffloadManager(ActivationStore):
             finally:
                 self._prefetch_ahead.reset(token)
 
-        cursor = ActivationScheduleCursor(plan, steps, request, trigger=self.config.prefetch_trigger)
+        def defer(key, retry):
+            scope = self.scopes.get(key)
+            if scope is not None and scope.transfer is not None:
+                scope.retry_next = retry
+
+        cursor = ActivationScheduleCursor(plan, steps, request, trigger=self.config.prefetch_trigger, defer=defer)
         try:
             yield cursor
         finally:

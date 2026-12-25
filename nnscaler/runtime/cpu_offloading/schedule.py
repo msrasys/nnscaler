@@ -2,6 +2,7 @@
 """Local F/B action scheduling, independent of model layers and CUDA transfers."""
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from functools import partial
 
 
 @dataclass(frozen=True)
@@ -91,23 +92,33 @@ class ActivationSchedulePlan:
 
 class ActivationScheduleCursor:
     """Retry ready scopes within the window; nearer blocked readers take priority."""
-    def __init__(self, plan, steps, request, *, trigger='all'):
+    def __init__(self, plan, steps, request, *, trigger='all', defer=None):
         plan.describe(steps, trigger=trigger)  # Validate even an empty schedule.
         self.plan, self.steps, self.request = plan, steps, request
         self.trigger = trigger
+        self.defer = defer
         self._backward_positions = frozenset(plan.backward_positions)
         self.admitted = set()
+
+    def _admit(self, use, position):
+        if use.key not in self.admitted:
+            if self.request(use.key, use.backward - position) is False:
+                return False
+            self.admitted.add(use.key)
+        return True
 
     def _advance(self, position, after):
         if self.trigger == 'backward' and position not in self._backward_positions:
             return
-        for use in self.plan.candidates(position, self.steps, after=after):
-            if use.key in self.admitted:
+        candidates = self.plan.candidates(position, self.steps, after=after)
+        for use in candidates:
+            if self._admit(use, position + int(after)):
                 continue
-            lead = use.backward - position - int(after)
-            if self.request(use.key, lead) is False:
-                break
-            self.admitted.add(use.key)
+            if self.defer and not after and len(candidates) > 1 and candidates[0].backward == position:
+                current = candidates[0]
+                following = candidates[1] if use is current else use
+                self.defer(current.key, partial(self._admit, following, position))
+            break
 
     def before(self, position):
         self._advance(position, False)

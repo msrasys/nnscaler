@@ -93,8 +93,9 @@ def _byte_view(tensor):
 class _GPUCopy:
     """Weak allocation/view identities and one counter for a physical copy."""
     def __init__(self, tensor, ready=None, tracker=None):
-        self.storage = weakref.ref(tensor.untyped_storage())
-        self.key = (tensor.device, tensor.untyped_storage()._cdata)
+        storage = tensor.untyped_storage()
+        self.storage = weakref.ref(storage)
+        self.key = (tensor.device, storage._cdata)
         self.tracker = tracker
         self.version = tensor._version
         self.ready = ready
@@ -122,12 +123,12 @@ class _GPUCopy:
 
 class _StorageRecord:
 
-    def __init__(self, tensor, store, host=None):
+    def __init__(self, tensor, store, host=None, *, producer_stream=None):
         self.uid = next(_record_ids)
         self.live_saves = 0
         self.store, self.pool = store, store.pool
         self.device = tensor.device
-        self.producer_stream = torch.cuda.current_stream(tensor.device)
+        self.producer_stream = producer_stream if producer_stream is not None else torch.cuda.current_stream(tensor.device)
         self.producer_ready_event = None
         self.size = tensor.untyped_storage().nbytes()
         self.host = host
@@ -541,7 +542,8 @@ class ActivationStore:
         if reason is not None:
             return self._resident(tensor, reason)
         storage = tensor.untyped_storage()
-        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+        producer_stream = torch.cuda.current_stream(tensor.device)
+        tensor.record_stream(producer_stream)
         with self._lock:
             key = (tensor.device, storage._cdata)
             record = self.records.get(key)
@@ -550,7 +552,7 @@ class ActivationStore:
                     record.check_version('repeated save')
                 self.pool.stats['deduplicated_saves'] += 1
             else:
-                record = _StorageRecord(tensor, self)
+                record = _StorageRecord(tensor, self, producer_stream=producer_stream)
                 self._live_records.add(record)
                 if batch.capture_save_events:
                     record.producer_ready_event = batch.capture_producer_event(record.producer_stream)

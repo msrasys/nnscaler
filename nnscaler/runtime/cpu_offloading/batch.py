@@ -152,6 +152,7 @@ class ScopeRestoreQueue:
         self.store = store
         self.pending = deque()
         self.ready = False
+        self.blocked = None
 
     def seal(self, groups):
         seen = set()
@@ -166,10 +167,17 @@ class ScopeRestoreQueue:
 
     def abort(self):
         self.pending.clear()
+        self.blocked = None
 
     def prefetch(self, *, from_schedule=False):
         if not self.ready:
             return False
+        if self.blocked is not None:
+            head = self.blocked()
+            if (head is not None and head.device_tensor is None and
+                    self.store.pool.prefetched + head.size > self.store.config.max_prefetch_bytes):
+                return False
+            self.blocked = None
         target = self.store.config.scope_restore_batch_bytes
         # The nearest consumer keeps priority across physical fence boundaries
         # and budget retries. Each batch exit publishes the prefix already issued.
@@ -189,6 +197,7 @@ class ScopeRestoreQueue:
                     elif record.size > self.store.config.max_prefetch_bytes:
                         self.store.pool.stats['scope_prefetch_oversize_bytes'] += record.size
                     else:
+                        self.blocked = self.pending[0]
                         return False
                     self.pending.popleft()
         return True

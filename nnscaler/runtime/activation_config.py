@@ -59,6 +59,7 @@ class CPUOffloadConfig:
     scope_restore_batch_bytes: int = 0
     # Upper limit per complete storage admitted for offload. Zero disables the limit.
     max_offload_storage_bytes: int = 0
+    skip_first_microbatches: int = 0
 
     def __post_init__(self):
         for name, value in vars(self).items():

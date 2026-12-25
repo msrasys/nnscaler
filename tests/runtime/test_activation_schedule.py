@@ -305,6 +305,36 @@ def test_actual_h2d_bytes_distinguish_lookahead_from_current_backward_and_demand
 
 
 @cuda
+@pytest.mark.parametrize('lookahead', [1, 2])
+def test_backward_refills_only_within_the_current_window(lookahead):
+    source = torch.randn(64, 64, device='cuda', requires_grad=True)
+    size = source.nbytes
+    module, manager = module_and_manager(max_prefetch_bytes=size, pipeline_prefetch_steps=lookahead,
+                                         prefetch_trigger='backward')
+    with manager.schedule(((A, 0, 3), (B, 1, 5))) as cursor:
+        with manager.scope(A, pipeline=True), CPUOffloadContext(module):
+            output = ((source + 1).sin() + 2).sin()
+        with manager.scope(B, pipeline=True), CPUOffloadContext(module):
+            following = (source + 3).sin()
+        cursor.before(3)
+        assert manager.pool.snapshot()['h2d_bytes'] == size
+        output.sum().backward()
+        stats = manager.pool.snapshot()
+        assert stats['schedule_lookahead_bytes'] == (size if lookahead == 2 else 0)
+        assert stats['peak_prefetched_gpu_bytes'] == size
+        manager.finish(A)
+        cursor.after(3)
+        cursor.before(5)
+        following.sum().backward()
+        manager.finish(B)
+    expected = (source + 1).cos() * ((source + 1).sin() + 2).cos() + (source + 3).cos()
+    torch.testing.assert_close(source.grad, expected)
+    stats = manager.pool.snapshot()
+    assert stats['d2h_bytes'] == stats['h2d_bytes'] == 3 * size
+    assert stats['demand_load_bytes'] == stats['prefetched_gpu_bytes'] == stats['live_cpu_bytes'] == 0
+
+
+@cuda
 def test_scope_prefetch_retries_after_demand_frees_byte_capacity():
     size = 64*64*4
     module, manager = module_and_manager(max_prefetch_bytes=2*size, reload_on_compute_stream=False)
@@ -420,6 +450,23 @@ def test_scope_batch_does_not_gate_ready_copies_on_later_producers():
     tokens.clear()
     manager.finish(A)
     assert manager.pool.snapshot()['live_cpu_bytes'] == 0
+
+
+@cuda
+@pytest.mark.parametrize('pipeline, microbatch, offload', [(True, 1, False), (True, 2, True), (False, 1, True)])
+def test_skip_initial_pipeline_microbatches(pipeline, microbatch, offload):
+    module, manager = module_and_manager(skip_first_microbatches=2)
+    inputs = torch.randn(64, 64, device='cuda', requires_grad=True)
+    key = ('segment', microbatch)
+    with manager.scope(key, pipeline=pipeline, backward_distance=12), CPUOffloadContext(module) as region:
+        result = (inputs + 0).sin()
+        region.watch(result)
+    manager.prefetch(key)
+    result.sum().backward()
+    manager.finish(key)
+    torch.testing.assert_close(inputs.grad, inputs.cos())
+    assert manager.pool.stats['d2h_bytes'] == (inputs.nbytes if offload else 0)
+    assert manager.pool.stats['h2d_bytes'] == manager.pool.stats['d2h_bytes']
 
 
 @cuda
