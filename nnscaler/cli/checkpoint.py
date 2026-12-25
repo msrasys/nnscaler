@@ -17,6 +17,7 @@ This script only for command line.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import heapq
 import importlib
 import json
@@ -34,7 +35,7 @@ from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat, regi
 from nnscaler.parallel import _merge_state_dicts, _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
 from nnscaler.runtime.checkpoint import _LazyRegion
 from nnscaler.runtime.io import MappedTensorDeallocator
-from nnscaler.utils import load_type
+from nnscaler.utils import is_running_distributed, load_type
 
 
 logger = logging.getLogger(__name__)
@@ -218,6 +219,24 @@ def _build_src_checkpointer(
     return Checkpointer(serializer=serializer, serializer_args=parsed_args)
 
 
+def _compute_shard_token(files: list[Path], *, model_only: bool, max_shard_size: int) -> str:
+    """Deterministic short token from source checkpoint files so shard names never collide across runs."""
+    h = hashlib.sha256()
+    h.update(f'{int(model_only)}:{max_shard_size}\n'.encode())
+    for f in files:
+        st = f.stat()
+        h.update(f'{f.name}:{st.st_size}:{st.st_mtime_ns}\n'.encode())
+    return h.hexdigest()[:8]
+
+
+def _validate_runtime_ngpus(source: Path, num_files: int, state: dict) -> None:
+    runtime_ngpus = state.get('train_args', {}).get('compute_config', {}).get('runtime_ngpus')
+    if runtime_ngpus is not None and num_files != runtime_ngpus:
+        raise ValueError(
+            f"Incomplete rank checkpoints in {source}: expected {runtime_ngpus} ranks, got {num_files}"
+        )
+
+
 @torch.no_grad()
 def _merge_to_index(
     source: Path,
@@ -236,6 +255,7 @@ def _merge_to_index(
     state = Trainer._merge_checkpoint(
         files, model_only=model_only, checkpointer=src_checkpointer, collect_only=True,
     )
+    _validate_runtime_ngpus(source, len(files), state)
     deallocator = MappedTensorDeallocator()
     deallocator.register((state['model'], state.get('optimizer')))
     state['model'], optimizer = _merge_state_dicts(state['model'], state.get('optimizer'), lazy=True)
@@ -243,7 +263,8 @@ def _merge_to_index(
         state['optimizer'] = optimizer
         state['train_args']['checkpoint']['save_type'] = 'merged'
 
-    index, tasks = IndexCheckpointFormat.plan_shards(state, output, max_shard_size)
+    shard_token = _compute_shard_token(files, model_only=model_only, max_shard_size=max_shard_size)
+    index, tasks = IndexCheckpointFormat.plan_shards(state, output, max_shard_size, shard_token=shard_token)
     my_indices = _assign_shards(tasks, num_workers)[worker_id] if num_workers > 1 else list(range(len(tasks)))
     written: list[Path] = []
     try:
@@ -289,7 +310,7 @@ def _merge_checkpoint(argv):
             raise ValueError("--num-workers must be specified when --worker-id is given")
         num_workers = args.num_workers
         worker_id = 0 if (args.worker_id is None and num_workers == 1) else args.worker_id
-    elif int(os.environ.get('WORLD_SIZE', 1)) > 1:
+    elif is_running_distributed() and int(os.environ.get('WORLD_SIZE', 1)) > 1:
         num_workers = int(os.environ['WORLD_SIZE'])
         if 'RANK' not in os.environ:
             raise ValueError("RANK environment variable must be set when WORLD_SIZE > 1")
@@ -321,6 +342,7 @@ def _merge_checkpoint(argv):
         files = _list_rank_files(args.source, src_checkpointer)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         merged = Trainer._merge_checkpoint(files, model_only=args.model_only, checkpointer=src_checkpointer)
+        _validate_runtime_ngpus(args.source, len(files), merged)
         Checkpointer().save(merged, args.output)
 
 

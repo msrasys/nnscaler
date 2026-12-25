@@ -316,7 +316,46 @@ def test_checkpoint_merge_cli(tmp_path):
     assert_equal(loaded['model'], worker_loaded['model'])
     assert_equal(loaded['optimizer'], worker_loaded['optimizer'])
 
-    # Single-process model-only sharded merge into .safetensors.index
+    # Overwriting the same .index path with updated source files when worker 1 fails
+    # must fail to load rather than silently mixing stale shards from the earlier merge.
+    import os
+    src_first = next(iter(sorted(source_dir.glob('*.ckpt'))))
+    st = src_first.stat()
+    os.utime(src_first, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    subprocess.run(
+        [
+            sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(source_dir), str(worker_ckpt),
+            '--num-workers', '2', '--worker-id', '0', '--max-shard-size', '0.00002MB',
+        ],
+        check=True,
+    )
+    with pytest.raises(FileNotFoundError):
+        checkpointer.load(worker_ckpt)
+
+    # Missing highest-rank checkpoint file (only 0.ckpt of a 2-rank checkpoint) must fail.
+    import shutil
+    incomplete_src = tmp_path / 'incomplete_src'
+    incomplete_src.mkdir()
+    shutil.copy2(source_dir / '0.ckpt', incomplete_src / '0.ckpt')
+    res = subprocess.run(
+        [
+            sys.executable, '-m', 'nnscaler.cli.checkpoint', 'merge',
+            str(incomplete_src), str(tmp_path / 'incomplete_out' / 'merged.ckpt.index'),
+        ],
+        capture_output=True, text=True,
+    )
+    assert res.returncode != 0
+    assert 'Incomplete' in res.stderr
+
+    # Single-process model-only sharded merge into .safetensors.index.
+    # Pre-set WORLD_SIZE/RANK without TORCHELASTIC_RUN_ID to simulate cluster-injected env vars
+    # and ensure single-process invocation writes all shards rather than only 1/WORLD_SIZE.
+    import os
+    env = os.environ.copy()
+    env.pop('TORCHELASTIC_RUN_ID', None)
+    env['WORLD_SIZE'] = '4'
+    env['RANK'] = '0'
     st_ckpt = tmp_path / 'merged' / 'model_only.safetensors.index'
     subprocess.run(
         [
@@ -324,6 +363,7 @@ def test_checkpoint_merge_cli(tmp_path):
             str(source_dir), str(st_ckpt), '--model-only', '--max-shard-size', '0.00002MB',
         ],
         check=True,
+        env=env,
     )
     st_loaded = checkpointer.load(st_ckpt)
     assert set(st_loaded.keys()) == {'model'}

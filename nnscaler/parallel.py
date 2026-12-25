@@ -2353,6 +2353,16 @@ def _get_parallel_module_state_dict_info(
                 # here we assume values from all ranks are the same
                 non_pm_state_dict['.'.join(k)] = pk_model_state_dict[k]
 
+    for module_prefix, extra_states in pm_extra_states.items():
+        if any(e is None for e in extra_states):
+            raise ValueError(f"Missing extra state for module {'.'.join(module_prefix)}")
+        dedup_group_size = extra_states[0].compute_config.module_dedup_group_size
+        if len(extra_states) < dedup_group_size:
+            raise ValueError(
+                f"Incomplete model checkpoints for module {'.'.join(module_prefix)}: "
+                f"expected at least {dedup_group_size} ranks, got {len(extra_states)}"
+            )
+
     return pm_extra_states, pm_state_dicts, non_pm_state_dict
 
 
@@ -2472,6 +2482,14 @@ def _get_optimizer_state_dict_info(
             # the value may change, so we deepcopy to make sure the input is not accidentally changed
             # for example, it will updated in `merge_state_dict` function.
             ret_opt_state_dict[k] = copy.deepcopy(v)
+
+    if opt_extra_states:
+        for module_prefix, cfg in opt_extra_states[0].parallel_module_configs.items():
+            if len(opt_extra_states) < cfg.optimizer_dedup_group_size:
+                raise ValueError(
+                    f"Incomplete optimizer checkpoints for module {module_prefix}: "
+                    f"expected at least {cfg.optimizer_dedup_group_size} ranks, got {len(opt_extra_states)}"
+                )
 
     return opt_extra_states, opt_state_dicts, ret_opt_state_dict
 

@@ -24,7 +24,8 @@ def test_index_checkpoint(tmp_path, caplog, suffix):
         },
         'train_status': {'step': 5},
     }
-    path = tmp_path / f'merged{suffix}.index'
+    out_dir = tmp_path / 'nested' / 'out'
+    path = out_dir / f'merged{suffix}.index'
     IndexCheckpointFormat.save(state, path, max_shard_size=8192 / (1 << 20))
     assert 'exceeding max_shard_size=8192' in caplog.text
     index = json.loads(path.read_text())
@@ -34,14 +35,16 @@ def test_index_checkpoint(tmp_path, caplog, suffix):
     loaded = cp.load(path)
     assert_equal(state, loaded)
 
-    # Default Checkpointer().save(..., '*.index') uses default 4GB shard size and cleans up old extra shards
+    # Default Checkpointer().save(..., '*.index') uses default 4GB shard size and leaves unrelated files untouched
+    unrelated = out_dir / 'merged.yaml'
+    unrelated.write_text('keep: true\n', encoding='utf-8')
     cp.save(state, path)
+    assert unrelated.exists()
     assert_equal(loaded, state)
     new_index = json.loads(path.read_text())
     assert len(new_index['model']) == len(new_index['optimizer']) == 1
-    assert not (tmp_path / index['model'][1]).exists()
-    assert not (tmp_path / index['optimizer'][1]).exists()
-    (tmp_path / new_index['optimizer'][0]).unlink()
+    assert_equal(state, cp.load(path))
+    (out_dir / new_index['optimizer'][0]).unlink()
     with pytest.raises(FileNotFoundError):
         cp.load(path)
 
@@ -87,29 +90,34 @@ def test_index_checkpoint_custom_format(tmp_path, monkeypatch):
     assert cp.load(path) == state
 
 
-def test_index_checkpoint_with_hybrid_runner(tmp_path, monkeypatch):
+def test_index_checkpoint_bypasses_custom_runner(tmp_path, monkeypatch):
     from nnscaler.cli.trainer_args import CheckpointConfig, SerializerOptions
 
-    class SaveOnlySplitRunner:
-        name = 'save_split'
+    class CustomSplitRunner:
+        name = 'custom_split'
+
+        def __init__(self, mark: str = ''):
+            self.mark = mark
 
         def run_load(self, load_func, f, *, device='cpu'):
-            raise AssertionError("Load side should use default runner via ':save_split'")
+            raise AssertionError("Per-rank runner must not wrap .index loads")
 
         def run_save(self, save_func, obj, f):
-            save_func(obj, f)
+            raise AssertionError("Per-rank runner must not wrap .index saves")
 
         def flush(self):
             pass
 
     monkeypatch.setattr(Checkpointer, 'REGISTERED_RUNNERS', Checkpointer.REGISTERED_RUNNERS.copy())
-    register_serialization_runner(SaveOnlySplitRunner)
-    cfg = CheckpointConfig(serializer=SerializerOptions(name=':save_split'))
-    assert cfg.serializer.name == ':save_split'
+    register_serialization_runner(CustomSplitRunner)
+    cfg = CheckpointConfig(serializer=SerializerOptions(name='custom_split', args={'mark': 'v1'}))
+    cp = Checkpointer(cfg.format, cfg.serializer.name, cfg.serializer.args)
     state = {'model': {'w': torch.randn(4)}}
     path = tmp_path / 'merged.ckpt.index'
-    Checkpointer().save(state, path)
-    assert_equal(state, Checkpointer(serializer=':save_split').load(path))
+    cp.save(state, path)
+    assert_equal(state, cp.load(path))
+    # Hybrid syntax validation in CheckpointConfig remains supported.
+    assert CheckpointConfig(serializer=SerializerOptions(name=':custom_split')).serializer.name == ':custom_split'
 
 
 def test_runner(tmp_path):

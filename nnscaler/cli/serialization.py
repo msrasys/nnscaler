@@ -174,8 +174,8 @@ class IndexCheckpointFormat:
         }
 
     Note:
-        Saving `{stem}.<suffix>.index` removes all other `{stem}.*` files in the same directory
-        that are not referenced by the new index. Do not store unrelated `{stem}.*` files alongside it.
+        Parent directories are created automatically when saving. Saving to a fresh directory
+        is recommended, as overwriting an existing path does not remove unreferenced old shard files.
     """
     suffix: str = '.index'
     _SIZE_UNITS: dict[str, int] = {
@@ -284,7 +284,7 @@ class IndexCheckpointFormat:
 
     @classmethod
     def plan_shards(
-        cls, obj: dict, path: Path, max_shard_size: int,
+        cls, obj: dict, path: Path, max_shard_size: int, *, shard_token: str | None = None,
     ) -> tuple[dict[str, list[str]], list[tuple[Path, dict, int]]]:
         """Plan index JSON metadata and per-shard `(file_path, shard_dict, est_bytes)` tasks."""
         if max_shard_size <= 0:
@@ -294,6 +294,7 @@ class IndexCheckpointFormat:
 
         inner_path = path.with_suffix('')
         stem, inner_suffix = inner_path.stem, inner_path.suffix
+        prefix = f'{stem}.{shard_token}' if shard_token else stem
         # shard model and optimizer.state.
         # all other states go into the metadata section.
         metadata = dict(obj)
@@ -311,25 +312,20 @@ class IndexCheckpointFormat:
         for section, data in sections.items():
             index[section] = []
             for i, (part, est_bytes) in enumerate(cls._split_dict(data, max_shard_size)):
-                shard_path = path.with_name(f'{stem}.{section}.{i:05d}{inner_suffix}')
+                shard_path = path.with_name(f'{prefix}.{section}.{i:05d}{inner_suffix}')
                 index[section].append(shard_path.name)
                 tasks.append((shard_path, part, est_bytes))
         return index, tasks
 
     @classmethod
     def save_shard(cls, part: dict, shard_path: Path, save_func: _SaveProc) -> None:
+        shard_path.parent.mkdir(parents=True, exist_ok=True)
         save_func(cls._materialize(part), shard_path)
 
     @staticmethod
     def write_index(path: Path, index: dict[str, list[str]]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(index, indent=2), encoding='utf-8')
-
-        # Remove all `{stem}.*` files in the same directory that are no longer referenced.
-        stem = path.with_suffix('').stem
-        keep = {path.name} | {n for files in index.values() for n in files}
-        for f in path.parent.iterdir():
-            if f.is_file() and f.name.startswith(f'{stem}.') and f.name not in keep:
-                f.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, f: str | Path, *, device='cpu') -> dict:
@@ -369,6 +365,7 @@ class IndexCheckpointFormat:
         path = Path(f)
         _, save_part = cls.resolve_part_handlers(path)
         limit = cls.parse_size(max_shard_size)
+        path.parent.mkdir(parents=True, exist_ok=True)
         index, tasks = cls.plan_shards(obj, path, limit)
         for shard_path, part, est_bytes in tasks:
             if est_bytes > limit:
@@ -491,6 +488,10 @@ class Checkpointer:
         suffix = Path(f).suffix
         if suffix in self.SUFFIX_HANDLERS:
             load_func, _ = self.SUFFIX_HANDLERS[suffix]
+            if suffix not in self.SUFFIX_MAP:
+                # Suffixes only in SUFFIX_HANDLERS (e.g. `.index`) are self-contained formats
+                # that bypass per-rank serialization runners.
+                return load_func(f, device=device)
         else:
             load_func = _torch_load
 
@@ -510,6 +511,11 @@ class Checkpointer:
         suffix = Path(f).suffix
         if suffix in self.SUFFIX_HANDLERS:
             _, save_func = self.SUFFIX_HANDLERS[suffix]
+            if suffix not in self.SUFFIX_MAP:
+                # Suffixes only in SUFFIX_HANDLERS (e.g. `.index`) are self-contained formats
+                # that bypass per-rank serialization runners.
+                save_func(obj, f)
+                return
         else:
             save_func = _torch_save
 
