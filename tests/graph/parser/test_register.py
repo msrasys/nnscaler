@@ -1062,6 +1062,8 @@ def _remove_updated_op(signature):
             CustomizedOps.kOpMap,
             CustomizedOps.kOpRuntime,
             CustomizedOps.kOpFakeRuntime,
+            CustomizedOps.kOpFakeRuntimeCPU,
+            CustomizedOps.kOpFakeRuntimeCacheable,
             CustomizedOps.kOpCodeDef,
             CustomizedOps.kOpEmit,
             CustomizedOps.kOpInputGen,
@@ -1288,6 +1290,37 @@ def test_update_builtin_descriptor_fake_fn():
     node = next(node for node in traced.graph.nodes if node.op == 'call_method')
     assert len(calls) == 1
     assert node.target == 'add'
+
+
+@pytest.mark.parametrize('model,strategy,override', [
+    (BuiltinDescriptorFakeFnModel, 'cuda_run_cpu_offload', False),
+    (BuiltinDescriptorFakeFnModel, 'cuda_run_cpu_offload', True),
+    (BuiltinMethodFakeFnModel, 'cpu', False),
+])
+def test_updated_method_uses_declared_cpu_fake(model, strategy, override, monkeypatch):
+    from nnscaler.flags import CompileFlag
+    from nnscaler.graph.tracer.trace_strategy import BaseTraceStrategy
+
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
+    cpu_calls = []
+    original = BaseTraceStrategy.run_cpu_fake
+    def record(self, target, args, kwargs, **options):
+        cpu_calls.append(target)
+        return original(self, target, args, kwargs, **options)
+    monkeypatch.setattr(BaseTraceStrategy, 'run_cpu_fake', record)
+    def fake_add(x, y):
+        assert x.device.type == y.device.type == 'cpu'
+        return torch.zeros_like(x)
+    nnscaler.update_op(torch.Tensor.add, fake_fn=fake_add, fake_fn_on_cpu=True)
+    try:
+        x = torch.ones(3)
+        if override:
+            x = x.as_subclass(TensorWithOverriddenAdd)
+        traced = to_fx_graph(model(), {'x': x, 'y': torch.ones(3)})
+    finally:
+        _remove_updated_op('torch.Tensor.add')
+    assert cpu_calls == [fake_add]
+    assert any(node.op == 'call_method' and node.target == 'add' for node in traced.graph.nodes)
 
 
 @replace_all_device_with('cpu')
