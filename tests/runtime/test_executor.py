@@ -1050,6 +1050,39 @@ def test_custom_fbw_delivers_callback_without_returning_unrequested_grad():
     Executor.check_clear()
 
 
+@pytest.mark.parametrize('mode', ['full', 'split', 'delegate'])
+def test_backward_keeps_gradient_of_input_returned_unchanged(mode):
+    if mode != 'full' and not _patch_torch.FBW_SUPPORTED:
+        pytest.skip('FBW is not supported by this torch version')
+    Executor.clear()
+    x, y = [torch.tensor(3., requires_grad=True) for _ in range(2)]
+    same, doubled = Executor.fexecute('seg', lambda a, b: (a, 2 * b), x, y)
+    args = ('seg', [x, y], [same, doubled], [torch.ones_like(same), torch.ones_like(doubled)])
+    if mode == 'delegate':
+        with executor.custom_fbw(Executor.backward_input, Executor.backward_weight):
+            gx, gy = executor.backward_input(*args, [])
+            executor.backward_weight('seg', [])
+    else:
+        gx, gy = _segment_backward(mode == 'split', *args)
+    assert (gx.item(), gy.item()) == (1, 2)
+    Executor.check_clear()
+
+
+def test_custom_fbw_returns_one_gradient_for_input_passed_twice():
+    Executor.clear()
+    x = torch.tensor(1., requires_grad=True)
+    y = Executor.fexecute('seg', lambda a, b: 2 * a + 3 * b, x, x)
+
+    def input_fn(name, inputs, outputs, grads, weights):
+        assert len(inputs) == 1 and inputs[0] is x
+        saved = Executor._detach[name].pop(0)
+        return sum(torch.autograd.grad(outputs, list({id(t): t for _, t in saved}.values()), grads))
+
+    with executor.custom_fbw(input_fn, lambda n, w: None):
+        assert executor.backward_input('seg', [x], [y], [torch.ones_like(y)], []).item() == 5
+    Executor.check_clear()
+
+
 @pytest.mark.parametrize('split', [False, True])
 @pytest.mark.parametrize('replace_input', [False, True])
 def test_backward_uses_requested_ids_after_pre_hook_reorders_inputs(split, replace_input):

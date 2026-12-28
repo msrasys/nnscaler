@@ -486,7 +486,10 @@ class Executor:
         # A pre-hook can replace inputs as well as permute them. Existing
         # tensors keep their identity; new tensors stand for the missing
         # forward inputs in order, as with a positional replacement.
-        original_ids = dict.fromkeys(id(t) for _, t in saved_pairs if torch.is_tensor(t) and t.requires_grad)
+        # A segment output that is one of its inputs is detached in place by the
+        # backward, so an input with a gradient counts even if it no longer requires grad.
+        original_ids = dict.fromkeys(id(t) for _, t in saved_pairs if torch.is_tensor(t)
+                                     and (t.requires_grad or id(t) in grad_by_dtensor))
         if not original_ids.keys() <= grad_by_dtensor.keys():
             replacements = [g for tid, g in grad_by_dtensor.items() if tid not in original_ids]
             missing = (tid for tid in original_ids if tid not in grad_by_dtensor)
@@ -498,7 +501,7 @@ class Executor:
         # Hooks may reorder the detached inputs. Associate gradients by tensor
         # identity before projecting them into the generated caller's order.
         by_source = {tid: id(tensor) for tid, tensor in saved_pairs
-                     if torch.is_tensor(tensor) and tensor.requires_grad}
+                     if torch.is_tensor(tensor) and (tensor.requires_grad or id(tensor) in grad_by_dtensor)}
         ordered = tuple(grad_by_dtensor.get(by_source[tid]) for tid in requested_ids if tid in by_source)
         assert all(g is not None for g in ordered), "RuntimeError: got gradient None"
         if len(ordered) == 1:
@@ -1028,9 +1031,11 @@ def _with_boundary_grads(input_fn):
         for tid, _ in saved_pairs:
             if tid not in sources and tid in Executor._input_grad_callbacks:
                 sources[tid] = Executor._input_grad_callbacks[tid].tensor
-        call_inputs = [sources[tid] for tid, _ in saved_pairs if tid in sources]
+        # A tensor passed to the segment twice is one source: the replacement
+        # receives it once and returns one gradient for it.
+        call_inputs = list({tid: sources[tid] for tid, _ in saved_pairs if tid in sources}.values())
         all_grad_pairs = [(tid, t) for tid, t in saved_pairs if torch.is_tensor(t) and t.requires_grad]
-        call_grad_pairs = [(tid, t) for tid, t in all_grad_pairs if tid in sources]
+        call_grad_pairs = list({tid: (tid, t) for tid, t in all_grad_pairs if tid in sources}.values())
         outer_handled = Executor._handled_pairs_ids
         Executor._handled_pairs_ids = handled = set()
         try:
