@@ -127,6 +127,55 @@ def test_split_backward_matches_full_backward():
     Executor.check_clear()
 
 
+def test_split_backward_reverse_deterministic_order_and_shared_weight_merge():
+    torch.manual_seed(0)
+    x_data = torch.randn(4, 8, dtype=torch.float64)
+    grad_out = torch.randn(4, 8, dtype=torch.float64)
+
+    class _SharedBridgeMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bias_a = torch.nn.Parameter(torch.randn(8, dtype=torch.float64))
+            self.bias_b = torch.nn.Parameter(torch.randn(8, dtype=torch.float64))
+            self.shared_w = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
+
+        def forward(self, x):
+            y1 = torch.nn.functional.linear(x, self.shared_w, self.bias_a)
+            y2 = torch.nn.functional.linear(x * 2.0, self.shared_w, self.bias_b)
+            return y1 + y2
+
+    ref = _SharedBridgeMod()
+    act = _SharedBridgeMod()
+    act.load_state_dict(ref.state_dict())
+
+    ref_in = x_data.clone().requires_grad_()
+    ref(ref_in).backward(grad_out)
+
+    hook_order = []
+    handles = []
+    for name, param in act.named_parameters():
+        grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
+        handles.append((grad_acc, grad_acc.register_hook(lambda *_, n=name: hook_order.append(n))))
+
+    try:
+        act_in = x_data.clone().requires_grad_()
+        out = Executor.fexecute('shared_bridge', act, act_in)
+        in_grad = Executor.backward_input(
+            'shared_bridge', [act_in], [out], [grad_out], act.parameters()
+        )
+        torch.testing.assert_close(in_grad, ref_in.grad)
+        Executor.backward_weight('shared_bridge', act.parameters())
+    finally:
+        for _, h in handles:
+            h.remove()
+
+    # Each parameter's AccumulateGrad hook must fire exactly once in tail-to-head order.
+    assert hook_order == ['shared_w', 'bias_b', 'bias_a'], hook_order
+    for (name, p), q in zip(act.named_parameters(), ref.parameters()):
+        torch.testing.assert_close(p.grad, q.grad, msg=name)
+    Executor.check_clear()
+
+
 def test_split_backward_uses_fifo_for_multiple_invocations():
     torch.manual_seed(1)
     reference, actual = _make_linears()
