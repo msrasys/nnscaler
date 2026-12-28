@@ -225,6 +225,8 @@ class SPMDSolver:
         For a following chain with no common layout, retry only its size-pruned
         operators without this heuristic. Explicit constraints still apply.
         '''
+        # A retry rebuilds a few operators; everything below was already reported.
+        log = _logger.info if retry_ops is None else _logger.debug
         force_replica_threshold = 0
         for operator in self.graph.operator_list:
             # In modern deep learning models
@@ -239,7 +241,7 @@ class SPMDSolver:
                 else:
                     force_replica_threshold = min(force_replica_threshold,
                                                   norm_size)
-        _logger.info(f'force_replica_threshold is {force_replica_threshold}')
+        log(f'force_replica_threshold is {force_replica_threshold}')
 
         def should_force_replica(operator: CubeOperator) -> bool:
             if operator.has_batch_dim:
@@ -263,9 +265,9 @@ class SPMDSolver:
         for param, consumers in param2consumers.items():
             if len(consumers) == 1:
                 continue
-            _logger.info(f'find shared parameter {param} in {consumers}')
+            log(f'find shared parameter {param} in {consumers}')
             if self.autodist_config.disable_shared_param_constraint:
-                _logger.info(f'disable shared parameter constraint for {param}')
+                log(f'disable shared parameter constraint for {param}')
                 continue
             for consumer in consumers:
                 if not isinstance(consumer, IRDimops):
@@ -430,10 +432,10 @@ class SPMDSolver:
                 _logger.debug(f'find {len(ops)} replicated {signature}')
                 for op in ops:
                     _logger.debug(f'\t{op}\n\t{op.comment}\n\n')
-        if self.non_used_pcs:
+        if self.non_used_pcs and retry_ops is None:
             _logger.warning(
                 f'find unused partition constraints {self.non_used_pcs}')
-        _logger.info('finish building op partitions')
+        log('finish building op partitions')
 
     # use a union-find set to find the oldest operator in a following chain
     def get_father_id(self, i):
@@ -613,6 +615,7 @@ class SPMDSolver:
             retry = {i for i in self._size_pruned if self.get_father_id(i) in empty}
             if retry:
                 self.init_op_partitions(retry_ops=retry)
+                self._size_pruned -= retry
                 p_fathers, father_id2preserved_pids = calc_father4op_partition()
 
         # filter useless partitions in following chains

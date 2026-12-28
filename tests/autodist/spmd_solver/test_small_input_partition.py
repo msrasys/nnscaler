@@ -53,7 +53,7 @@ class SmallChain(torch.nn.Module):
 
 
 @pytest.mark.parametrize('allow_squeeze', [True, False])
-def test_unprune_only_infeasible_following_chain(tmp_path, monkeypatch, allow_squeeze):
+def test_unprune_only_infeasible_following_chain(tmp_path, monkeypatch, caplog, allow_squeeze):
     monkeypatch.setattr(CompileFlag, 'trace_strategy', 'cpu')
     args = {'x': torch.ones(8, 32), 'small': torch.ones(8, 1), 'other': torch.ones(8, 1)}
     graph = to_ir_graph(to_fx_graph(SmallChain(), args), args, attr_savedir=tmp_path, constant_folding=True)
@@ -80,7 +80,11 @@ def test_unprune_only_infeasible_following_chain(tmp_path, monkeypatch, allow_sq
         with pytest.raises(RuntimeError, match='fail to find valid partition'):
             solver.build_following_relationships()
         return
-    solver.build_following_relationships()
+    with caplog.at_level('INFO', logger='nnscaler.autodist.spmd_solver'):
+        solver.build_following_relationships()
+    # The retry reports nothing a second time and leaves the bookkeeping accurate.
+    assert not [r for r in caplog.records if 'force_replica_threshold' in r.message]
+    assert ops.index(squeeze) not in solver._size_pruned
     assert solver._op_partitions[ops.index(sigmoid)][0] is old[0]
     (chosen,) = solver._op_partitions[ops.index(squeeze)]
     assert chosen.ir_cell.inputs()[0].shape == (4, 1)
