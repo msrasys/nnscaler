@@ -125,7 +125,9 @@ def _load_compact_attr_maps(path: Path, world_size: int, plan_ngpus: int) -> lis
                         or any(type(size) is not int or size < 0 for size in (*meta.shape, *meta.sub_shape))
                         or any(not isinstance(sl, slice) for sl in meta.slicers)):
                     raise ValueError(f'invalid fields for {name!r}')
-                if tuple(len(range(*sl.indices(size))) for size, sl in zip(meta.shape, meta.slicers)) != meta.sub_shape:
+                local_shape = tuple(len(range(*sl.indices(size))) for size, sl in zip(meta.shape, meta.slicers))
+                # A scalar attribute has shape () but a one-element sub_shape: IRTensor stores scalars as (1,).
+                if (local_shape or (1,)) != meta.sub_shape:
                     raise ValueError(f'inconsistent shard shape for {name!r}')
                 attr_map[name] = meta
             maps.append(attr_map)

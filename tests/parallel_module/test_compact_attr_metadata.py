@@ -34,6 +34,16 @@ def test_replica_local_names_and_inactive_ranks(tmp_path):
     assert b is d and not b
 
 
+def test_scalar_attribute_metadata_is_accepted(tmp_path):
+    # What code generation records for a 0-d parameter or buffer such as `num_batches_tracked`.
+    scalar = dict(tid=3, orig_name='bn.num_batches_tracked', dtype=torch.int64, is_param=False,
+                  val_chunks=1, shape=(), sub_shape=(1,), slicers=())
+    path = tmp_path / ParallelModule.ATTR_META_COMPACT_FILE
+    path.write_bytes(pickle.dumps(compact([{'count_1': scalar, 'w_1': param()}], [0, 0])))
+    first, second = _load_compact_attr_maps(path, 2, 1)
+    assert first is second and first['count_1'].sub_shape == (1,)
+
+
 @pytest.mark.parametrize('bad, error', [
     ({'version': True}, 'version'), ({'version': 2}, 'version'),
     ({'rank_to_variant': [0]}, 'plan/runtime'), ({'world_size': 4}, 'plan/runtime'),
@@ -42,6 +52,7 @@ def test_replica_local_names_and_inactive_ranks(tmp_path):
     ({'unique_payloads': [b'xxx']}, 'variant'), ({'unique_payloads': [pickle.dumps([])]}, 'variant'),
     ({'unique_payloads': [pickle.dumps({'w': dict(param(), dtype='bf16')})]}, 'invalid fields'),
     ({'unique_payloads': [pickle.dumps({'w': dict(param(), sub_shape=(8,))})]}, 'shard shape'),
+    ({'unique_payloads': [pickle.dumps({'w': dict(param(), shape=(), slicers=(), sub_shape=(2,))})]}, 'shard shape'),
     (compact([{'w': param()}, {'w': param(4)}], [0, 1]), 'replicas disagree'),
 ])
 def test_reject_invalid_compact_attr_metadata(tmp_path, bad, error):
