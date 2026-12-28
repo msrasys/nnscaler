@@ -70,18 +70,24 @@ def _can_copy_callable_state(value: Any) -> bool:
     return False
 
 
-def _can_copy_closure_cell(function, name: str, value: Any) -> bool:
-    if _can_copy_callable_state(value):
-        return True
-    # Reshape partition rules capture private dimension lookup tables. They
-    # are lists in existing graph caches, but the modifier only reads them;
-    # neither table escapes _reshape_anno except through this closure.
+def _is_reshape_modifier(function) -> bool:
     return (
         function.__module__ == 'nnscaler.graph.function.function'
         and function.__qualname__ == '_reshape_anno.<locals>.modifier'
-        and name in ('ifirst', 'ofirst')
+    )
+
+
+def _can_copy_closure_cell(function, name: str, value: Any) -> bool:
+    if _can_copy_callable_state(value):
+        return True
+    # Reshape partition rules capture the output shape (`ou_shape`), or in
+    # existing graph caches the dimension lookup tables (`ifirst`, `ofirst`).
+    # These are lists, but the modifier only reads them, so a copy is equivalent.
+    return (
+        _is_reshape_modifier(function)
+        and name in ('ou_shape', 'ifirst', 'ofirst')
         and type(value) is list
-        and all(item is None or type(item) is str for item in value)
+        and all(item is None or type(item) in (int, str) for item in value)
     )
 
 
@@ -117,6 +123,10 @@ class CodegenPickler(pickle.Pickler):
     def reducer_override(self, obj):
         if isinstance(obj, type) and obj.__module__ in ('__main__', '__mp_main__'):
             raise pickle.PicklingError('codegen class belongs to the entry point')
+        if isinstance(obj, types.MethodType) and getattr(obj.__self__, obj.__func__.__name__, None) != obj:
+            # pickle restores a bound method by attribute lookup on its instance,
+            # which would turn `super().emit` into the subclass override.
+            raise pickle.PicklingError('codegen method is not what attribute lookup returns')
         if isinstance(obj, types.FunctionType):
             reference = self._factories.get(id(obj))
             if reference is not None:
@@ -131,7 +141,9 @@ class CodegenPickler(pickle.Pickler):
                 # in that case instead.
                 for name, cell in zip(obj.__code__.co_freevars, obj.__closure__ or ()):
                     owner = self._closure_owners.setdefault(id(cell), obj)
-                    if owner is not obj:
+                    # The modifiers of one reshape share cells that none of them rebinds,
+                    # so each can carry its own copy.
+                    if owner is not obj and not (_is_reshape_modifier(obj) and _is_reshape_modifier(owner)):
                         raise pickle.PicklingError('codegen callables share closure state')
                     try:
                         value = cell.cell_contents
