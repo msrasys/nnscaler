@@ -186,7 +186,11 @@ In these cases, you can provide a `fake_fn` — a lightweight stand-in that prod
 2. `fake_fn` must return outputs with the **same shapes and types** as the runtime function
 3. `fake_fn` must set the **same `requires_grad` flags** on its outputs as the runtime function
 4. `fake_fn` should be **simple and fast** — it only runs during tracing, not during training
-5. `fake_fn` is **not supported** for `torch.autograd.Function`
+5. `fake_fn` must **work on the device of its inputs, including CPU**. Create outputs on the inputs' device
+   (`x.new_empty(...)`, `device=x.device`). Under `cuda_run_cpu_offload` and `reuse_cache` the trace keeps
+   tensors on CPU and calls `fake_fn` with them directly, without a round trip through CUDA. Its result is
+   never reused from the `reuse_cache` cache, so it may read input values to decide the output shape.
+6. `fake_fn` is **not supported** for `torch.autograd.Function`
 
 
 ### Example: Distributed Communication Op

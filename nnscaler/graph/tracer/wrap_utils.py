@@ -67,8 +67,6 @@ class LeafWrapInfo:
     is_force_trace: bool = False
     replacement: Union[None, Callable, Type] = None
     replace_traced_code: bool = True
-    fake_fn_on_cpu: bool = False
-    fake_fn_cacheable: bool = False
 
 
 default_autowrap_leaf_function: Dict[Any, LeafWrapInfo] = {
@@ -249,7 +247,6 @@ def create_wrapped_leaf_func(func: Callable, *, replace_func: Optional[Callable]
                         args,
                         kwargs,
                         node_target=method_name if replace_func is not None else None,
-                        method_descriptor=func,
                     )
                 elif replace_func is None:
                     return tracer.create_proxy('call_function', func, args, kwargs)

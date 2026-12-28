@@ -101,6 +101,7 @@ class ConcreteTracer(TracerBase):
         self.record_frames = record_frames
         self.patcher = FunctionPatcher()
         self.autowrap_leaf_function: Dict[Callable, wrap_utils.LeafWrapInfo] = {}
+        self.fake_fn_ids: Set[int] = set()
 
         # When we concrete executing some functions,
         # we need revert all the patched function to the unpatched version to ensure the correctness of some underlying code.
@@ -251,8 +252,7 @@ class ConcreteTracer(TracerBase):
                     name: Optional[str] = None, type_expr: Optional[Any] = None,
                     proxy_factory_fn: Optional[Callable[[Node], Any]] = None,
                     node_target: Optional[Target] = None,
-                    fake_result: Any = EmptyResult,
-                    method_descriptor: Optional[Callable] = None):
+                    fake_result: Any = EmptyResult):
         """
         similar to _symbolic_trace.Tracer.create_proxy.
         use the 'run_target' to actually execute the code, and store the value in 'value' field.
@@ -269,17 +269,13 @@ class ConcreteTracer(TracerBase):
             # Direct method calls provide only a name, so resolve their replacement from the receiver.
             method_execution_target = None
             if kind == 'call_method':
-                # Explicit Tensor.add(x, y) selects the base descriptor even when
-                # x.add is overridden. Only a direct x.add(y) uses its receiver.
-                if method_descriptor is None and args_unwrapped and isinstance(target, str):
-                    method_descriptor = getattr(type(args_unwrapped[0]), target, None)
-                leaf = self.autowrap_leaf_function.get(wrap_utils.unwrap(method_descriptor))
                 if callable(target):
+                    # A call_method target is normally a method name. A callable is a tracing-only replacement.
                     method_execution_target = target
-                elif leaf is not None:
-                    method_execution_target = leaf.replacement
-            else:
-                leaf = self.autowrap_leaf_function.get(node_target)
+                elif args_unwrapped:
+                    runtime_fn = wrap_utils.unwrap(getattr(type(args_unwrapped[0]), target, None))
+                    leaf_info = self.autowrap_leaf_function.get(runtime_fn)
+                    method_execution_target = leaf_info.replacement if leaf_info is not None else None
             # A lot of autograd functions are using torch.compile
             # We must revert the patcher to the original function so torch.compile can work.
             # (For non-torch.compile functions, this is not necessary, but it is safe to do so.)
@@ -287,10 +283,8 @@ class ConcreteTracer(TracerBase):
             kind_to_run = 'call_function' if method_execution_target is not None else kind
 
             def run_target():
-                if (fake_result is EmptyResult and leaf is not None and leaf.fake_fn_on_cpu
-                        and self.strategy.main_device == 'cpu' and target_to_run is leaf.replacement):
-                    return self.strategy.run_cpu_fake(target_to_run, args_unwrapped, kwargs_unwrapped,
-                                                      cacheable=leaf.fake_fn_cacheable)
+                if fake_result is EmptyResult and id(target_to_run) in self.fake_fn_ids:
+                    return self.strategy.run_fake_fn(target_to_run, args_unwrapped, kwargs_unwrapped)
                 return self.strategy.run_target(kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result)
 
             if self.need_revert(target_to_run) or wrap_utils.is_autograd_apply(target_to_run):
@@ -705,6 +699,9 @@ class ConcreteTracer(TracerBase):
         operator_patch_backlist = operator_patch_backlist if operator_patch_backlist is not None else []
 
         self.autowrap_leaf_function = {**wrap_utils.default_autowrap_leaf_function, **autowrap_leaf_function}
+        # A replacement that stays out of the traced code is the fake_fn of a registered operator.
+        self.fake_fn_ids = {id(info.replacement) for info in self.autowrap_leaf_function.values()
+                            if info.replacement is not None and not info.replace_traced_code}
         self.autowrap_leaf_class = {**autowrap_leaf_class, **wrap_utils.default_autowrap_leaf_class}
         if isinstance(root, torch.nn.Module):
             self.root = root
@@ -819,7 +816,6 @@ class ConcreteTracer(TracerBase):
                     self.create_node('output', 'output', (self.create_arg(results),),
                                      {}, type_expr=fn.__annotations__.get('return', None), node_result=node_result)
         finally:
-            self.strategy.clear_fake_cache()
             _retain_weight_consistency(self.root)
             # clean up caches
             for func in self.cached_function:
