@@ -1,3 +1,5 @@
+import os
+import threading
 import warnings
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -10,6 +12,7 @@ from torch.torch_version import TorchVersion
 from nnscaler import init, uninit
 from nnscaler.runtime.adapter.collectives import move
 from nnscaler.runtime.device import DeviceGroup
+from nnscaler.runtime.executor import AsyncCommHandler
 from nnscaler.runtime.module import CubeModule
 
 from ..launch_torchrun import launch_torchrun
@@ -108,6 +111,44 @@ def _dedicated_p2p_group_worker(mock_split):
 ])
 def test_dedicated_p2p_groups_on_nccl(mock_split):
     launch_torchrun(4, _dedicated_p2p_group_worker, mock_split)
+
+
+def _async_p2p_beside_collective_worker():
+    init()
+    # Without a dedicated communicator this pattern deadlocks in NCCL;
+    # fail fast instead of waiting for the group timeout.
+    watchdog = threading.Timer(60, os._exit, args=(1,))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        device = DeviceGroup()
+        CubeModule().init_p2p_groups(pairs=[(0, 1)])
+        size = 1 << 20
+        reduced = torch.full((size,), float(device.rank + 1), device='cuda')
+        # The receiver posts its receive before an asynchronous collective on WORLD,
+        # the sender starts the collective first. The two orders must not block each other.
+        if device.rank == 1:
+            received = move(None, (size,), torch.float32, src=0, dst=1, async_op=True)
+            work = dist.all_reduce(reduced, async_op=True)
+            received = AsyncCommHandler().wait(received)
+            work.wait()
+            assert received[0].item() == 7.0
+        else:
+            work = dist.all_reduce(reduced, async_op=True)
+            move(torch.full((size,), 7.0, device='cuda'), (size,), torch.float32, src=0, dst=1, async_op=True)
+            work.wait()
+            AsyncCommHandler().drain_sends()
+        assert reduced[0].item() == 3.0
+        dist.barrier()
+        AsyncCommHandler().check_clear()
+    finally:
+        watchdog.cancel()
+        uninit()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason='lack of gpu devices')
+def test_async_p2p_does_not_block_behind_collective():
+    launch_torchrun(2, _async_p2p_beside_collective_worker)
 
 
 def _barrier_worker():

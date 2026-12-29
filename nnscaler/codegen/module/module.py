@@ -817,6 +817,30 @@ class ModuleCodeGen(FuncEmission):
 
         return fb.code
 
+    def get_p2p_pairs(self) -> List[Tuple[int, int]]:
+        """
+        The runtime rank pairs that exchange tensors or objects point to point.
+        """
+        nreplica = self.runtime_ndevs // self.plan_ndevs
+        pairs = set()
+        for adapter in self.execplan.graph.select(ntype=IRAdapter):
+            for prim in adapter.prims:
+                if isinstance(prim, (MovePrim, ObjectMovePrim)):
+                    endpoints = [(prim.kwargs['src'], prim.kwargs['dst'])]
+                elif isinstance(prim, RDScatterPrim):
+                    endpoints = [(prim.kwargs['src'], dst) for dst in prim.kwargs['dsts']]
+                elif isinstance(prim, RDGatherPrim):
+                    endpoints = [(src, prim.kwargs['dst']) for src in prim.kwargs['srcs']]
+                else:
+                    continue
+                for src, dst in endpoints:
+                    if src is None or dst is None or src == dst:
+                        continue
+                    for replica in range(nreplica):
+                        shift = replica * self.plan_ndevs
+                        pairs.add((min(src, dst) + shift, max(src, dst) + shift))
+        return sorted(pairs)
+
     def emit_comm_groups(self):
         """
         Collect groups that all runtime devices initialize through init_groups.
@@ -833,6 +857,15 @@ class ModuleCodeGen(FuncEmission):
         for ranks in self.comm_groups:
             self.model_init_statements.append(f'comm_groups.append({list(ranks)})')
         self.model_init_statements.append('self.init_groups(ranks=comm_groups)')
+        p2p_pairs = self.get_p2p_pairs()
+        if p2p_pairs:
+            # Point-to-point transfers get their own communicators: an asynchronous
+            # send or receive must not queue behind a collective on a shared group.
+            self.model_init_statements.append('# point-to-point communication groups')
+            self.model_init_statements.append('p2p_pairs = []')
+            for pair in p2p_pairs:
+                self.model_init_statements.append(f'p2p_pairs.append({pair})')
+            self.model_init_statements.append('self.init_p2p_groups(pairs=p2p_pairs)')
         self.model_init_statements.append(' ')
 
     def init_attributes(self, node: IRCell) -> dict[str, dict[str, Any]]:

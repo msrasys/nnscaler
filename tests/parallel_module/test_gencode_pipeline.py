@@ -169,6 +169,31 @@ def test_gencode_correct_dataloader_order(tmp_path):
 
 
 @replace_all_device_with('cpu')
+def test_gencode_declares_p2p_groups_for_stage_transfers(tmp_path):
+    m = PPModule1(return_type=3)
+    m.train()
+    parallelize(
+        m,
+        {'data': torch.randn(64, 1024)},
+        pas_policy=lambda graph, cfg: pp_pas(graph, cfg, nlayers_per_stage=2),
+        compute_config=ComputeConfig(
+            2, 4,
+            constant_folding=False,
+            use_end2end=True,
+            pas_config=dict(pipeline_nmicros=2, pipeline_nstages=2, pipeline_scheduler='1f1b'),
+        ),
+        gen_savedir=tmp_path,
+        load_module=False,
+        reuse='override',
+    )
+    # Every rank declares the same pairs in the same order: one per scale unit.
+    for rank in range(2):
+        pairs = _gencode_contains(tmp_path, PPModule1, rank, r'p2p_pairs\.append\(\((\d+), (\d+)\)\)')
+        assert pairs == [('0', '1'), ('2', '3')]
+        assert len(_gencode_contains(tmp_path, PPModule1, rank, r'self\.init_p2p_groups\(pairs=p2p_pairs\)')) == 1
+
+
+@replace_all_device_with('cpu')
 def test_gencode_pipeline_deallocate_outputs_disabled(tmp_path):
     m = PPModule1(return_type=3)
     m.train()
