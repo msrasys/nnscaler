@@ -695,6 +695,8 @@ def isinstance_wrapper(instance, clz):
 
 @functools.wraps(orig_func.issubclass)
 def issubclass_wrapper(subclass, clz):
+    if orig_func.isinstance(subclass, orig_func.type) and subclass in wrapped_cls_to_orig_cls:
+        subclass = wrapped_cls_to_orig_cls[subclass]
     if _UNION_TYPE is not None and orig_func.isinstance(clz, _UNION_TYPE):
         clz = clz.__args__
     if orig_func.isinstance(clz, orig_func.tuple):

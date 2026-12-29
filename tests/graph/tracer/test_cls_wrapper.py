@@ -72,8 +72,11 @@ def test_isinstance_and_issubclass_wrapper_with_wrapped_cls_tuple():
             assert isinstance([1], (int, (list, tuple)))
             assert isinstance(t, (int, (list, tuple)))
             assert isinstance(x, (int, (ConcreteProxy, str)))
+            assert issubclass(list, (list, tuple))
+            assert issubclass(bool, int)
             assert issubclass(type([1]), (list, tuple))
             assert issubclass(type([1]), (int, (list, tuple)))
+            assert not issubclass(int, (list, tuple))
             assert not issubclass(type(1), (list, tuple))
             if sys.version_info >= (3, 10):
                 assert isinstance([1], list | tuple)
