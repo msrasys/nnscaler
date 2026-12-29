@@ -13,8 +13,6 @@ from nnscaler.utils import get_dynamic
 DICT_KEYS_TYPE = type({}.keys())
 DICT_VALUES_TYPE= type({}.values())
 DICT_ITEMS_TYPE= type({}.items())
-# The API version is process-wide. Autocast modes and dtypes are per context.
-_DEVICE_AWARE_AUTOCAST = torch.__version__ >= (2, 4, 0)
 
 
 class EmptyResult:
@@ -55,7 +53,7 @@ class AutocastInfo:
         torch.autocast_increment_nesting()
         # PyTorch 2.4+ provides device-aware APIs, avoiding deprecation warnings
         # on newer releases.
-        if _DEVICE_AWARE_AUTOCAST:
+        if torch.__version__ >= (2, 4, 0):
             cpu_enabled = torch.is_autocast_enabled('cpu')
             cpu_dtype = torch.get_autocast_dtype('cpu')
             cuda_enabled = torch.is_autocast_enabled('cuda')
