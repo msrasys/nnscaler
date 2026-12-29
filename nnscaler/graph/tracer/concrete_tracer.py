@@ -627,18 +627,25 @@ class ConcreteTracer(TracerBase):
             locations = tuple(deduplicated_locations)
             wrapped_leaf_leaves[func] = (locations, wrapped)
 
-        for clz, wrap_info in leaf_class.items():
-            if clz.__module__.startswith('_') and clz.__module__ != '__main__':
-                path = sys.modules.get(func.__module__[1:], sys.modules[func.__module__])
-            else:
-                path = sys.modules[clz.__module__]
-            wrapped = wrap_utils.create_wrapped_leaf_class(
-                clz,
-                replace_cls=wrap_info.replacement,
-                default_tracer=self if wrap_info.is_force_trace else None,
-            )
-            locations = (*wrap_info.extra_locs, wrap_utils.Location(path, clz.__name__))
-            wrapped_leaf_leaves[clz] = (locations, wrapped)
+        created_wrapped_classes = []
+        try:
+            for clz, wrap_info in leaf_class.items():
+                if clz.__module__.startswith('_') and clz.__module__ != '__main__':
+                    path = sys.modules.get(clz.__module__[1:], sys.modules[clz.__module__])
+                else:
+                    path = sys.modules[clz.__module__]
+                wrapped = wrap_utils.create_wrapped_leaf_class(
+                    clz,
+                    replace_cls=wrap_info.replacement,
+                    default_tracer=self if wrap_info.is_force_trace else None,
+                )
+                created_wrapped_classes.append(wrapped)
+                locations = (*wrap_info.extra_locs, wrap_utils.Location(path, clz.__name__))
+                wrapped_leaf_leaves[clz] = (locations, wrapped)
+        except BaseException:
+            for wrapped in created_wrapped_classes:
+                wrap_utils.wrapped_cls_to_orig_cls.pop(wrapped, None)
+            raise
 
         return wrapped_leaf_leaves
 
@@ -744,19 +751,6 @@ class ConcreteTracer(TracerBase):
         # use to track the autograd function classes with the wrapped apply method
         # {autograd_function_class: wrapped_autograd_function_apply}
         self.autograd_functions_mapping: dict[Type, Any] = {}
-        self.wrapped_leaf: Dict[Any, Tuple[Tuple[wrap_utils.Location,...], Any]] = self.get_wrapped_leaves(self.autowrap_leaf_function, self.autowrap_leaf_class)
-
-        # for the customized functions, we need to revert all the wrapped function to the original one to run it
-        # for the functions default wrapped, we don't revert to save time
-        for func in autowrap_leaf_function:
-            self.add_need_revert_function(func, self.wrapped_leaf.get(func, (None, None))[1])
-
-        # wrap all forward in the submodule to trace the module stack
-        # NOTE: temp disable the forward wrap, will add back later
-        for mod in self.root.modules():
-            wrapped = wrap_utils.create_wrapped_nn_module_func(self, mod, forward_function_name)
-            self.wrapped_leaf[mod.forward] = ((wrap_utils.Location(mod, forward_function_name),), wrapped)
-
         # make sure never_wrap_function are called right
         def wrap_never_wrap_function(func, *args, **kwargs):
             if self.patcher.patch_mode:
@@ -771,7 +765,22 @@ class ConcreteTracer(TracerBase):
                 kwargs = transform_recursively(kwargs, lambda x: x.value, target_types=ep.ConcreteProxy)
                 return func(*args, **kwargs)
 
+        wrapped_leaf: Dict[Any, Tuple[Tuple[wrap_utils.Location,...], Any]] = {}
         try:
+            wrapped_leaf = self.get_wrapped_leaves(self.autowrap_leaf_function, self.autowrap_leaf_class)
+            self.wrapped_leaf = wrapped_leaf
+
+            # for the customized functions, we need to revert all the wrapped function to the original one to run it
+            # for the functions default wrapped, we don't revert to save time
+            for func in autowrap_leaf_function:
+                self.add_need_revert_function(func, self.wrapped_leaf.get(func, (None, None))[1])
+
+            # wrap all forward in the submodule to trace the module stack
+            # NOTE: temp disable the forward wrap, will add back later
+            for mod in self.root.modules():
+                wrapped = wrap_utils.create_wrapped_nn_module_func(self, mod, forward_function_name)
+                self.wrapped_leaf[mod.forward] = ((wrap_utils.Location(mod, forward_function_name),), wrapped)
+
             with self.patcher:
                 for func, leaf_info in wrap_utils.default_never_wrap_function.items():
                     for loc in leaf_info.extra_locs:
@@ -816,6 +825,9 @@ class ConcreteTracer(TracerBase):
             for func in self.cached_function:
                 if func is not None:
                     func.cache_clear()
+            for _, wrapped in wrapped_leaf.values():
+                if orig_func.isinstance(wrapped, orig_func.type):
+                    wrap_utils.wrapped_cls_to_orig_cls.pop(wrapped, None)
 
         return self.graph
 

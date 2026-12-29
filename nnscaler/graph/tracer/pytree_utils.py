@@ -15,9 +15,7 @@ from ._pytree import *
 
 
 
-# if pytree is a ConcreteProxy, type(pytree) will return the type of ConcreteProxy.value
-# so here we need add additional check for ConcreteProxy.
-# this function will override the `_get_node_type` function defined in the original pytree code
+# Override `_get_node_type` defined in `_pytree` so patched `type()` does not unwrap proxies.
 def _get_node_type(pytree: _pytree.PyTree) -> Any:
     # The patched type() unwraps proxies. A tree must instead see the
     # proxy as a leaf, even when its value is a named tuple. Only tuple

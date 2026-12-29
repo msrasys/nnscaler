@@ -817,8 +817,10 @@ class TreeSpec:
         return subtrees
 
     def unflatten(self, leaves: Iterable[Any]) -> PyTree:
-        # Child slices are ordinary lists. Avoid calling the tracer's
-        # patched isinstance(list, tuple) for each child in a large tree.
+        # Fast-path ordinary lists, including the `leaves[start:end]` slices passed to recursive child calls,
+        # so large trees avoid calling the tracer's patched `isinstance` on every node.
+        # Keep the `isinstance` fallback for non-list inputs such as a `ConcreteProxy` wrapping a list/tuple,
+        # avoiding spurious `list(...)` FX nodes during tracing.
         if _orig.type(leaves) is not _orig.list and not isinstance(leaves, (list, tuple)):
             leaves = list(leaves)
         if len(leaves) != self.num_leaves:
