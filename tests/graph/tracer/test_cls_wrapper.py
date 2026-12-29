@@ -61,13 +61,34 @@ def test_wrapped_cls_registry_cleaned_after_trace():
 
 @replace_all_device_with('cpu')
 def test_isinstance_and_issubclass_wrapper_with_wrapped_cls_tuple():
+    import sys
+    from nnscaler.graph.tracer.concrete_proxy import ConcreteProxy
+
     class CheckModule(torch.nn.Module):
         def forward(self, x):
             t = tuple(x)
             assert isinstance([1], (list, tuple))
             assert isinstance(t, (list, tuple))
+            assert isinstance([1], (int, (list, tuple)))
+            assert isinstance(t, (int, (list, tuple)))
+            assert isinstance(x, (int, (ConcreteProxy, str)))
             assert issubclass(type([1]), (list, tuple))
+            assert issubclass(type([1]), (int, (list, tuple)))
             assert not issubclass(type(1), (list, tuple))
+            if sys.version_info >= (3, 10):
+                assert isinstance([1], list | tuple)
+                assert isinstance(t, list | tuple)
+                assert isinstance([1], (str, list | tuple))
+                assert isinstance(x, ConcreteProxy | int)
+                assert isinstance(None, int | None)
+                assert issubclass(type([1]), list | tuple)
+            for fn, args in ((isinstance, (1, [int, str])), (issubclass, (type(1), [int, str]))):
+                try:
+                    fn(*args)
+                except TypeError as exc:
+                    assert "arg 2 must be a" in str(exc)
+                else:
+                    raise AssertionError(f"{fn.__name__} should reject list arg 2")
             return x + 1
 
     to_fx_graph(CheckModule(), {'x': torch.tensor([1.0, 2.0])})

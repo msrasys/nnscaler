@@ -8,6 +8,7 @@ import functools
 import operator
 import importlib
 
+import types
 from types import MethodType, ModuleType
 from typing import Any, Dict, Optional, Type, List, Callable, Union, TYPE_CHECKING, Tuple
 
@@ -642,29 +643,50 @@ def torch_assert_wrapper(condition, message):
     return orig_func.isinstance(condition, message)
 
 
-def _unwrap_cls_tuple(clz):
-    for c in clz:
-        if c in wrapped_cls_to_orig_cls:
-            return orig_func.tuple(wrapped_cls_to_orig_cls.get(aclz, aclz) for aclz in clz)
+_UNION_TYPE = getattr(types, 'UnionType', None)
+
+
+def _unwrap_cls(clz):
+    if _UNION_TYPE is not None and orig_func.isinstance(clz, _UNION_TYPE):
+        return _unwrap_cls_tuple(clz.__args__)
+    if orig_func.isinstance(clz, orig_func.tuple):
+        return _unwrap_cls_tuple(clz)
+    if orig_func.isinstance(clz, orig_func.type) and clz in wrapped_cls_to_orig_cls:
+        return wrapped_cls_to_orig_cls[clz]
     return clz
+
+
+def _unwrap_cls_tuple(clz):
+    for i, c in orig_func.enumerate(clz):
+        unwrapped = _unwrap_cls(c)
+        if unwrapped is not c:
+            return (*clz[:i], unwrapped, *(_unwrap_cls(aclz) for aclz in clz[i + 1:]))
+    return clz
+
+
+def _contains_cls(clz, target):
+    for c in clz:
+        if c is target or (orig_func.isinstance(c, orig_func.tuple) and _contains_cls(c, target)):
+            return True
+    return False
 
 
 @functools.wraps(orig_func.isinstance)
 def isinstance_wrapper(instance, clz):
-    if orig_func.type(clz) in (slice, tuple, list, orig_func.slice, orig_func.tuple, orig_func.list):
+    if _UNION_TYPE is not None and orig_func.isinstance(clz, _UNION_TYPE):
+        clz = clz.__args__
+    if orig_func.isinstance(clz, orig_func.tuple):
         clz = _unwrap_cls_tuple(clz)
         # use _orig_isinstance(clz, Iterable) will cause an endless recursive loop
-        for cls in (object, cct.ConcreteProxy):
-            if cls in clz and orig_func.isinstance(instance, cls):
-                return True
         if orig_func.isinstance(instance, cct.ConcreteProxy):
+            if _contains_cls(clz, object) or _contains_cls(clz, cct.ConcreteProxy):
+                return True
             return orig_func.isinstance(instance.value, clz)
-        else:
-            return orig_func.isinstance(instance, clz)
+        return orig_func.isinstance(instance, clz)
     else:
         if clz in (object, cct.ConcreteProxy):
             return orig_func.isinstance(instance, clz)
-        if clz in wrapped_cls_to_orig_cls:
+        if orig_func.isinstance(clz, orig_func.type) and clz in wrapped_cls_to_orig_cls:
             clz = wrapped_cls_to_orig_cls[clz]
         if orig_func.isinstance(instance, cct.ConcreteProxy):
             instance = instance.value
@@ -673,11 +695,13 @@ def isinstance_wrapper(instance, clz):
 
 @functools.wraps(orig_func.issubclass)
 def issubclass_wrapper(subclass, clz):
-    if orig_func.type(clz) in (slice, tuple, list, orig_func.slice, orig_func.tuple, orig_func.list):
+    if _UNION_TYPE is not None and orig_func.isinstance(clz, _UNION_TYPE):
+        clz = clz.__args__
+    if orig_func.isinstance(clz, orig_func.tuple):
         clz = _unwrap_cls_tuple(clz)
         return orig_func.issubclass(subclass, clz)
     else:
-        if clz in wrapped_cls_to_orig_cls:
+        if orig_func.isinstance(clz, orig_func.type) and clz in wrapped_cls_to_orig_cls:
             clz = wrapped_cls_to_orig_cls[clz]
         return orig_func.issubclass(subclass, clz)
 
