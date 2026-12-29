@@ -17,7 +17,7 @@ from nnscaler.flags import CompileFlag
 from nnscaler.graph.parser import AttrSaveLevel, parse_fx_module
 from nnscaler.graph.tracer import concrete_trace
 from nnscaler.graph.tracer.wrap_utils import Location, is_autograd_apply, LeafWrapInfo
-from nnscaler.graph.tracer.torch_fx_patcher import side_effectful_inplace_ops
+from nnscaler.graph.tracer.torch_fx_patcher import side_effectful_inplace_ops, is_side_effectful_inplace_method
 from nnscaler.utils import load_type
 
 import nnscaler.runtime.function as cube_rt_function
@@ -88,7 +88,7 @@ def _rewrite_inplace_ops(traced_model: torch.fx.GraphModule):
         if (
             (n.op == "call_method" and n.target.endswith("_") and not n.target.endswith("__"))
             and n.args[0].meta.get('type', None) == torch.Tensor
-        ) or (n.op == "call_function" and n.target in side_effectful_inplace_ops):
+        ) or (n.op == "call_function" and n.target in side_effectful_inplace_ops) or is_side_effectful_inplace_method(n):
             # setitem is a special inplace operator that returns None instead of the first modified argument,
             # to make it align with SSA format, we use cube runtime function to return the first argument
             if n.op == "call_function" and n.target == operator.setitem:

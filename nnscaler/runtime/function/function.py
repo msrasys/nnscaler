@@ -392,6 +392,12 @@ def setitem(__a, *__bc):
     return __a
 
 
+def dict_update(mapping: dict, entries: dict) -> dict:
+    """`mapping.update(entries)` that returns the updated mapping (SSA form, like `setitem`)."""
+    mapping.update(entries)
+    return mapping
+
+
 def dict_keys(d: dict):
     return tuple(d.keys())
 
