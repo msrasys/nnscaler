@@ -37,25 +37,24 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
         # If the model is trained from scratch, this flag will be None.
         self._fp32_params_loaded = None
 
-    def after_setup(self, trainer: 'Trainer') -> None:
+    def _bind_gradient_scaling(self, is_root: bool = True) -> None:
         """
-        Here we override the clip_gnorm and scale_grads methods in the optimizer.
-        Reason:
-        1. The original clip_gnorm and scale_grads methods apply to bf16 grads, which is not what we want.
-           We need to apply them to fp32 grads.
-        2. Combine the multiply_factors of clip_gnorm and scale_grads. So only one muliply is needed.
-           This can mitigate the precision loss caused by multiple multiplications.
-        Assumption:
-        `clip_gnorm` is called immediately after `scale_grads` in training loop.
+        Override `clip_gnorm` and `scale_grads` on the root optimizer so scaling
+        factors accumulate in `_multiply_factor` and apply once to FP32 master
+        gradients during `step()`.
         """
-        if trainer.optimizer is self:
-            # don't override when using HybridOptimizer
-            trainer.optimizer._clip_gnorm = trainer.optimizer.clip_gnorm
-            trainer.optimizer.clip_gnorm = self.overrided_clip_gnorm
-            trainer.optimizer._scale_grads = trainer.optimizer.scale_grads
-            trainer.optimizer.scale_grads = self.overrided_scale_grads
+        if getattr(self, '_gradient_scaling_bound', False):
+            return
+        self._gradient_scaling_bound = True
+        if is_root:
+            # don't override when used as a child inside HybridOptimizer
+            self._clip_gnorm = self.clip_gnorm
+            self.clip_gnorm = self.overrided_clip_gnorm
+            self._scale_grads = self.scale_grads
+            self.scale_grads = self.overrided_scale_grads
 
-        # step method is overrided below to apply the scaling factor
+    def after_setup(self, trainer: 'Trainer') -> None:
+        self._bind_gradient_scaling(is_root=(trainer.optimizer is self))
 
     @classmethod
     def build_fp32_params(cls, params: list[torch.nn.Parameter]) -> list[torch.nn.Parameter]:
@@ -81,9 +80,11 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
 
     def zero_grad(self, set_to_none: bool = True):
         """
-        Clears the gradients of all optimized parameters.
+        Clears the gradients of all optimized parameters and resets any pending
+        delayed gradient scale factor (e.g. from an aborted/skipped step).
         Will ignore `set_to_none` and always set fp16 grads and fp32 grads to None.
         """
+        self._multiply_factor = 1.0
         for p in self.f16_params:
             p.grad = None
         for p32 in self.fp32_params:

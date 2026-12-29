@@ -2290,6 +2290,9 @@ def build_optimizer(
                     p.grad.mul_(scale)
 
     optimizer.scale_grads = types.MethodType(_scale_grads, optimizer)
+    optimizer._sync_grad_required_fn = _sync_grad_required
+    if hasattr(optimizer, '_bind_gradient_scaling'):
+        optimizer._bind_gradient_scaling(is_root=True)
 
     def _register_reducer_pre_hook(self, fn: Callable[[Reducer, torch.Tensor], None]):
         for m in parallel_modules:
