@@ -33,7 +33,7 @@ import nnscaler
 from nnscaler.cli.trainer import Trainer, TrainerArgs
 from nnscaler.cli.serialization import Checkpointer, IndexCheckpointFormat, register_serialization_runner
 from nnscaler.parallel import _merge_state_dicts, _trim_module_merged_state_dict, _trim_optimizer_merged_state_dict
-from nnscaler.runtime.checkpoint import _LazyRegion
+from nnscaler.runtime.checkpoint import _LazyRegion, _align_merged_optimizer_state, _finalize_optimizer_layout
 from nnscaler.runtime.io import MappedTensorDeallocator
 from nnscaler.utils import is_running_distributed, load_type
 
@@ -113,9 +113,11 @@ def _trim_merged_checkpoint(train_args: TrainerArgs, merged_state_dict, rank: in
         device='cpu'
     )
     sharded_state_dict['optimizer'] = _trim_optimizer_merged_state_dict(
-        trainer.model, trainer.optimizer._extra_state, merged_state_dict['optimizer'],
+        trainer.model, trainer.optimizer._extra_state,
+        _align_merged_optimizer_state(trainer.optimizer, merged_state_dict['optimizer']),
         device='cpu'
     )
+    _finalize_optimizer_layout(trainer.optimizer, sharded_state_dict['optimizer'])
     sharded_state_dict['train_args'] = train_args.to_dict()
     sharded_state_dict['train_args'].setdefault('checkpoint', {})['save_type'] = 'sharded'
     # discard rng_states for merged state dict
