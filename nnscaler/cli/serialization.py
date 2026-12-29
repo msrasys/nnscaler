@@ -388,6 +388,9 @@ class IndexCheckpointFormat:
         limit = cls.parse_size(max_shard_size)
         path.parent.mkdir(parents=True, exist_ok=True)
         index, tasks = cls.plan_shards(obj, path, limit)
+        # Invalidate any pre-existing index before overwriting shards so a mid-save failure
+        # cannot leave an old index pointing to a mix of old and new shards.
+        path.unlink(missing_ok=True)
         for shard_path, part, est_bytes, materialize_required in tasks:
             if est_bytes > limit:
                 logger.warning(

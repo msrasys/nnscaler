@@ -375,11 +375,17 @@ class _ModuleStateReader:
             # The parameter lives in [pstart, pend) of a reducer bucket that is spread over `ranks`.
             opt_idx, pstart, pend, _ = opt_idx
             ranks, bucket_size = extra.opt_idx2ranks[opt_idx]
+            present = [bool(self.optimizer_states[r]['state'].get(opt_idx)) for r in ranks]
+            if not any(present):
+                continue
+            if not all(present):
+                raise ValueError(
+                    f"Inconsistent optimizer state for bucket {opt_idx}: "
+                    f"present on ranks {[r for r, ok in zip(ranks, present) if ok]}, expected ranks {ranks}"
+                )
             slice_len, total = pend - pstart, math.prod(meta.sub_shape)
             for i, r in enumerate(ranks):
-                state = self.optimizer_states[r]['state'].get(opt_idx)
-                if not state:
-                    continue
+                state = self.optimizer_states[r]['state'][opt_idx]
                 if extra.zero == 1:
                     # Each rank holds one equal chunk of the whole bucket.
                     chunk = bucket_size // len(ranks)
