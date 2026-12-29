@@ -170,7 +170,7 @@ def _list_rank_files(source: Path, checkpointer: Checkpointer) -> list[Path]:
     return [rank_files[r] for r in range(len(rank_files))]
 
 
-def _assign_shards(tasks: list[tuple[Path, dict, int]], world_size: int) -> list[list[int]]:
+def _assign_shards(tasks: list[tuple[Path, dict, int, bool]], world_size: int) -> list[list[int]]:
     # Assign largest shards first using a (assigned_bytes, rank) min-heap.
     # Ties break by rank id so every worker computes the exact same schedule.
     loads = [(0, rank) for rank in range(world_size)]
@@ -269,15 +269,18 @@ def _merge_to_index(
     written: list[Path] = []
     try:
         for idx in my_indices:
-            shard_path, part, est_bytes = tasks[idx]
+            shard_path, part, est_bytes, materialize_required = tasks[idx]
             if est_bytes > max_shard_size:
                 logger.warning(
                     "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
                     shard_path, est_bytes, max_shard_size,
                 )
             written.append(shard_path)
-            IndexCheckpointFormat.save_shard(part, shard_path, save_part)
-            _evict_tensors(deallocator, part)
+            IndexCheckpointFormat.save_shard(
+                part, shard_path, save_part, materialize_required=materialize_required,
+            )
+            if materialize_required:
+                _evict_tensors(deallocator, part)
     except BaseException:
         for shard_path in written:
             shard_path.unlink(missing_ok=True)

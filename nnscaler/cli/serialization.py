@@ -285,8 +285,8 @@ class IndexCheckpointFormat:
     @classmethod
     def plan_shards(
         cls, obj: dict, path: Path, max_shard_size: int, *, shard_token: str | None = None,
-    ) -> tuple[dict[str, list[str]], list[tuple[Path, dict, int]]]:
-        """Plan index JSON metadata and per-shard `(file_path, shard_dict, est_bytes)` tasks."""
+    ) -> tuple[dict[str, list[str]], list[tuple[Path, dict, int, bool]]]:
+        """Plan index JSON metadata and per-shard `(file_path, shard_dict, est_bytes, materialize_required)` tasks."""
         if max_shard_size <= 0:
             raise ValueError("max_shard_size must be positive")
         if not isinstance(obj, dict):
@@ -308,19 +308,40 @@ class IndexCheckpointFormat:
         sections['metadata'] = metadata
 
         index: dict[str, list[str]] = {}
-        tasks: list[tuple[Path, dict, int]] = []
+        tasks: list[tuple[Path, dict, int, bool]] = []
         for section, data in sections.items():
+            if section == 'metadata':
+                # Metadata (e.g. dataloader state) can be deeply nested; save it as one file
+                # without recursively walking it for tensor sizing, materialization, or eviction.
+                if data:
+                    shard_path = path.with_name(f'{prefix}.metadata.00000{inner_suffix}')
+                    index[section] = [shard_path.name]
+                    tasks.append((shard_path, data, 0, False))
+                else:
+                    index[section] = []
+                continue
             index[section] = []
             for i, (part, est_bytes) in enumerate(cls._split_dict(data, max_shard_size)):
                 shard_path = path.with_name(f'{prefix}.{section}.{i:05d}{inner_suffix}')
                 index[section].append(shard_path.name)
-                tasks.append((shard_path, part, est_bytes))
+                tasks.append((shard_path, part, est_bytes, True))
         return index, tasks
 
     @classmethod
-    def save_shard(cls, part: dict, shard_path: Path, save_func: _SaveProc) -> None:
+    def save_shard(
+        cls, part: dict, shard_path: Path, save_func: _SaveProc, *, materialize_required: bool = True,
+    ) -> None:
+        """
+        Save a single shard to disk.
+
+        Args:
+            part (dict): The shard data to save.
+            shard_path (Path): The path to save the shard to.
+            save_func (_SaveProc): The function to use for saving the shard.
+            materialize_required (bool, optional): Whether the shard needs to be materialized before saving. Defaults to True.
+        """
         shard_path.parent.mkdir(parents=True, exist_ok=True)
-        save_func(cls._materialize(part), shard_path)
+        save_func(cls._materialize(part) if materialize_required else part, shard_path)
 
     @staticmethod
     def write_index(path: Path, index: dict[str, list[str]]) -> None:
@@ -367,13 +388,13 @@ class IndexCheckpointFormat:
         limit = cls.parse_size(max_shard_size)
         path.parent.mkdir(parents=True, exist_ok=True)
         index, tasks = cls.plan_shards(obj, path, limit)
-        for shard_path, part, est_bytes in tasks:
+        for shard_path, part, est_bytes, materialize_required in tasks:
             if est_bytes > limit:
                 logger.warning(
                     "Checkpoint shard %s is %d bytes, exceeding max_shard_size=%d bytes.",
                     shard_path, est_bytes, limit,
                 )
-            cls.save_shard(part, shard_path, save_part)
+            cls.save_shard(part, shard_path, save_part, materialize_required=materialize_required)
         cls.write_index(path, index)
 
 
