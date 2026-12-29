@@ -1,6 +1,7 @@
 #  Copyright (c) Microsoft Corporation.
 #  Licensed under the MIT License.
 
+from functools import lru_cache
 from typing import Any, TypedDict
 import contextlib
 import os
@@ -10,6 +11,7 @@ import base64
 import copy
 
 import torch
+from torch.torch_version import TorchVersion
 from safetensors.torch import save_file
 from safetensors import safe_open
 
@@ -30,6 +32,13 @@ class _Index:
         return f"_Index({self.index})"
 
 
+@lru_cache(maxsize=1)
+def _torch_load_supports_mmap(version: TorchVersion) -> bool:
+    # TorchVersion parses both operands on every comparison. Split checkpoints
+    # otherwise pay for this separately on every rank and every payload.
+    return version >= (2, 1)
+
+
 def torch_load(f, **kwargs) -> Any:
     """
     `torch.load` that memory-maps the file so tensors are paged in on demand and the
@@ -41,8 +50,9 @@ def torch_load(f, **kwargs) -> Any:
     SIGBUS, whereas unlinking or renaming over it is safe. Writers in this project therefore
     unlink first (`torch_save`, `save`).
     """
-    if torch.__version__ >= (2, 1) and isinstance(f, (str, os.PathLike)) and zipfile.is_zipfile(f):
-        kwargs.setdefault('mmap', True)
+    if ('mmap' not in kwargs and _torch_load_supports_mmap(torch.__version__)
+            and isinstance(f, (str, os.PathLike)) and zipfile.is_zipfile(f)):
+        kwargs['mmap'] = True
     return torch.load(f, **kwargs)
 
 

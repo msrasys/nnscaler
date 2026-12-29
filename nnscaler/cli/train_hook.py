@@ -195,9 +195,11 @@ class TrainHook:
         Args:
             checkpoint: the checkpoint loaded. Its `model` and `optimizer` entries follow
                 `checkpoint['train_args']['checkpoint']['save_type']`:
-                merged: a full state dict,
+                merged: full dictionaries, or destination-local dictionaries when already
+                trimmed for save_memory. Automatic rank-file migrations use this form.
                 sharded / deduped: this rank's state dict,
-                reshard: lists of all ranks' state dicts(resumed from rank files whose layout changed).
+                reshard: lists of source rank dictionaries when with_merged=False explicitly
+                requests the rank-file representation and the layout changed.
         """
 
     def after_load_checkpoint(self, trainer: 'Trainer', checkpoint: Dict[str, Any]) -> None:
