@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import device
 from torch.autograd.graph import saved_tensors_hooks
+from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 
 from nnscaler.graph.parser import FxModuleParser
 
@@ -965,6 +966,10 @@ class CubeModule(torch.nn.Module):
         full_states = full_optim_state_dict['state']
 
         if zero_idx_maps is not None:
+            # pieces() validates full coverage, so ordinary CPU scratch needs
+            # no zero fill. Keep the zeros factory under dispatch modes: disk
+            # workspaces use it to distinguish bounded scratch from outputs.
+            scratch = torch.zeros if _get_current_dispatch_mode_stack() else torch.empty
             buckets = _OptimizerBuckets(
                 fullmaps, optim_state_dicts, [m[3] if len(m) > 3 else None for m in zero_idx_maps])
 
@@ -983,7 +988,7 @@ class CubeModule(torch.nn.Module):
                         if key == 'step':
                             result[key] = value.cpu().clone() if isinstance(value, torch.Tensor) else value
                         else:
-                            result[key] = torch.empty(meta.sub_shape, dtype=value.dtype, device='cpu')
+                            result[key] = scratch(meta.sub_shape, dtype=value.dtype, device='cpu')
                 for key, tensor in result.items():
                     if key != 'step':
                         tensor.view(-1)[lo:hi].copy_(part[key][offset:offset + hi - lo])

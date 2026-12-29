@@ -199,7 +199,7 @@ class FlattenParamInfo:
             torch.cuda.synchronize()
         return flat_tensors
 
-    def unflatten(self, tensor: torch.Tensor, *, device=None) -> list[torch.Tensor]:
+    def unflatten(self, tensor: torch.Tensor, *, device=None, copy: bool = True) -> list[torch.Tensor]:
         """
         Unflatten the given tensor into a list of tensors
         Args:
@@ -207,6 +207,8 @@ class FlattenParamInfo:
                 Note this tensor must be in the same order as `self.get_embeded_params()`
             device: the device of the result tensors,
                 if None, use the device of the input tensor
+            copy: by default each result has independent storage. If False,
+                allow same-device views for an immediate copy to another device.
         """
         if tensor is None:
             raise ValueError("tensor should not be None")
@@ -224,14 +226,13 @@ class FlattenParamInfo:
 
         for info in self.params_info.values():
             if info.bucket_param_buffer_start >= opt_start and info.bucket_param_buffer_end <= opt_end:
-                param_tensor = torch.empty(info.shape, dtype=tensor.dtype, device=device, pin_memory=cuda_to_cpu)
-                param_tensor.view(-1).copy_(
-                    tensor[
-                        info.bucket_param_buffer_start - opt_start:
-                        info.bucket_param_buffer_start - opt_start + param_tensor.numel()
-                    ],
-                    non_blocking=True
-                )
+                start = info.bucket_param_buffer_start - opt_start
+                piece = tensor[start:start + math.prod(info.shape)]
+                if not copy and tensor.device == device:
+                    param_tensor = piece.view(info.shape)
+                else:
+                    param_tensor = torch.empty(info.shape, dtype=tensor.dtype, device=device, pin_memory=cuda_to_cpu)
+                    param_tensor.view(-1).copy_(piece, non_blocking=True)
                 tensors.append(param_tensor)
 
         # non-blocking copy may need synchronization

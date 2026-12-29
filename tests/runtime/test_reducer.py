@@ -269,6 +269,11 @@ def test_flatten_param_info_dtype():
     assert unflattened[0].equal(torch.zeros(2, dtype=torch.float32))
     assert unflattened[1].equal(tensor)
 
+    borrowed = flatten_info.unflatten(flattened, copy=False)
+    flattened.fill_(42)
+    assert all(t.eq(42).all() for t in borrowed)
+    assert unflattened[1].equal(tensor)  # the default still owns independent storage
+
     flattened = flatten_info.flatten([None, tensor], dtype=torch.float64, device='cpu')
     assert flattened.dtype == torch.float64
     assert flattened.equal(torch.tensor([0, 0, 1, 2], dtype=torch.float64))

@@ -189,3 +189,17 @@ def test_hybrid_reshard_remaps_local_ids_without_changing_group_options(make_mod
     _step(source, src_opt)
     _step(target, dst_opt)
     assert_equal(source.state_dict(), target.state_dict())
+
+
+def test_load_reuses_target_group_ids_without_exporting_live_state(make_model, monkeypatch):
+    model, optimizer = make_model()
+    _step(model, optimizer)
+    saved = copy.deepcopy(optimizer.state_dict())
+
+    def unexpected_export():
+        pytest.fail('Loading should not flatten the destination optimizer state')
+
+    for child in optimizer.optimizers:
+        monkeypatch.setattr(child, 'state_dict', unexpected_export)
+    optimizer.load_state_dict(saved)
+    _step(model, optimizer)
