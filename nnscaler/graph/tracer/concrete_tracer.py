@@ -816,6 +816,9 @@ class ConcreteTracer(TracerBase):
             for func in self.cached_function:
                 if func is not None:
                     func.cache_clear()
+            for _, wrapped in self.wrapped_leaf.values():
+                if orig_func.isinstance(wrapped, orig_func.type):
+                    wrap_utils.wrapped_cls_to_orig_cls.pop(wrapped, None)
 
         return self.graph
 

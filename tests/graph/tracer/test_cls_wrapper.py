@@ -41,3 +41,33 @@ def test_cls_wrapper():
     #     linear_bias = self.linear.bias
     #     linear = torch._C._nn.linear(fill, linear_weight, linear_bias);  fill = linear_weight = linear_bias = None
     #     return linear
+
+
+@replace_all_device_with('cpu')
+def test_wrapped_cls_registry_cleaned_after_trace():
+    from nnscaler.graph.tracer import wrap_utils
+
+    before = set(wrap_utils.wrapped_cls_to_orig_cls.keys())
+    module = torch.nn.Linear(3, 5)
+
+    for _ in range(2):
+        to_fx_graph(module, {'input': torch.randn(2, 3)})
+        assert set(wrap_utils.wrapped_cls_to_orig_cls.keys()) == before
+
+    with pytest.raises(RuntimeError):
+        to_fx_graph(module, {'input': torch.randn(2, 4)})
+    assert set(wrap_utils.wrapped_cls_to_orig_cls.keys()) == before
+
+
+@replace_all_device_with('cpu')
+def test_isinstance_and_issubclass_wrapper_with_wrapped_cls_tuple():
+    class CheckModule(torch.nn.Module):
+        def forward(self, x):
+            t = tuple(x)
+            assert isinstance([1], (list, tuple))
+            assert isinstance(t, (list, tuple))
+            assert issubclass(type([1]), (list, tuple))
+            assert not issubclass(type(1), (list, tuple))
+            return x + 1
+
+    to_fx_graph(CheckModule(), {'x': torch.tensor([1.0, 2.0])})

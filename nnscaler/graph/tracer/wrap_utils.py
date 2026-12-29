@@ -642,14 +642,17 @@ def torch_assert_wrapper(condition, message):
     return orig_func.isinstance(condition, message)
 
 
+def _unwrap_cls_tuple(clz):
+    for c in clz:
+        if c in wrapped_cls_to_orig_cls:
+            return orig_func.tuple(wrapped_cls_to_orig_cls.get(aclz, aclz) for aclz in clz)
+    return clz
+
+
 @functools.wraps(orig_func.isinstance)
 def isinstance_wrapper(instance, clz):
     if orig_func.type(clz) in (slice, tuple, list, orig_func.slice, orig_func.tuple, orig_func.list):
-        clz_wrapped = []
-        for wrapped_type, orig_type in wrapped_cls_to_orig_cls.items():
-            if wrapped_type in clz:
-                clz_wrapped.append(orig_type)
-        clz = (*clz_wrapped, *(aclz for aclz in clz if aclz not in wrapped_cls_to_orig_cls))
+        clz = _unwrap_cls_tuple(clz)
         # use _orig_isinstance(clz, Iterable) will cause an endless recursive loop
         for cls in (object, cct.ConcreteProxy):
             if cls in clz and orig_func.isinstance(instance, cls):
@@ -671,11 +674,7 @@ def isinstance_wrapper(instance, clz):
 @functools.wraps(orig_func.issubclass)
 def issubclass_wrapper(subclass, clz):
     if orig_func.type(clz) in (slice, tuple, list, orig_func.slice, orig_func.tuple, orig_func.list):
-        clz_wrapped = []
-        for wrapped_type, orig_type in wrapped_cls_to_orig_cls.items():
-            if wrapped_type in clz:
-                clz_wrapped.append(orig_type)
-        clz = (*clz_wrapped, *(aclz for aclz in clz if aclz not in wrapped_cls_to_orig_cls))
+        clz = _unwrap_cls_tuple(clz)
         return orig_func.issubclass(subclass, clz)
     else:
         if clz in wrapped_cls_to_orig_cls:
