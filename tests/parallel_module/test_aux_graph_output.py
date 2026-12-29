@@ -11,7 +11,7 @@ import torch
 from torch.distributed.elastic.multiprocessing.errors import ChildFailedError
 
 import nnscaler
-import nnscaler.policies as policies
+import nnscaler.policies.fn_plan as policies
 from nnscaler import ComputeConfig, build_optimizer, parallelize
 from nnscaler.graph.graph import IRGraph
 from nnscaler.graph.segment import IRSegment

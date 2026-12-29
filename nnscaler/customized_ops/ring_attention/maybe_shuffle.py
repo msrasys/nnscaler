@@ -11,7 +11,7 @@ from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.graph.parser.register import register_op, EmitContext
 from nnscaler.runtime.device import DeviceGroup
 
-from .varlen_utils import shuffle_varlen, unshuffle_varlen
+from .varlen_utils import profile_cu_seqlens, shuffle_varlen, unshuffle_varlen
 
 
 def _get_cp_ranks(process_group) -> List[int]:
@@ -90,13 +90,15 @@ def maybe_anno(hidden_states, cu_seqlens, *args, **kwargs) -> str:
 
 
 def input_gen_fn(node: IRDimops):
-    hidden_states = node.inputs()[0]
+    hidden_states, cu_seqlens = node.inputs()[:2]
     device = torch.cuda.current_device()
-    seqlen = hidden_states.shape[0]
-    return (
-        torch.randn(hidden_states.shape, dtype=hidden_states.dtype, device=device, requires_grad=hidden_states.requires_grad),
-        torch.tensor([0, seqlen], dtype=torch.int32, device=device),
-    )
+    if hidden_states.dtype == torch.bool:
+        # Auxiliary token masks use the same sequence permutation as activations.
+        values = torch.randint(2, hidden_states.shape, dtype=torch.bool, device=device)
+    else:
+        values = torch.randn(hidden_states.shape, dtype=hidden_states.dtype, device=device,
+                             requires_grad=hidden_states.requires_grad)
+    return values, profile_cu_seqlens(hidden_states.shape[0], cu_seqlens.shape, None, device)
 
 
 register_op(maybe_anno, emit_fn=emit_ring, input_gen_fn=input_gen_fn)(wrap_maybe_shuffle)

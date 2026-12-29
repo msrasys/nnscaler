@@ -16,6 +16,7 @@ from nnscaler.ir.operator import IRBpOperation, IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
 from nnscaler.ir.adapter.prim import (
     CollectivePrim, MovePrim, ObjectMovePrim, RDScatterPrim, RDGatherPrim,
+    dynamic_shape_template,
 )
 
 from nnscaler.graph.graph import IRSegment
@@ -150,7 +151,7 @@ class ModuleCodeGen(FuncEmission):
             '########## Generated Model Code ###########',
             'from typing import *',
             'from pathlib import Path',
-            'import torch', 'import torch.utils.checkpoint as ckpt',
+            'import torch',
             'import nnscaler', 'import nnscaler.flags',
             'import nnscaler.runtime.function',
             'import nnscaler.runtime.device',
@@ -582,6 +583,7 @@ class ModuleCodeGen(FuncEmission):
                 codes = self.emit_adapter(
                     node, prefix_attr='self.', async_op=CompileFlag.async_comm,
                     autograd_extra_args=self._autograd_extra_args,
+                    use_shape_args=True,
                 )
             elif isinstance(node, IRWeightReducer):
                 self.init_reducer(node, device, param_first_used_pos, param_num_segments, as_parallel_module)
@@ -609,6 +611,11 @@ class ModuleCodeGen(FuncEmission):
                         args.append(self.tensor_name(t, strip_star=False))
                 else:
                     args.append(self.tensor_name(t, strip_star=False))
+            if isinstance(node, IRAdapter) and not node.is_custom_autograd:
+                args.extend(
+                    f'{self.shape_arg_name(i)}={t!r}' for i, p in enumerate(node.prims)
+                    if (t := dynamic_shape_template(p)) is not None
+                )
             node_args.append(args)
 
         if outfile_attr_meta_map:
@@ -998,7 +1005,7 @@ class ModuleCodeGen(FuncEmission):
             'tensor_4444 = torch.sum(tensor_3333)',
             'def recompute(...):',
             '    return ...',
-            'tensor_5555 = torch.utils.checkpoint(recompute, tensor_4444)',
+            'tensor_5555 = nnscaler.runtime.function.checkpoint(recompute, tensor_4444)',
             'tensor_4444 = None',   # if in dataflow there is no more reference
             # no return statement
         ]
@@ -1265,8 +1272,8 @@ class ModuleCodeGen(FuncEmission):
             tensor_3333 = torch.view(tensor_2222, size=[3,6,9])
             tensor_2222 = None      # no more reference
             return tensor_3333
-        # in the beginning we have `import torch.utils.checkpoint as ckpt`
-        tensor_4444 = ckpt.checkpoint(recompute, tensor_1111)
+        # nnscaler.runtime.function.checkpoint marks the replay in backward, where hooks are skipped
+        tensor_4444 = nnscaler.runtime.function.checkpoint(recompute, tensor_1111)
         ```
 
         REMARK:
@@ -1310,7 +1317,7 @@ class ModuleCodeGen(FuncEmission):
             fb.insert_body(f'return {output_names_tuple}')
         codes = [''] + fb.code + ['']
         codes.append(
-            f'{output_names_tuple} = ckpt.checkpoint(recompute, {input_names_tuple}, use_reentrant=False)'
+            f'{output_names_tuple} = nnscaler.runtime.function.checkpoint(recompute, {input_names_tuple})'
         )
 
         return codes

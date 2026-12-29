@@ -27,7 +27,9 @@ def _read(method, maps, states, zero):
     extras = [
         SimpleNamespace(param_area_map=m, origin_shared_param_names=[],
                         model_idx2opt_idx=z[0], opt_idx2ranks=z[1], zero=z[2],
-                        zero3_param_metadata=z[3])
+                        zero3_param_metadata=z[3],
+                        # The reader checks the number of ranks against the dedup group sizes.
+                        compute_config=SimpleNamespace(module_dedup_group_size=1, optimizer_dedup_group_size=1))
         for m, z in zip(maps, zero)
     ]
     reader = _ModuleStateReader(extras, [], states)
