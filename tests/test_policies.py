@@ -99,6 +99,43 @@ def test_apply_module_recompute_keeps_nested_matches_in_outer_call(tmp_path, inn
     assert result.applied_op_count == 6
 
 
+class OneOpRecomputeBlock(nn.Module):
+    def forward(self, x):
+        return torch.tanh(x)
+
+
+class OneOpRecomputeModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(4, 4)
+        self.block = OneOpRecomputeBlock()
+
+    def forward(self, x):
+        return self.block(self.fc(x)).sum()
+
+
+@replace_all_device_with('cpu')
+def test_apply_module_recompute_keeps_single_operator_module(tmp_path):
+    import ast
+    from nnscaler.policies import OpPlan, apply_module_recompute
+
+    def policy(graph, cfg):
+        plans = [OpPlan(op) for op in get_pas_ops(graph)]
+        result = apply_module_recompute(graph, OneOpRecomputeBlock, op_plans=plans)
+        # A selected module that traces to one operator is still recomputed.
+        assert (result.planned_group_count, result.planned_op_count, result.applied_op_count) == (1, 1, 1)
+        return plans
+
+    parallelize(
+        OneOpRecomputeModel(), {'x': torch.randn(2, 4)}, policy,
+        ComputeConfig(1, 1), gen_savedir=tmp_path, load_module=False,
+    )
+    generated = next(tmp_path.rglob('gencode0.py')).read_text()
+    recomputes = [node for node in ast.walk(ast.parse(generated))
+                  if isinstance(node, ast.FunctionDef) and node.name.startswith('recompute')]
+    assert len(recomputes) == 1 and 'tanh' in ast.unparse(recomputes[0])
+
+
 class HookRecomputeBlock(nn.Module):
     def forward(self, x):
         return x.sin().cos().tanh().sin().cos()

@@ -275,9 +275,7 @@ def apply_module_recompute(
             current_key = key
         groups[-1].append(node)
 
-    planned_groups = tuple(
-        tuple(group) for group in groups if len(group) > 1
-    )
+    planned_groups = tuple(tuple(group) for group in groups)
     for group in planned_groups:
         graph.recompute(list(group))
 
