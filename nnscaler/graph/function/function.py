@@ -66,7 +66,7 @@ import math
 import logging
 from collections.abc import Iterable
 
-from nnscaler.ir.cten import IRTensor, IRObject, IR, ValueTrack, SymExpr
+from nnscaler.ir.cten import IRTensor, IRObject, IRExpr, IR, ValueTrack, SymExpr
 from nnscaler.ir.tensor import IRSubTensor, IRFullTensor
 from nnscaler.graph.function.pyfunc import IRPyFunc
 from nnscaler.ir.operator import IRFwOperation
@@ -117,6 +117,8 @@ def any_ir_object_satisfy(obj: Union[Any, IRObject], condition: Callable[[IRObje
         return any(any_ir_object_satisfy(v, condition) for v in obj)
     elif isinstance(obj, slice):
         return any(any_ir_object_satisfy(v, condition) for v in (obj.start, obj.stop, obj.step))
+    elif isinstance(obj, IRExpr):
+        return any_ir_object_satisfy(obj.operands, condition)
     elif isinstance(obj, IRObject):
         if condition(obj):
             return True
@@ -390,9 +392,13 @@ def _get_creator_anno_rules(size: Tuple[int], partitionable: bool) -> str:
         for dim in range(len(size)):
             def creator_modifier(kwargs: Dict, idx, dim, num: int, subnode_idx: int) -> Dict:
                 kwargs = dict(**kwargs)
-                size = list(kwargs['size'])
-                size[dim] = size[dim] // num
-                kwargs['size'] = tuple(size)
+                raw_size = kwargs['size']
+                if isinstance(raw_size, (IRObject, IRExpr)):
+                    kwargs['size'] = IRExpr.partition_size(raw_size, dim, num)
+                else:
+                    size = list(raw_size)
+                    size[dim] = IRExpr.exact_div(size[dim], num)
+                    kwargs['size'] = tuple(size)
                 return kwargs
             rules.append(TransformRule([], [DimopSplit.D(dim)], creator_modifier))
     return anno, rules
@@ -540,13 +546,14 @@ def creation_function_size_check(op_name, size, *arg_size) -> Tuple[Union[int, I
     return size
 
 
-def creation_function_dim_track(resolved_size: Union[IRObject, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
-    if isinstance(resolved_size, IRObject):
+def creation_function_dim_track(resolved_size: Union[IRObject, IRExpr, tuple[Union[int, IRObject]]]) -> list[ValueTrack]:
+    if isinstance(resolved_size, (IRObject, IRExpr)):
         assert isinstance(resolved_size.value, (tuple, list))
+        deps = IR.get_objects(resolved_size)
         if len(resolved_size.value) == 0:
             # Scalar tensor is represented as shape (1,) in IRFullTensor.
-            return [ValueTrack.new([resolved_size])]
-        return [ValueTrack.new([resolved_size]) for _ in resolved_size.value]
+            return [ValueTrack.new(deps)]
+        return [ValueTrack.new(deps) for _ in resolved_size.value]
 
     if len(resolved_size) == 0:
         # Scalar tensor is represented as shape (1,) in IRFullTensor.
@@ -1152,6 +1159,8 @@ def _unwrap_value(obj: Union[IRObject, Any]):
         # Its value is only the traced metadata (a namedtuple, which cannot be rebuilt below),
         # so keep it, e.g. for `x[:, :n]` with a tensor `n`, which is rejected by FullSlice later.
         return obj
+    if isinstance(obj, IRExpr):
+        return obj.value
     if isinstance(obj, IRObject):
         return _unwrap_value(obj.value)
     elif isinstance(obj, (list, tuple)):
@@ -4807,11 +4816,9 @@ def Conv1D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     def modifier(kwargs: Dict, idx, dim, num: int, subnode_idx: int) -> Dict:
         # only for partitioning groups
         kwargs = dict(**kwargs)
-        kw_groups = kwargs['groups']
-        if isinstance(kw_groups, IRObject):
-            _logger.warning(f'partition groups in IRObject: {kw_groups}')
-            kw_groups = kw_groups.value
-        kwargs['groups'] = kw_groups // num
+        # An IRObject groups is given as an `IRExpr` (see `DimSplitEinops.instantiate`),
+        # so the partitioned groups is computed at runtime.
+        kwargs['groups'] = IRExpr.exact_div(kwargs['groups'], num)
         return kwargs
     if len(input.shape) == 2:
         if bias is None:
@@ -4971,10 +4978,9 @@ def Conv2D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     def modifier(kwargs: dict, idx, dim, num: int, subnode_idx: int) -> dict:
         # only for partitioning groups
         kwargs = dict(**kwargs)
-        kw_groups = kwargs['groups']
-        if isinstance(kw_groups, IRObject):
-            kw_groups = kw_groups.value
-        kwargs['groups'] = kw_groups // num
+        # An IRObject groups is given as an `IRExpr` (see `DimSplitEinops.instantiate`),
+        # so the partitioned groups is computed at runtime.
+        kwargs['groups'] = IRExpr.exact_div(kwargs['groups'], num)
         return kwargs
 
     if len(input.shape) == 3:

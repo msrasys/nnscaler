@@ -426,6 +426,9 @@ class LazyTensor(Protocol):
     def slice_tensor(self, slicers: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         """`full[slicers]`, or `full[slicers].reshape(-1)[flat[0]:flat[1]]` when `flat` is given."""
 
+    def materialize(self) -> torch.Tensor:
+        """Assemble and return the full tensor."""
+
     def __getitem__(self, slicers: Tuple[slice, ...]) -> torch.Tensor: ...
 
 
@@ -448,13 +451,18 @@ class _LazyRegion:
         read_region: Callable[[Tuple[slice, ...], Optional[Tuple[int, int]]], torch.Tensor],
         dtype: torch.dtype,
         shape: Tuple[int, ...],
+        sources: Tuple[torch.Tensor, ...] = (),
     ):
         self.read_region = read_region
         self.dtype = dtype
         self.shape = tuple(shape)
+        self.sources = sources
 
     def slice_tensor(self, slicers: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         return self.read_region(slicers, flat)
+
+    def materialize(self) -> torch.Tensor:
+        return self.slice_tensor(tuple(slice(0, n) for n in self.shape))
 
     def __getitem__(self, slicers: Tuple[slice, ...]) -> torch.Tensor:
         return self.slice_tensor(slicers)
@@ -469,6 +477,19 @@ class _ModuleStateReader:
         model_states: List[Dict[str, Any]],
         optimizer_states: Optional[List[Dict[str, Any]]] = None,
     ):
+        if not extra_states:
+            raise ValueError("Expected at least one rank extra state.")
+        cc = extra_states[0].compute_config
+        if model_states and len(extra_states) < cc.module_dedup_group_size:
+            raise ValueError(
+                f"Incomplete model checkpoints: expected at least {cc.module_dedup_group_size} ranks, "
+                f"got {len(extra_states)}"
+            )
+        if optimizer_states is not None and len(extra_states) < cc.optimizer_dedup_group_size:
+            raise ValueError(
+                f"Incomplete optimizer checkpoints: expected at least {cc.optimizer_dedup_group_size} ranks, "
+                f"got {len(extra_states)}"
+            )
         self.extra_states = extra_states
         self.model_states = model_states
         self.optimizer_states = optimizer_states
@@ -502,10 +523,14 @@ class _ModuleStateReader:
     def read_model(self, name: str) -> _LazyRegion:
         name = self.model_names[name]
         # `model_names` only lists names with at least one shard present, so this cannot fail
-        entry = first(self.entries[name], lambda entry: entry.in_model_states(self.model_states))
+        present = [e for e in self.entries[name] if e.in_model_states(self.model_states)]
+        sources = tuple(self.model_states[e.rank][e.local_name] for e in present)
         return _LazyRegion(
             partial(self._read_model_region, name),
-            self.model_states[entry.rank][entry.local_name].dtype, self.entries[name][0].meta.shape)
+            sources[0].dtype,
+            self.entries[name][0].meta.shape,
+            sources=sources,
+        )
 
     def _read_model_region(self, name: str, target: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         shards: Dict[Tuple, _Shard] = {}  # deduplicate replicas by (slicers, flat range)
@@ -549,8 +574,8 @@ class _ModuleStateReader:
             if isinstance(opt_idx, int):
                 state = self.optimizer_states[rank]['state'].get(opt_idx)
                 if state:
-                    sources.append(_OptimizerSource(meta.slicers, None, state, None))
                     seen.add(track)
+                    sources.append(_OptimizerSource(meta.slicers, None, state, None))
                 continue
             # Only mark a slice as seen after finding actual state. An empty
             # replica must not hide a later copy in a deduplicated checkpoint.
@@ -569,21 +594,33 @@ class _ModuleStateReader:
     def has_optimizer(self, name: str) -> bool:
         return bool(self._optimizer_sources(name))
 
+    def lazy_merge(self):
+        """Match the local merge's parameter IDs without assembling any tensor payloads."""
+        model = {
+            name: self.read_model(name) for name in self.entries if name in self.model_names
+        }
+        if self.optimizer_states is None:
+            return model, None
+        names = ParallelModule.get_origin_parameter_names([e.param_area_map for e in self.extra_states])
+        states = {i: self.read_optimizer(name) for i, name in enumerate(names) if self.has_optimizer(name)}
+        return model, {'state': states}
+
     def read_optimizer(self, name: str) -> Dict[str, Any]:
         sources = self._optimizer_sources(name)
-        state = {
-            key: _LazyRegion(
-                partial(
-                    self._read_optimizer_region, sources, key),
-                    sources[0].state[key].dtype,
-                    self.entries[name][0].meta.shape
+        state: Dict[str, Any] = {}
+        for key, value in sources[0].state.items():
+            if key == 'step':
+                # Adam keeps step on CPU, where optimizer.load_state_dict may retain its storage.
+                state[key] = value.clone() if isinstance(value, torch.Tensor) else value
+            elif isinstance(value, torch.Tensor):
+                state[key] = _LazyRegion(
+                    partial(self._read_optimizer_region, sources, key),
+                    value.dtype,
+                    self.entries[name][0].meta.shape,
+                    sources=tuple(s.shard(key).data for s in sources),
                 )
-            for key in sources[0].state if key != 'step'
-        }
-        if 'step' in sources[0].state:
-            step = sources[0].state['step']
-            # Adam keeps step on CPU, where optimizer.load_state_dict may retain its storage.
-            state['step'] = step.clone() if isinstance(step, torch.Tensor) else step
+            else:
+                state[key] = value
         return state
 
     @staticmethod

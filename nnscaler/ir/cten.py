@@ -595,6 +595,8 @@ class IRCell:
                 IRCell.get_objects_from_complex(value, _objects)
         elif isinstance(val, slice):
             IRCell.get_objects_from_complex([val.start, val.stop, val.step], _objects)
+        elif isinstance(val, IRExpr):
+            IRCell.get_objects_from_complex(val.operands, _objects)
         elif isinstance(val, IRObject):
             _objects.append(val)
         return _objects
@@ -621,14 +623,193 @@ class IRCell:
             return {rcall(key, modifier):rcall(value, modifier) for key, value in val.items()}
         if isinstance(val, slice):
             return slice(rcall(val.start, modifier), rcall(val.stop, modifier), rcall(val.step, modifier))
+        if isinstance(val, IRExpr):
+            return IRExpr(val.op, rcall(val.operands, modifier))
         if isinstance(val, IRObject):
             return modifier(val)
         return val
 
 
+def _exact_div(value, num):
+    if value % num != 0:
+        raise ValueError(f'{value} is not divisible by {num}')
+    return value // num
+
+
+def _partition_size(size, dim: int, num: int) -> tuple:
+    size = list(size)
+    size[dim] = _exact_div(size[dim], num)
+    return tuple(size)
+
+
+class IRExpr:
+    """Lightweight runtime arithmetic expression over IRObjects, emitted inline by codegen (e.g. `(h_1 // 2)`).
+
+    It is used in the kwargs of partitioned ops (see `DimSplitEinops.instantiate`),
+    to compute an argument (e.g. the `h` of each shard) from runtime values instead of baking traced ones.
+    Unlike `SymExpr`, which only proves relations between tracks at parse time,
+    its operands are IRObjects with runtime variables, and it is executed with Python semantics.
+
+    `operands` holds 1 item for a leaf (`op is None`, wrapping an `IRObject`) or unary op,
+    and 2 items `(lhs, rhs)` for a binary op.
+    A call op (e.g. `exact_div`) is emitted as a call of its runtime function.
+
+    Its value at runtime is unknown,
+    so it only supports arithmetic, while comparisons and conversions (e.g. `==`, `<`, `bool()`, `int()`) raise:
+    otherwise `assert h % num == 0` in a modifier would silently be False (the default `==` compares identity),
+    and `int(h)` would bake the traced value.
+    """
+    _UNARY_OPS = {'-': operator.neg}
+    _BINARY_OPS = {
+        '+': operator.add, '-': operator.sub, '*': operator.mul,
+        '//': operator.floordiv, '/': operator.truediv, '%': operator.mod,
+    }
+    # op name -> (runtime function emitted by codegen, function to compute the traced value)
+    _CALL_OPS = {
+        'exact_div': ('nnscaler.runtime.function.exact_div', _exact_div),
+        'partition_size': ('nnscaler.runtime.function.partition_size', _partition_size),
+    }
+
+    def __init__(self, op: Optional[str], operands: Tuple[Any, ...]):
+        self.op = op
+        self.operands = operands
+
+    @classmethod
+    def _eval_fn(cls, op: str, arity: int) -> Callable:
+        if op in cls._CALL_OPS:
+            return cls._CALL_OPS[op][1]
+        return cls._UNARY_OPS[op] if arity == 1 else cls._BINARY_OPS[op]
+
+    @property
+    def value(self) -> Any:
+        if self.op is None:
+            return IR.try_unwrap(self.operands[0])
+        fn = self._eval_fn(self.op, len(self.operands))
+        return fn(*(IR.try_unwrap(o) for o in self.operands))
+
+    @classmethod
+    def leaf(cls, obj: 'IRObject') -> 'IRExpr':
+        return cls(None, (obj,))
+
+    @classmethod
+    def make(cls, op: str, *operands: Any) -> Any:
+        unwrapped = tuple(x.operands[0] if isinstance(x, cls) and x.op is None else x for x in operands)
+        if any(isinstance(x, cls) for x in operands) \
+                and not all(isinstance(x, (int, float, IRObject, IRExpr)) for x in unwrapped):
+            # e.g. `[1] * h`, which would only fail later when the result is used
+            cls._unsupported(operands)
+        fn = cls._eval_fn(op, len(unwrapped))
+        if not any(isinstance(x, (IRObject, IRExpr)) for x in unwrapped):
+            return fn(*unwrapped)
+        expr = cls(op, unwrapped)
+        # Validate the traced value eagerly (e.g. exact_div divisibility check).
+        _ = expr.value
+        return expr
+
+    @classmethod
+    def exact_div(cls, value: Any, num: int) -> Any:
+        """`value // num` for a partitioned length or argument, checked to be exact at runtime.
+
+        A traced value is only checked when tracing,
+        and a runtime value that is not divisible would silently give wrong shapes with `//`.
+        """
+        return cls.make('exact_div', value, num)
+
+    @classmethod
+    def partition_size(cls, size: Any, dim: int, num: int) -> Any:
+        """Partition `size[dim]` by `num` for a whole-container `IRObject` / `IRExpr` size at runtime."""
+        return cls.make('partition_size', size, dim, num)
+
+    def _unsupported(self, *args):
+        # `self` is the expression, or the operands of an unsupported operation (see `make`)
+        raise TypeError(
+            f'{self!r} is computed at runtime and only supports arithmetic (+, -, *, //, /, %). '
+            f'It cannot be compared or converted (e.g. ==, <, bool(), int()), '
+            f'e.g. in a partition modifier.'
+        )
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _unsupported
+    __bool__ = __int__ = __float__ = __index__ = __iter__ = _unsupported
+    # keep the identity hash, which defining __eq__ would remove
+    __hash__ = object.__hash__
+
+    def __neg__(self): return self.make('-', self)
+    def __pos__(self): return self
+    def __add__(self, other): return self.make('+', self, other)
+    def __radd__(self, other): return self.make('+', other, self)
+    def __sub__(self, other): return self.make('-', self, other)
+    def __rsub__(self, other): return self.make('-', other, self)
+    def __mul__(self, other): return self.make('*', self, other)
+    def __rmul__(self, other): return self.make('*', other, self)
+    def __floordiv__(self, other): return self.make('//', self, other)
+    def __rfloordiv__(self, other): return self.make('//', other, self)
+    def __truediv__(self, other): return self.make('/', self, other)
+    def __rtruediv__(self, other): return self.make('/', other, self)
+    def __mod__(self, other): return self.make('%', self, other)
+    def __rmod__(self, other): return self.make('%', other, self)
+
+    def __repr__(self) -> str:
+        if self.op is None:
+            return f'IRExpr({self.operands[0]!r})'
+        if self.op in self._CALL_OPS:
+            return f'IRExpr({self.op}({", ".join(repr(o) for o in self.operands)}))'
+        if len(self.operands) == 1:
+            return f'IRExpr({self.op}{self.operands[0]!r})'
+        return f'IRExpr({self.operands[0]!r} {self.op} {self.operands[1]!r})'
+
+
 class SymExpr:
+    """Helpers for symbolic length expressions on value tracks (`ValueTrack.sym_expr`).
+
+    An expression is an int, `'#value_id'` for the value of a track, or `(op, lhs, rhs)` of such expressions.
+    It is used at parse time to prove relations between lengths (e.g. equal, or divisible),
+    for annotations (e.g. view / reshape) and equivalence merging,
+    and it is never executed:
+    a track may have no runtime variable (e.g. the length of a tensor dim).
+
+    Unlike `IRExpr`, which is computed at runtime by the generated code from IRObjects,
+    and `SymDim` (in `nnscaler.graph.parser.register`), which is a handle of a length in a `shape_fn`.
+    """
 
     OPS = {'add': operator.add, 'sub': operator.sub, 'mul': operator.mul, 'floordiv': operator.floordiv}
+    PY_OPS = {'add': '+', 'sub': '-', 'mul': '*', 'floordiv': '//'}
+
+    @classmethod
+    def to_py_expr(
+        cls,
+        expr: Any,
+        known_vids: Dict[int, str],
+        used_vids: Optional[set] = None,
+    ) -> Optional[str]:
+        """
+        Compile a `SymExpr` into a runtime Python expression using `known_vids` (`value_id -> expr`).
+
+        If you provide a `used_vids` set, it will be populated with the value IDs that are actually used in the compiled expression.
+
+        Args:
+            expr: The symbolic expression to compile.
+            known_vids: A dictionary mapping value IDs to their corresponding Python expressions.
+            used_vids: An optional set to track which value IDs are used in the compiled expression.
+
+        Returns:
+            The compiled Python expression as a string if it can be resolved, or None otherwise.
+        """
+        if isinstance(expr, int) and not isinstance(expr, bool):
+            return repr(expr)
+        if isinstance(expr, str) and expr.startswith('#'):
+            vid = int(expr[1:])
+            res = known_vids.get(vid)
+            if res is not None and used_vids is not None:
+                used_vids.add(vid)
+            return res
+        if isinstance(expr, tuple) and len(expr) == 3:
+            py_op = cls.PY_OPS.get(expr[0])
+            if py_op is None:
+                return None
+            l_code = cls.to_py_expr(expr[1], known_vids, used_vids)
+            r_code = cls.to_py_expr(expr[2], known_vids, used_vids)
+            return None if (l_code is None or r_code is None) else f'({l_code} {py_op} {r_code})'
+        return None
 
     @classmethod
     def track(cls, track: ValueTrack, value: int) -> Any:
@@ -762,16 +943,6 @@ class ValueTrack:
     # so without this a following `view(b, s, -1)` cannot prove that the merged dim is b * s.
     # None means unknown
     sym_expr: Optional[Any] = field(default=None, repr=False)
-
-    @property
-    def is_provable_constant(self) -> bool:
-        """Whether this track is proved constant with no dependencies (`is_constant and deps == []`).
-
-        A freshly created output track defaults to `is_constant=True, deps=None` before `ValueTracker`
-        resolves it, so `is_constant` alone does not distinguish a root constant (static input dim,
-        parameter/buffer dim, or numeric annotation) from an unresolved default.
-        """
-        return self.is_constant and self.deps == []
 
     def with_no_dep(self) -> 'ValueTrack':
         """
@@ -1241,6 +1412,8 @@ class IR:
             return any(cls.contains_object(v, condition) for v in val)
         elif isinstance(val, slice):
             return any(cls.contains_object(v, condition) for v in (val.start, val.stop, val.step))
+        elif isinstance(val, IRExpr):
+            return cls.contains_object(val.operands, condition)
         elif isinstance(val, IRObject):
             return condition is None or condition(val)
         else:
@@ -1301,6 +1474,8 @@ class IR:
         if isinstance(val, slice):
             for v in (val.start, val.stop, val.step):
                 rcall(v, modifier)
+        if isinstance(val, IRExpr):
+            rcall(val.operands, modifier)
         if isinstance(val, IRObject):
             modifier(val)
         return val
@@ -1330,6 +1505,8 @@ class IR:
         Returns:
             Any: the original value
         """
+        if isinstance(x, IRExpr):
+            return x.value
         if isinstance(x, IRObject):
             if not isinstance(x, IRTensor) or unwrap_ir_tensor:
                 return x.value
@@ -1570,6 +1747,7 @@ class IRTensor(IRObject):
             is_grad=None,
             requires_grad=None,
             persistent=None,
+            dim_tracks=None,
     ):
         """
         Set tensor metadata
@@ -1580,6 +1758,13 @@ class IRTensor(IRObject):
             self._shape: Tuple[int, ...] = (1,) if not shape else tuple(shape)
             # reset dim tracks
             self._dim_tracks = tuple(ValueTrack() for _ in self._shape)
+        if dim_tracks is not None:
+            if not isinstance(dim_tracks, (list, tuple)):
+                raise ValueError("dim_tracks must be a list or tuple")
+            if len(dim_tracks) != len(self._shape):
+                raise ValueError("dim_tracks length must be equal to shape length")
+            # None means starting a new dim track
+            self._dim_tracks = tuple(v if v is not None else ValueTrack() for v in dim_tracks)
         if name is not None or self.name is None:
             self.name = name
         if dtype is not None:
@@ -1694,12 +1879,7 @@ class IRTensor(IRObject):
         """
         Set the unique id of each dimension
         """
-        if not isinstance(val, (list, tuple)):
-            raise ValueError("dim_tracks must be a list or tuple")
-        if len(val) != len(self._shape):
-            raise ValueError("dim_tracks length must be equal to shape length")
-        # None means starting a new dim track
-        self._dim_tracks = tuple(v if v is not None else ValueTrack() for v in val)
+        self._update(dim_tracks=val)
 
     def set_dim_track(self, dim: int, track: ValueTrack):
         """
@@ -1709,7 +1889,7 @@ class IRTensor(IRObject):
             raise IndexError("dim out of range")
         dim_tracks = list(self._dim_tracks)
         dim_tracks[dim] = track
-        self._dim_tracks = tuple(dim_tracks)
+        self.dim_tracks = tuple(dim_tracks)
 
     def dim_constant(self, dim: int) -> bool:
         """

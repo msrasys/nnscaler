@@ -153,6 +153,20 @@ This function has the following parameters:
     values inside input tensors (e.g., `nonzero`-like ops or boolean-mask selection) rather than only on input shapes
     and arguments. When `True`, those `'?'` output dimensions are always tracked as dynamic even if all input shapes
     and non-tensor arguments are constant. Default: `False`.
+- `shape_fn` (`Callable | None`): optional callback to specify symbolic output shapes or scalar relationships
+    that cannot be expressed by the Einstein annotation alone (e.g., `(x.shape[1] - 1) // stride + 1` for a `'?'`
+    dimension). It receives the same inputs and kwargs as the operator, with tensors wrapped in lightweight proxies
+    whose `.shape` / `.size()` yield `SymDim`s supporting `+`, `-`, `*`, `//` (static `SymDim`s also allow
+    comparisons and conversions by value, while dynamic ones raise `TypeError`), integer `IRObject` kwargs (and
+    integer elements of dynamic `list`/`tuple`/`dict` `IRObject` kwargs) wrapped as `SymDim`s, and dynamic
+    non-integer arguments (`bool`, `str`, `float`, `None`) wrapped in a guard that raises `TypeError` if branched on
+    or converted (avoid identity checks like `is None` on dynamic arguments since Python cannot intercept `is`).
+    For dynamic container `IRObject`s, element values are tracked dynamically while the container structure itself
+    (`len(...)`, truthiness, dict keys) is assumed fixed as traced (as with `tensor.shape`); if a container's length
+    itself varies at runtime, return `None` for any output dimension that depends on it.
+    Return a shape tuple for a single output, or a tuple of per-output specs for multiple outputs: use `None` for
+    dims left to the annotation, and note that returning a plain `int` declares that dimension as constant.
+    Default: `None`.
 
 ## Fake Function (`fake_fn`)
 

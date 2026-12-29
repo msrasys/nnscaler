@@ -28,6 +28,7 @@ class ExeReuseCell(IRCell):
         inputs: List[IRSubTensor],
         outputs: List[IRSubTensor],
         action: Optional[ScheduleAction] = None,
+        micro_idx: int = 0,
     ):
         """
         Args:
@@ -50,7 +51,12 @@ class ExeReuseCell(IRCell):
             self.set_output(idx, t)
         self._cell: IRCell = cell
         self._action = action
+        self._micro_idx = micro_idx
         self._cached_dispatched: Dict[int, ExeReuseCell] = {}
+
+    @property
+    def micro_idx(self) -> int:
+        return self._micro_idx
 
     @property
     def device(self) -> int:
@@ -118,6 +124,7 @@ class ExeReuseCell(IRCell):
             expanded_inputs,
             expanded_outputs,
             action=self._action,
+            micro_idx=self._micro_idx,
         )
         reuse._id = self._id
         reuse._op_context = self._op_context
@@ -192,6 +199,7 @@ class ExecutionPlan:
                 [get(t, micro_idx) for t in cell.inputs()],
                 [get(t, micro_idx) for t in cell.outputs()],
                 action=action,
+                micro_idx=micro_idx,
             )
 
         def block2reuse(node: Block) -> ExeReuseCell:

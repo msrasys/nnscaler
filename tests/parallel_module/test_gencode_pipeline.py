@@ -1715,9 +1715,9 @@ def test_hooked_lookup_stays_in_its_stage(tmp_path):
     # wrapped by its hooks, and only its result is forwarded
     assert _gencode_contains(
         tmp_path, SharedDictGetInputModule, 0,
-        r"_lookup_pre_hook\(self, \{'name': 'scale'\}, \(getitem_[\d_]+, 'scale', 2.0\), dict\(\)\)[\s\S]*?"
+        r"_lookup_pre_hook, self, \{'name': 'scale'\}, \(getitem_[\d_]+, 'scale', 2.0\), dict\(\)\)[\s\S]*?"
         r"get_[\d_]+ = builtins.dict.get\(getitem_[\d_]+, 'scale', 2.0\)[\s\S]*?"
-        r"_lookup_post_hook\(self, \{'name': 'scale'\}, \(getitem_[\d_]+, 'scale', 2.0\), dict\(\), get_[\d_]+\)"
+        r"_lookup_post_hook, self, \{'name': 'scale'\}, \(getitem_[\d_]+, 'scale', 2.0\), dict\(\), get_[\d_]+\)"
     )
     assert not _gencode_contains(tmp_path, SharedDictGetInputModule, 1, r"builtins.dict.get")
     assert _gencode_contains(tmp_path, SharedDictGetInputModule, 1, r"nnscaler.runtime.adapter.move_object\(\(\), src=0, dst=1\)")

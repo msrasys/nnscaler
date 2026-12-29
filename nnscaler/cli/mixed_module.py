@@ -199,10 +199,30 @@ class ModuleParallelizeConfigAdapter(PrecisionMixin, PolicyMixin):
 
     def resolve_compute_config(self):
         compute_config = copy.deepcopy(self.compute_config)
-        compute_config.pas_config['__pas_name'] = \
-            self.pas_policy \
-            if not callable(self.pas_policy) \
-            else f'{self.pas_policy.__module__}.{self.pas_policy.__qualname__}'
+        resolved = self.resolved_pas_policy
+        if isinstance(resolved, str):
+            # a predefined policy name, or 'yaml' for a YAML file (its content goes into pas_config['spec'])
+            pas_name = resolved
+        elif isinstance(self.pas_policy, str):
+            # The dotted name tells policies apart even when they share a __qualname__
+            # (e.g. returned by one factory) or have none (e.g. functools.partial).
+            pas_name = self.pas_policy
+        else:
+            pas_name = (
+                f'{getattr(resolved, "__module__", "unknown_module")}.'
+                f'{getattr(resolved, "__qualname__", "unknown_qualname")}'
+            )
+        compute_config.pas_config['__pas_name'] = pas_name
+        if resolved == 'yaml':
+            spec = compute_config.pas_config.get('spec')
+            if self.pas_policy != 'yaml':
+                # pas_policy itself is spec yaml file path.
+                if spec is not None:
+                    raise ValueError("Cannot specify both a YAML pas_policy file and pas_config['spec']")
+                spec = self.pas_policy
+            if spec is None:
+                raise ValueError("pas_policy='yaml' requires pas_config['spec'] (a YAML policy path or mapping)")
+            compute_config.pas_config['spec'] = nnscaler.policies.load_spec(spec)
         # autodist configs
         compute_config.pas_config['update_freq'] = self.trainer_args.update_freq
         compute_config.pas_config['use_bf16'] = self.param_dtype == torch.bfloat16

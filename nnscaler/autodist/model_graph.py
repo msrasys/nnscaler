@@ -7,7 +7,7 @@ from nnscaler.graph.graph import IRGraph
 from nnscaler.graph.function.anchor import IRGraphAnchor
 from nnscaler.graph.function.dimops import IRDimops
 from nnscaler.ir.operator import IRFwOperation
-from nnscaler.ir.cten import IRObject, IRTensor
+from nnscaler.ir.cten import IR, IRObject, IRTensor
 from .cube_operator import CubeOperator
 from .autodist_config import AutoDistConfig
 from .cost_database import CostDatabase
@@ -134,22 +134,7 @@ def aggregate_common_mem(sub_nodes: List[IRFwOperation],
     """
 
     def _unfold_complex(data):
-        if isinstance(data, (list, tuple)):
-            ret = []
-            for d in data:
-                ret += _unfold_complex(d)
-            return ret
-        elif isinstance(data, dict):
-            ret = []
-            for _, d in data.items():
-                ret += _unfold_complex(d)
-            return ret
-        elif isinstance(data, slice):
-            return _unfold_complex([data.start, data.stop, data.step])
-        elif isinstance(data, IRObject):
-            return [data]
-        else:
-            return []
+        return IR.get_objects(data)
 
     object2producer: Dict[IRObject, IRFwOperation] = dict()
     for node in sub_nodes:

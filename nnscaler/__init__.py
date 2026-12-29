@@ -29,6 +29,7 @@ from nnscaler.runtime.function.function import (
     constant_folding,
     no_constant_folding,
     fold_constant,
+    region,
 )
 from nnscaler.runtime.f16_optimizer import MixedPrecisionAdam, MixedPrecisionAdamW
 from nnscaler.runtime.hybrid_optimizer import HybridLRScheduler, HybridOptimizer
