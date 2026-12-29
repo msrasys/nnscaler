@@ -1378,6 +1378,7 @@ def parallelize(
     dummy_forward_args: Dict[str, Any],
     pas_policy: Union[
         str,
+        os.PathLike,
         Callable[[IRGraph, ComputeConfig], IRGraph],
         Callable[[IRGraph, ComputeConfig], Iterable[policies.OpPlan]]
     ],
@@ -1454,11 +1455,12 @@ def parallelize(
     Args:
         module_or_module_class (Union[torch.nn.Module, Type[torch.nn.Module]]): the module or module class to be compiled
         dummy_forward_args (Dict[str, Any]): the dummy input for the module forward
-        pas_policy (Union[str,
+        pas_policy (Union[str, os.PathLike,
             Callable[[IRGraph, ComputeConfig], IRGraph],
             Callable[[IRGraph, ComputeConfig], Iterable[policies.OpPlan]]
         ]): the pas policy,
-            it can be a name of builtin policies, or a custom policy function.
+            it can be a name of builtin policies, a ``.yaml``/``.yml`` policy file path (or ``os.PathLike``),
+            or a custom policy function.
         compute_config (ComputeConfig): the environment resource
         reuse (ReuseType): specify which part can be reused.
         gen_savedir (Union[str, Path]): the directory to save generated code
@@ -1513,12 +1515,17 @@ def parallelize(
         raise ValueError(f"max_workers must be >= 1, but got {max_workers}")
 
     if isinstance(pas_policy, str):
-        if not pas_policy in _PREDEFINED_POLICIES:
+        if pas_policy in _PREDEFINED_POLICIES:
+            pas_policy = partial(policies.fn, policy=_PREDEFINED_POLICIES[pas_policy])
+        elif pas_policy.endswith(('.yaml', '.yml')):
+            pas_policy = partial(policies.fn, policy=pas_policy)
+        else:
             raise ValueError(f"Invalid pas_policy: {pas_policy}")
-        pas_policy = partial(policies.fn, policy=_PREDEFINED_POLICIES[pas_policy])
+    elif isinstance(pas_policy, os.PathLike):
+        pas_policy = partial(policies.fn, policy=pas_policy)
     else:
         if not callable(pas_policy):
-            raise ValueError("pas_policy should be a callable or a predefined policy name")
+            raise ValueError("pas_policy should be a callable, a predefined policy name, or a YAML file path")
         pas_policy = partial(policies.fn, policy=pas_policy)
 
     is_module_class = inspect.isclass(module_or_module_class)
@@ -2374,6 +2381,16 @@ def _get_parallel_module_state_dict_info(
                 # here we assume values from all ranks are the same
                 non_pm_state_dict['.'.join(k)] = pk_model_state_dict[k]
 
+    for module_prefix, extra_states in pm_extra_states.items():
+        if any(e is None for e in extra_states):
+            raise ValueError(f"Missing extra state for module {'.'.join(module_prefix)}")
+        dedup_group_size = extra_states[0].compute_config.module_dedup_group_size
+        if len(extra_states) < dedup_group_size:
+            raise ValueError(
+                f"Incomplete model checkpoints for module {'.'.join(module_prefix)}: "
+                f"expected at least {dedup_group_size} ranks, got {len(extra_states)}"
+            )
+
     return pm_extra_states, pm_state_dicts, non_pm_state_dict
 
 
@@ -2494,6 +2511,14 @@ def _get_optimizer_state_dict_info(
             # for example, it will updated in `merge_state_dict` function.
             ret_opt_state_dict[k] = copy.deepcopy(v)
 
+    if opt_extra_states:
+        for module_prefix, cfg in opt_extra_states[0].parallel_module_configs.items():
+            if len(opt_extra_states) < cfg.optimizer_dedup_group_size:
+                raise ValueError(
+                    f"Incomplete optimizer checkpoints for module {module_prefix}: "
+                    f"expected at least {cfg.optimizer_dedup_group_size} ranks, got {len(opt_extra_states)}"
+                )
+
     return opt_extra_states, opt_state_dicts, ret_opt_state_dict
 
 
@@ -2547,6 +2572,12 @@ def merge_state_dicts(
     Returns:
         Tuple[Dict[str, Any], Optional[Dict[str, Any]]]: the merged model state dict and the merged optimizer state dict
     """
+    return _merge_state_dicts(module_state_dicts, optimizer_state_dicts, lazy=False)
+
+
+def _merge_state_dicts(module_state_dicts, optimizer_state_dicts, *, lazy: bool):
+    from nnscaler.runtime.checkpoint import _ModuleStateReader
+
     if not module_state_dicts:
         raise ValueError("model_state_dicts should not be empty.")
 
@@ -2577,15 +2608,20 @@ def merge_state_dicts(
         module_prefix = '.'.join(k)
         opt_state_dicts_for_merge = None if opt_state_dicts is None else opt_state_dicts[module_prefix]
 
-        merge_partial_states_zero_idx_maps = [(e.model_idx2opt_idx, e.opt_idx2ranks, e.zero, e.zero3_param_metadata) for e in extra_states]
-        if not extra_states[0].compute_config.use_zero: # all ranks should have the same use_zero
-            merge_partial_states_zero_idx_maps = None
-        merged_state_dict, merged_opt_state_dict = ParallelModule.merge_state_dicts(
-            [e.param_area_map for e in extra_states],
-            state_dicts_for_merge,
-            opt_state_dicts_for_merge,
-            merge_partial_states_zero_idx_maps,
-        )
+        if lazy:
+            merged_state_dict, merged_opt_state_dict = _ModuleStateReader(
+                extra_states, state_dicts_for_merge, opt_state_dicts_for_merge,
+            ).lazy_merge()
+        else:
+            merge_partial_states_zero_idx_maps = [(e.model_idx2opt_idx, e.opt_idx2ranks, e.zero, e.zero3_param_metadata) for e in extra_states]
+            if not extra_states[0].compute_config.use_zero: # all ranks should have the same use_zero
+                merge_partial_states_zero_idx_maps = None
+            merged_state_dict, merged_opt_state_dict = ParallelModule.merge_state_dicts(
+                [e.param_area_map for e in extra_states],
+                state_dicts_for_merge,
+                opt_state_dicts_for_merge,
+                merge_partial_states_zero_idx_maps,
+            )
 
         # merge back module state dict
         # all ranks have the same extra_states
@@ -2630,17 +2666,24 @@ def merge_state_dicts(
             assert _NON_PARALLEL_MODULE_ATTR_NAME in opt_extra_states[0].parallel_module_locs
 
             # we also need to merge the state dict for non-parallel parameters when zero is on
-            npp_merged_opt_state_dict = ParallelModule.merge_opt_state_dicts(
-                [e.non_parallel_extra_state.param_area_map for e in opt_extra_states],
-                opt_state_dicts[_NON_PARALLEL_MODULE_ATTR_NAME],
-                [
-                    (e.non_parallel_extra_state.model_idx2opt_idx,
-                    e.non_parallel_extra_state.opt_idx2ranks,
-                    e.non_parallel_extra_state.zero,
-                    e.non_parallel_extra_state.zero3_param_metadata)
-                    for e in opt_extra_states
-                ],
-            )
+            if lazy:
+                _, npp_merged_opt_state_dict = _ModuleStateReader(
+                    [e.non_parallel_extra_state for e in opt_extra_states],
+                    [],
+                    opt_state_dicts[_NON_PARALLEL_MODULE_ATTR_NAME],
+                ).lazy_merge()
+            else:
+                npp_merged_opt_state_dict = ParallelModule.merge_opt_state_dicts(
+                    [e.non_parallel_extra_state.param_area_map for e in opt_extra_states],
+                    opt_state_dicts[_NON_PARALLEL_MODULE_ATTR_NAME],
+                    [
+                        (e.non_parallel_extra_state.model_idx2opt_idx,
+                        e.non_parallel_extra_state.opt_idx2ranks,
+                        e.non_parallel_extra_state.zero,
+                        e.non_parallel_extra_state.zero3_param_metadata)
+                        for e in opt_extra_states
+                    ],
+                )
 
             opt_new_pm_states[_NON_PARALLEL_MODULE_ATTR_NAME] = (
                 npp_merged_opt_state_dict['state'],

@@ -16,6 +16,7 @@ from flash_attn import flash_attn_varlen_func
 from .core.ring_attn_varlen_implementation import llama3_flash_attn_prepare_cu_seqlens, llama3_flash_attn_varlen_func
 from .core.utils import call_flash_attn_cute_varlen_func, gen_head_anno, get_arg_by_name, fake_attention_fn
 from .varlen_utils import (
+    profile_cu_seqlens,
     select_sequence_group_cu_seqlens,
     shuffle_varlen,
     unshuffle_varlen,
@@ -426,12 +427,13 @@ def flash_attention_anno(query_states, key_states, value_states, cu_seqlens_q, c
 def input_gen_fn(node: IRDimops):
     inputs = []
     device = torch.cuda.current_device()
-    seqlen = node.inputs()[0].shape[0]
-    for i, t in enumerate(node.inputs()):
+    tensors = node.inputs()
+    for i, t in enumerate(tensors):
         if i < 3:  # query, key, value
             inputs.append(torch.randn(t.shape, dtype=t.dtype, device=device, requires_grad=t.requires_grad))
         elif i in [3, 4]: # cu_seqlens
-            inputs.append(torch.Tensor([0, seqlen]).to(torch.int32).to(device))
+            limit = node.kwargs.get('max_seqlen_q' if i == 3 else 'max_seqlen_k')
+            inputs.append(profile_cu_seqlens(tensors[i - 3].shape[0], t.shape, limit, device))
         elif i in [5]: # optional alibi_slopes
             if isinstance(t, IRTensor):
                 inputs.append(torch.randn(t.shape, dtype=t.dtype, device=device, requires_grad=t.requires_grad))

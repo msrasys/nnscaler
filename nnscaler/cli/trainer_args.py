@@ -182,7 +182,12 @@ class PolicyMixin:
     def resolved_pas_policy(self):
         if self.pas_policy in _PREDEFINED_POLICIES:
             return self.pas_policy
-        return load_type(self.pas_policy)
+        try:
+            return load_type(self.pas_policy)
+        except Exception:
+            if isinstance(self.pas_policy, str) and self.pas_policy.endswith(('.yaml', '.yml')):
+                return 'yaml'
+            raise
 
 
 @dataclass
@@ -644,8 +649,10 @@ class CheckpointConfig:
         if self.format not in Checkpointer.NAME_MAP:
             raise ValueError(f"Invalid format {self.format}")
 
-        if self.serializer and self.serializer.name not in Checkpointer.REGISTERED_RUNNERS:
-            raise ValueError(f"Invalid Serialization runner {self.serializer.name}")
+        if self.serializer:
+            names = self.serializer.name.split(':')
+            if len(names) > 2 or any(n not in Checkpointer.REGISTERED_RUNNERS for n in names):
+                raise ValueError(f"Invalid Serialization runner {self.serializer.name}")
 
         if self.every_n_epochs is not None and self.every_n_train_steps is not None:
             raise ValueError("Cannot specify both every_n_epochs and every_n_train_steps")

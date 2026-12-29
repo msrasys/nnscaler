@@ -586,7 +586,7 @@ def test_codegen_recompute_kwargs():
         #         linear_33 = torch.nn.functional.linear(add_30, self.linear_weight_31, self.linear_bias_32)
         #         del add_30
         #         return linear_33
-        #     linear_33 = ckpt.checkpoint(recompute, x_36, v1_38, v2_39, use_reentrant=False)
+        #     linear_33 = nnscaler.runtime.function.checkpoint(recompute, x_36, v1_38, v2_39)
         #     del x_36
         #     # File "/home/weijiangxu/MagicCube/tests/parallel_module/test_gencode.py", line 240, in forward,  x = x - v2
         #     sub_28 = torch.sub(linear_33, v2_39, alpha=1)
