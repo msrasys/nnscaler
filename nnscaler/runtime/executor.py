@@ -157,18 +157,19 @@ TensorPairs = List[Tuple[int, torch.Tensor]]
 
 
 class _FBWParamGroupRequired(TypedDict):
-    params: Set[Node]
-    intermediates: Union[Set[Node], List[Node]]
+    params: Dict[Node, None]
+    intermediates: Union[Dict[Node, None], List[Node]]
 
 
 class FBWParamGroup(_FBWParamGroupRequired, total=False):
     """Mutable graph-boundary state shared by B and W.
 
     Graph analysis creates the required ``params`` and ``intermediates`` keys,
-    with intermediates initially stored as a set. B normalizes that set to a
-    list, then its Node pre-hooks lazily add ``grads``. Each list slot matches
-    one intermediate; each tuple slot matches that Node's output index. Slots
-    remain ``None`` until the corresponding pre-hook runs.
+    both as insertion-ordered dicts used as ordered sets. B normalizes the
+    intermediates to a list, then its Node pre-hooks lazily add ``grads``.
+    Each list slot matches one intermediate; each tuple slot matches that
+    Node's output index. Slots remain ``None`` until the corresponding
+    pre-hook runs.
     """
 
     grads: List[Optional[Tuple[Optional[torch.Tensor], ...]]]

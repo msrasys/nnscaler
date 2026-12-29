@@ -176,6 +176,85 @@ def test_split_backward_reverse_deterministic_order_and_shared_weight_merge():
     Executor.check_clear()
 
 
+def _run_split_backward_with_hooks(name, act, ref, x_data, grad_out):
+    """Full backward on ``ref``; Executor split backward on ``act``.
+
+    Returns the order in which each parameter's AccumulateGrad hook fired.
+    """
+    ref_in = x_data.clone().requires_grad_()
+    ref(ref_in).backward(grad_out)
+
+    hook_order, handles = [], []
+    for pname, param in act.named_parameters():
+        grad_acc = param.expand_as(param).grad_fn.next_functions[0][0]
+        handles.append((grad_acc, grad_acc.register_hook(lambda *_, n=pname: hook_order.append(n))))
+    try:
+        act_in = x_data.clone().requires_grad_()
+        out = Executor.fexecute(name, act, act_in)
+        in_grad = Executor.backward_input(name, [act_in], [out], [grad_out], act.parameters())
+        torch.testing.assert_close(in_grad, ref_in.grad)
+        Executor.backward_weight(name, act.parameters())
+    finally:
+        for _, h in handles:
+            h.remove()
+    for (pname, p), q in zip(act.named_parameters(), ref.parameters()):
+        torch.testing.assert_close(p.grad, q.grad, msg=pname)
+    Executor.check_clear()
+    return hook_order
+
+
+def test_split_backward_bridge_param_absorbs_group_with_untouched_intermediate():
+    """``shared_w`` is registered first, so the reverse traversal builds the two
+    bias groups before visiting it. ``bias_b``'s group also owns the ``x * bias_b``
+    intermediate, which ``shared_w`` never reaches, so the absorbed group's keys
+    must all be repointed or a stale group would accumulate twice."""
+    torch.manual_seed(0)
+    x_data = torch.randn(4, 8, dtype=torch.float64)
+    grad_out = torch.randn(4, 8, dtype=torch.float64)
+
+    class _BridgeMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared_w = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
+            self.bias_a = torch.nn.Parameter(torch.randn(8, dtype=torch.float64))
+            self.bias_b = torch.nn.Parameter(torch.randn(8, dtype=torch.float64))
+
+        def forward(self, x):
+            y1 = torch.nn.functional.linear(x, self.shared_w, self.bias_a)
+            y2 = torch.nn.functional.linear(x * 2.0, self.shared_w, self.bias_b)
+            y3 = x * self.bias_b  # intermediate owned only by bias_b's group
+            return y1 + y2 + y3
+
+    ref, act = _BridgeMod(), _BridgeMod()
+    act.load_state_dict(ref.state_dict())
+    order = _run_split_backward_with_hooks('bridge', act, ref, x_data, grad_out)
+    assert order == ['bias_a', 'bias_b', 'shared_w'], order
+
+
+def test_split_backward_tied_weight_across_depths_retains_graph_between_groups():
+    """A weight tied at two depths with an unrelated layer between them: the
+    tied group's dW traversal runs through ``mid``'s intermediate, so the graph
+    must be retained until the last group has run."""
+    torch.manual_seed(0)
+    x_data = torch.randn(4, 8, dtype=torch.float64)
+    grad_out = torch.randn(4, 8, dtype=torch.float64)
+
+    class _TiedMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.randn(8, 8, dtype=torch.float64))
+            self.mid = torch.nn.Linear(8, 8, dtype=torch.float64)
+            self.last = torch.nn.Linear(8, 8, dtype=torch.float64)
+
+        def forward(self, x):
+            return self.last(torch.tanh(self.mid(torch.tanh(x @ self.w)) @ self.w))
+
+    ref, act = _TiedMod(), _TiedMod()
+    act.load_state_dict(ref.state_dict())
+    order = _run_split_backward_with_hooks('tied', act, ref, x_data, grad_out)
+    assert order == ['last.bias', 'last.weight', 'mid.bias', 'mid.weight', 'w'], order
+
+
 def test_split_backward_uses_fifo_for_multiple_invocations():
     torch.manual_seed(1)
     reference, actual = _make_linears()
