@@ -49,16 +49,16 @@ def _get_grad_fn_or_grad_acc(t: torch.Tensor) -> Node | None:
 
 def reverse_closure(
     roots: list[Node], target_nodes: set[Node], reverse_edges_dict
-) -> tuple[set[Node], set[Node]]:
+) -> tuple[set[Node], dict[Node, None]]:
     """
     This function returns the reverse closure of the given roots,
     i.e. the set of nodes that can be reached from the roots by following the
     reverse edges of the graph. The target_nodes are the nodes that we want to
-    include in the closure.
+    include in the closure, returned in deterministic BFS discovery order.
     """
     # Recurse until we reach a target node
     closure: set[Node] = set()
-    visited_target_nodes = set()
+    visited_target_nodes: dict[Node, None] = {}
     q: collections.deque[Node] = collections.deque()
     for node in roots:
         if node is not None and node not in closure:
@@ -71,7 +71,7 @@ def reverse_closure(
             if fn in closure or fn is None:
                 continue
             if fn in target_nodes:
-                visited_target_nodes.add(fn)
+                visited_target_nodes[fn] = None
                 continue
             closure.add(fn)
             q.append(fn)
@@ -114,35 +114,46 @@ def get_param_groups(
     # reverse graph that starts with inputs, and goes up to the dOutput or the loss,
     # but omits weights and any subgraphs connecting weights to this closure
     inputs_closure, _ = reverse_closure(inputs, set(), reverse_edges_dict)
-    param_groups: dict[Node, dict[str, set]] = dict()  # keyed on intermediates
-    for param in params:
-        closure, intersected = reverse_closure(
+    param_groups: dict[Node, dict[str, dict[Node, None]]] = dict()  # keyed on intermediates
+    # Traverse parameters in reverse (tail-to-head) order using insertion-ordered dicts:
+    # 1. Eliminates cross-process Python `set` address-hash nondeterminism for both
+    #    `params` and `intermediates` with O(1) insertion and zero per-step sorting;
+    # 2. Aligns `dW` arrival order with `Reducer._buckets` (tail-to-head) for async overlap;
+    # 3. Properly repoints all intermediate keys when a shared parameter merges two groups.
+    for param in reversed(params):
+        _, intersected = reverse_closure(
             [param], inputs_closure, reverse_edges_dict
         )
-        param_group: dict[str, set] = {
-            "params": {param},
-            "intermediates": intersected,
-        }
+        if not intersected:
+            continue
+        target_group = None
         for input_node in intersected:
             existing = param_groups.get(input_node)
-            if existing is not None:
-                existing["params"] = existing["params"].union(param_group["params"])
-                existing["intermediates"] = existing["intermediates"].union(
-                    param_group["intermediates"]
-                )
-                param_group = existing
-            else:
-                param_groups[input_node] = param_group
+            if existing is not None and existing is not target_group:
+                if target_group is None:
+                    target_group = existing
+                else:
+                    target_group["params"].update(existing["params"])
+                    target_group["intermediates"].update(existing["intermediates"])
+                    for k in existing["intermediates"]:
+                        param_groups[k] = target_group
+        if target_group is None:
+            target_group = {
+                "params": {param: None},
+                "intermediates": dict(intersected),
+            }
+        else:
+            target_group["params"][param] = None
+            target_group["intermediates"].update(intersected)
+        for input_node in intersected:
+            param_groups[input_node] = target_group
 
-    # Sanity check: union of all param_groups params should be equal to all params
-    union_params: set[Node] = set()
     seen_ids: set[int] = set()
     unique_param_groups = []
     for param_group in param_groups.values():
         if id(param_group) not in seen_ids:
             seen_ids.add(id(param_group))
             unique_param_groups.append(param_group)
-            union_params = union_params.union(param_group["params"])
 
     # The assert will only be true if the input tensor requires gradients,
     # otherwise the autograd graph will miss the first layer of inputs
@@ -298,10 +309,11 @@ def stage_backward_weight(
     weight_grads: list[torch.Tensor | None] = []
     for index, weight in enumerate(weights):
         grad_acc = _get_grad_fn_or_grad_acc(weight)
-        grad_acc_to_weight[grad_acc] = weight, index
+        if grad_acc is not None:
+            grad_acc_to_weight.setdefault(grad_acc, (weight, index))
         weight_grads.append(weight.grad)
 
-    for param_group in param_groups:
+    for group_idx, param_group in enumerate(param_groups):
         valid_edges = []
         valid_grad_outputs: list[torch.Tensor] = []
 
@@ -338,7 +350,8 @@ def stage_backward_weight(
                     valid_edges,
                     weights_edges,
                     grad_outputs=valid_grad_outputs,
-                    retain_graph=retain_graph,
+                    retain_graph=retain_graph or group_idx < len(param_groups) - 1,
+                    allow_unused=True,
                 )
 
                 del param_group["grads"]
@@ -351,6 +364,8 @@ def stage_backward_weight(
                 # reducer hooks fire. `weight` is a leaf, so this only accumulates
                 # into its grad and does not recompute input gradients.
                 for grad_acc, dweight in zip(param_group["params"], dweights):
+                    if dweight is None:
+                        continue
                     weight, _ = grad_acc_to_weight[grad_acc]
                     torch.autograd.backward([weight], grad_tensors=[dweight])
                 # for grad_acc, dw in zip(param_group["params"], dweights):
