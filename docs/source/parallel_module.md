@@ -479,8 +479,14 @@ The hook must follow four rules:
 
 ### Seeds and replica checking
 
-`param_init_seed` defaults to `1234` and must be an integer in `[0, 2**32)`.
-It is independent of the CLI training `seed`. Constructor and hook execution,
+`file` uses the caller's RNG state when generating weights unless you set
+`param_init_seed`. Reusing those generated files loads the saved weights.
+The seed is part of the saved configuration: a `file` package generated before
+this default changed records `param_init_seed=1234`, so set that value
+explicitly to keep reusing it. Left unset, the package no longer matches
+(`reuse='match'` raises, `reuse='moo'` regenerates it).
+`full` and `shard` default to `1234` so their per-rank initializers agree.
+With an integer seed in `[0, 2**32)`, constructor and hook execution,
 including generator iteration, runs in an isolated seed scope covering Python,
 NumPy, PyTorch CPU and the current CUDA device. Caller RNG states are restored,
 including on failure. Other CUDA devices and custom generators are not seeded.
