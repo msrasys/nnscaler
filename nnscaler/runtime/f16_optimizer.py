@@ -71,9 +71,21 @@ class MixedPrecisionF16OptimizerMixin(ScaleDelayedOptimizerMixin):
         return fp32_params
 
     def step(self, closure=None):
-        """Performs a single optimization step."""
-        self._sync_f16_grads_to_fp32()
-        super().step(closure)
+        """Performs a single optimization step.
+
+        With a closure, f16 gradients only exist after the closure has run, so the
+        copy (and delayed scaling) into the fp32 master grads happens inside it.
+        """
+        if closure is None:
+            self._sync_f16_grads_to_fp32()
+            super().step()
+        else:
+            def wrapped_closure():
+                with torch.enable_grad():
+                    loss = closure()
+                self._sync_f16_grads_to_fp32()
+                return loss
+            super().step(wrapped_closure)
         self._sync_fp32_params_to_f16()
         # No need to call gather_params here when zero is enabled,
         # as the gathered params are not in the optimizer

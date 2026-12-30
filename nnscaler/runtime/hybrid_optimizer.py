@@ -114,21 +114,38 @@ class ScaleDelayedOptimizerMixin(TrainHook):
             self._multiply_factor *= clip_coef
         return grad_norm
 
-    def override_step(self, closure=None):
-        """
-        Performs a single optimization step.
-        """
-        if closure is None and hasattr(self, 'sync_shard_grad'):
-            self.sync_shard_grad()
-        # apply the accumulated multiply factor to grads
+    def _apply_multiply_factor(self) -> None:
+        """Multiply all grads by the accumulated factor and reset it."""
         if self._multiply_factor != 1.0:
-            for pg_idx in range(len(self.param_groups)):
-                for p in self.param_groups[pg_idx]['params']:
+            for pg in self.param_groups:
+                for p in pg['params']:
                     if p.grad is not None:
                         p.grad.mul_(self._multiply_factor)
             self._multiply_factor = 1.0
+
+    def override_step(self, closure=None):
+        """
+        Performs a single optimization step.
+
+        When a closure is given, gradients are only produced (and synchronized /
+        scaled by the caller, e.g. the Lightning precision plugin) inside it. The
+        accumulated factor must therefore be applied after the closure returns and
+        before the wrapped optimizer updates parameters.
+        """
         # can't use super() here because we need to support applying this mixin to existing optimizers
-        self._step(closure)
+        if closure is None:
+            if hasattr(self, 'sync_shard_grad'):
+                self.sync_shard_grad()
+            self._apply_multiply_factor()
+            return self._step()
+
+        def wrapped_closure():
+            with torch.enable_grad():
+                loss = closure()
+            self._apply_multiply_factor()
+            return loss
+
+        return self._step(wrapped_closure)
 
     def override_zero_grad(self, set_to_none: bool = True):
         self._multiply_factor = 1.0
@@ -144,6 +161,7 @@ class ScaleDelayedOptimizerMixin(TrainHook):
         obj.after_setup = types.MethodType(cls.after_setup, obj)
         obj.overrided_scale_grads = types.MethodType(cls.overrided_scale_grads, obj)
         obj.overrided_clip_gnorm = types.MethodType(cls.overrided_clip_gnorm, obj)
+        obj._apply_multiply_factor = types.MethodType(cls._apply_multiply_factor, obj)
         obj.override_step = types.MethodType(cls.override_step, obj)
         obj.override_zero_grad = types.MethodType(cls.override_zero_grad, obj)
 
@@ -263,11 +281,12 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
 
         # If any child optimizer is scale-delayed, apply the mixin to all children
         # so delayed scaling and gnorm calculation stay consistent across groups.
+        # Children keep their own `after_setup`: Trainer dispatches it with
+        # `trainer.optimizer is self`, so it resolves to a no-op re-bind.
         for opt in self.optimizers:
             if not isinstance(opt, ScaleDelayedOptimizerMixin):
                 ScaleDelayedOptimizerMixin.apply_mixin(opt)
             opt._bind_gradient_scaling(is_root=False)
-            opt.after_setup = lambda *args, **kwargs: None
 
         def overrided_scale_grads(self, scale: float) -> None:
             sync_req_fn = getattr(self, '_sync_grad_required_fn', None)

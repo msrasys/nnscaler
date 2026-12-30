@@ -103,8 +103,8 @@ def _standalone_scale_and_skip_worker():
         )
         pm.cuda()
         opt = build_optimizer(pm, MixedPrecisionAdamW, lr=0.1, weight_decay=0.0)
-        opt.after_setup(types.SimpleNamespace(optimizer=opt))  # idempotency check
 
+        # No `after_setup` yet: this must hold purely from `build_optimizer` binding.
         w0 = [p.detach().clone() for p in pm.parameters()]
         pm.train_step([sample])
         opt.scale_grads(0.0)
@@ -112,6 +112,7 @@ def _standalone_scale_and_skip_worker():
         opt.step()
         for p, p0 in zip(pm.parameters(), w0):
             assert torch.equal(p, p0)
+        opt.after_setup(types.SimpleNamespace(optimizer=opt))  # idempotency: must not double-wrap
 
         # Aborted step: scale_grads(0.0) followed by zero_grad() without step() must not freeze step 2
         opt.zero_grad()
@@ -123,7 +124,7 @@ def _standalone_scale_and_skip_worker():
         gnorm2 = float(opt.clip_gnorm())
         assert gnorm2 > 0.0
         opt.step()
-        assert any(not torch.equal(p, p0) for p, p0 in zip(pm.parameters(), w0))
+        assert all(not torch.equal(p, p0) for p, p0 in zip(pm.parameters(), w0))
 
         # 2. HybridOptimizer([MixedPrecisionAdamW, AdamW]) outside Trainer:
         pm_h = parallelize(
@@ -139,7 +140,6 @@ def _standalone_scale_and_skip_worker():
             HybridSubOptConfig(type=torch.optim.AdamW, options={'lr': 0.1, 'weight_decay': 0.0}),
         ])
         hopt = build_optimizer(pm_h, HybridOptimizer, param_clss_fn=_cls_fn, config=hcfg)
-        hopt.after_setup(types.SimpleNamespace(optimizer=hopt))  # idempotency check
 
         wh0 = [p.detach().clone() for p in pm_h.parameters()]
         pm_h.train_step([sample])
@@ -148,6 +148,10 @@ def _standalone_scale_and_skip_worker():
         hopt.step()
         for p, p0 in zip(pm_h.parameters(), wh0):
             assert torch.equal(p, p0)
+        hopt.after_setup(types.SimpleNamespace(optimizer=hopt))  # idempotency: must not double-wrap
+        # Children keep a callable `after_setup` so Trainer's hook dispatch stays valid.
+        for child in hopt.optimizers:
+            child.after_setup(types.SimpleNamespace(optimizer=hopt))
 
         # Aborted step on HybridOptimizer must also reset `_multiply_factor` on all sub-optimizers
         hopt.zero_grad()
@@ -213,3 +217,48 @@ def test_delayed_grad_scaling_contract_cpu():
     hopt.step()
     assert not torch.equal(p1, w1_init) and not torch.equal(p2, w2_init)
 
+
+def _closure_optimizers():
+    from nnscaler.runtime.f16_optimizer import MixedPrecisionAdamW
+    from nnscaler.runtime.hybrid_optimizer import ScaleDelayedOptimizerMixin
+
+    def plain_sgd(param):
+        return ScaleDelayedOptimizerMixin.apply_mixin(torch.optim.SGD([param], lr=1.0))
+
+    def mixed_precision_adamw(param):
+        return MixedPrecisionAdamW([param], lr=1.0, weight_decay=0.0)
+
+    return [
+        pytest.param(plain_sgd, torch.float32, id='scale_delayed_mixin'),
+        pytest.param(mixed_precision_adamw, torch.bfloat16, id='mixed_precision_adamw'),
+    ]
+
+
+@pytest.mark.parametrize('make_opt,dtype', _closure_optimizers())
+def test_delayed_grad_scaling_applies_inside_closure_cpu(make_opt, dtype):
+    """Lightning calls `optimizer.step(closure)` and runs sync + `scale_grads` +
+    `clip_gnorm` inside the closure, so the delayed factor must be applied after
+    the closure produced gradients and before parameters are updated."""
+    param = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=dtype))
+    opt = make_opt(param)
+    # stand-ins for what `build_optimizer` installs before binding
+    opt.scale_grads = lambda scale: None
+    opt.clip_gnorm = lambda max_norm=None: torch.tensor(0.0)
+    opt._bind_gradient_scaling(is_root=True)
+    w0 = param.detach().clone()
+
+    def closure_with_scale(scale):
+        def closure():
+            param.grad = torch.ones_like(param)
+            opt.scale_grads(scale)
+            return torch.tensor(0.0)
+        return closure
+
+    # scale 0 inside the closure must suppress the update of this very step
+    opt.step(closure_with_scale(0.0))
+    assert torch.equal(param, w0)
+    assert opt._multiply_factor == 1.0  # consumed, nothing leaks to the next step
+
+    # scale 1 inside the closure must update normally
+    opt.step(closure_with_scale(1.0))
+    assert not torch.equal(param, w0)
