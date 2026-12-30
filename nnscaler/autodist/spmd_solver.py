@@ -21,7 +21,7 @@ import functools
 from dataclasses import dataclass, asdict
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Tuple, List, Set, Any
+from typing import Dict, Tuple, List, Set, Any, Optional
 
 __all__ = [
     'SPMDSolver',
@@ -214,14 +214,19 @@ class SPMDSolver:
     def get_op_partition_count(self, idx: int) -> int:
         return len(self._op_partitions[idx])
 
-    def init_op_partitions(self):
+    def init_op_partitions(self, *, retry_ops: Optional[Set[int]] = None):
         '''
         Autodist adopts a heuristic to force operators to be replicated if the following conditions
         are satisfied:
         1. the operator does not have a batch dimension, i.e., the operator is not data dependent
         2. the sum of inputs and outputs size is smaller than `force_replica_threshold`, which implies
         that the operator is small enough to be replicated
+
+        For a following chain with no common layout, retry only its size-pruned
+        operators without this heuristic. Explicit constraints still apply.
         '''
+        # A retry rebuilds a few operators; everything below was already reported.
+        log = _logger.info if retry_ops is None else _logger.debug
         force_replica_threshold = 0
         for operator in self.graph.operator_list:
             # In modern deep learning models
@@ -236,7 +241,7 @@ class SPMDSolver:
                 else:
                     force_replica_threshold = min(force_replica_threshold,
                                                   norm_size)
-        _logger.info(f'force_replica_threshold is {force_replica_threshold}')
+        log(f'force_replica_threshold is {force_replica_threshold}')
 
         def should_force_replica(operator: CubeOperator) -> bool:
             if operator.has_batch_dim:
@@ -260,9 +265,9 @@ class SPMDSolver:
         for param, consumers in param2consumers.items():
             if len(consumers) == 1:
                 continue
-            _logger.info(f'find shared parameter {param} in {consumers}')
+            log(f'find shared parameter {param} in {consumers}')
             if self.autodist_config.disable_shared_param_constraint:
-                _logger.info(f'disable shared parameter constraint for {param}')
+                log(f'disable shared parameter constraint for {param}')
                 continue
             for consumer in consumers:
                 if not isinstance(consumer, IRDimops):
@@ -379,21 +384,19 @@ class SPMDSolver:
                     return False
             return True
 
-        def build_op_partitions(operator: CubeOperator) -> List[OpPartition]:
-            # force replica for non-dimops
-            if not isinstance(operator.ir_cell, IRDimops):
-                candidates = [((-1,), (self.device_num,))]
+        def build_op_partitions(idx: int, operator: CubeOperator) -> List[OpPartition]:
+            replica = ((-1,), (self.device_num,))
+            if not isinstance(operator.ir_cell, IRDimops) or self.device_num == 1:
+                candidates = [replica]
+            elif retry_ops is None and should_force_replica(operator) and is_valid_partition(operator, *replica):
+                # The size heuristic must not eliminate every candidate for
+                # small inputs (e.g. token masks) that explicitly require sharding.
+                self._size_pruned.add(idx)
+                _logger.debug(f'force replica {operator.ir_cell}')
+                return [OpPartition(partition_dims=replica[0], partition_nums=replica[1], operator=operator)]
             else:
-                if should_force_replica(operator):
-                    _logger.debug(f'force replica {operator.ir_cell}')
-                    candidates = [((-1,), (self.device_num,))]
-                elif self.device_num == 1:
-                    candidates = [((-1,), (1,))]
-                else:
-                    # python set is not stable
-                    p_dims = [-1] + sorted(operator.parallelable_dims)
-
-                    candidates = generate_partitions(p_dims, self.device_num)
+                p_dims = [-1] + sorted(operator.parallelable_dims)
+                candidates = generate_partitions(p_dims, self.device_num)
 
             op_partitions = []
             for dim_ids, p_nums in candidates:
@@ -408,28 +411,31 @@ class SPMDSolver:
             return op_partitions
 
         # generate partitions for each operator
-        self._op_partitions: List[List[OpPartition]] = list()
+        if retry_ops is None:
+            self._op_partitions: List[List[OpPartition]] = [[] for _ in self.graph.operator_list]
+            self._size_pruned: Set[int] = set()
         replicated_ops = defaultdict(list)
         for i, operator in enumerate(self.graph.operator_list):
-            self._op_partitions.append(build_op_partitions(operator))
-            if not self._op_partitions[-1]:
+            if retry_ops is not None and i not in retry_ops:
+                continue
+            partitions = build_op_partitions(i, operator)
+            if not partitions:
                 raise RuntimeError(
                     f'node {operator} has no valid partition, check profiler, partition constraint and filter'
                 )
-            if len(self._op_partitions[-1]) == 1 and \
-               isinstance(operator.ir_cell, IRDimops):
-                if operator.ir_cell == self._op_partitions[-1][0].ir_cell:
-                    replicated_ops[operator.ir_cell.signature].append(
-                        operator.ir_cell)
+            self._op_partitions[i] = partitions
+            if len(partitions) == 1 and isinstance(operator.ir_cell, IRDimops):
+                if operator.ir_cell == partitions[0].ir_cell:
+                    replicated_ops[operator.ir_cell.signature].append(operator.ir_cell)
         if replicated_ops:
             for signature, ops in replicated_ops.items():
                 _logger.debug(f'find {len(ops)} replicated {signature}')
                 for op in ops:
                     _logger.debug(f'\t{op}\n\t{op.comment}\n\n')
-        if self.non_used_pcs:
+        if self.non_used_pcs and retry_ops is None:
             _logger.warning(
                 f'find unused partition constraints {self.non_used_pcs}')
-        _logger.info('finish building op partitions')
+        log('finish building op partitions')
 
     # use a union-find set to find the oldest operator in a following chain
     def get_father_id(self, i):
@@ -600,6 +606,17 @@ class SPMDSolver:
             return p_fathers, father_id2preserved_pids
 
         p_fathers, father_id2preserved_pids = calc_father4op_partition()
+
+        # A small view (e.g. squeeze after a sharded token mask) may have
+        # been restricted to replication even though its producer must shard.
+        # Re-open only failed chains, once, before discarding any candidates.
+        empty = {fi for fi, pids in father_id2preserved_pids.items() if not pids}
+        if empty:
+            retry = {i for i in self._size_pruned if self.get_father_id(i) in empty}
+            if retry:
+                self.init_op_partitions(retry_ops=retry)
+                self._size_pruned -= retry
+                p_fathers, father_id2preserved_pids = calc_father4op_partition()
 
         # filter useless partitions in following chains
         for i in range(self.graph.op_num):
