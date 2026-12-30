@@ -4,6 +4,7 @@
 # CREDITS: This implementation is inspired by Fairseq https://github.com/facebookresearch/fairseq/blob/main/fairseq/optim/fp16_optimizer.py
 
 import logging
+from importlib.util import find_spec as _find_spec
 import types
 from typing import TYPE_CHECKING
 
@@ -234,11 +235,26 @@ class MixedPrecisionAdamW(MixedPrecisionF16OptimizerMixin, torch.optim.AdamW):
         super().__init__(opt_params, **kwargs)
 
 
-import nnscaler.runtime.dion_optimizer as _dion_optimizer
-_DionMuon = getattr(_dion_optimizer, 'Muon', None)
+# Keep the optional optimizer discoverable for configs and star imports.
+__all__ = [name for name in globals() if not name.startswith('_')]
+if _find_spec('dion') is not None:
+    __all__.append('MixedPrecisionDionMuon')
 
 
-if _DionMuon is not None:
+def __dir__():
+    return sorted(set(globals()).union(__all__))
+
+
+def __getattr__(name: str):
+    # Codegen workers import this module for AdamW. Avoid loading optional
+    # Dion (and its compiler stack) until the Muon optimizer is requested.
+    if name != 'MixedPrecisionDionMuon':
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from . import dion_optimizer
+    _DionMuon = getattr(dion_optimizer, 'Muon', None)
+    if _DionMuon is None:
+        raise AttributeError(f"{name} requires the optional dion package")
+
     class MixedPrecisionDionMuon(MixedPrecisionF16OptimizerMixin, _DionMuon):
         """Dion Muon with BF16/FP16 model parameters and FP32 optimizer state."""
 
@@ -290,3 +306,8 @@ if _DionMuon is not None:
             for state in state_dict['state'].values():
                 state.pop(self._fp32_state_key, None)
             return loaded
+
+    # Keep existing checkpoint paths and a single class identity even if
+    # two threads request the optimizer on first use.
+    MixedPrecisionDionMuon.__qualname__ = name
+    return globals().setdefault(name, MixedPrecisionDionMuon)
