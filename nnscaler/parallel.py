@@ -1062,6 +1062,10 @@ def _gencode(
     origin_module_metadata_ckp = outdir / ParallelModule.ORIGIN_MODULE_METADATA_FILE
     ret = RegenStatus.NONE
     if not graph_ckp.exists() or not forward_args_ckp.exists() or not origin_module_metadata_ckp.exists():
+        # Tracing rewrites the saved weights. If it fails halfway, an earlier graph dump
+        # must not let the next run skip tracing and load a mix of old and new weights.
+        graph_ckp.unlink(missing_ok=True)
+        forward_args_ckp.unlink(missing_ok=True)
         is_module_class = inspect.isclass(module_or_module_class)
         ret = RegenStatus.ALL
         if is_module_class:

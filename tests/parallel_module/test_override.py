@@ -368,3 +368,50 @@ def test_override():
         assert (g9_module_path / 'graph.ckp').stat().st_mtime_ns == graph_stat.st_mtime_ns
         assert (g9_module_path / 'forward_args.pkl').stat().st_mtime_ns == args_stat.st_mtime_ns
         assert ComputeConfig.safe_load_from_file(g9_module_path / ParallelModule.COMPUTE_CONFIG_FILE) == ComputeConfig(2, 2)
+
+
+class TwoLayers(torch.nn.Module):
+    def __init__(self, value):
+        super().__init__()
+        self.a = torch.nn.Linear(3, 3, bias=False)
+        self.b = torch.nn.Linear(3, 3, bias=False)
+        with torch.no_grad():
+            self.a.weight.fill_(value)
+            self.b.weight.fill_(value)
+
+    def forward(self, x):
+        return self.b(self.a(x))
+
+
+@patch('torch.cuda.is_available', lambda: False)
+@replace_all_device_with('cpu', force=True)
+def test_failed_retrace_leaves_no_graph_to_reuse(tmp_path):
+    def generate(value):
+        parallelize(
+            TwoLayers(value), {'x': torch.ones(2, 3)}, 'data', ComputeConfig(1, 1),
+            reuse=ReuseType.MOO, gen_savedir=tmp_path, load_module=False,
+        )
+
+    save_attr_content = Frame.save_attr_content
+    real_save = torch.save
+
+    def fail_on_second_shard(obj, f, *args, **kwargs):
+        if str(f).endswith(FxModuleParser.ATTR_CONTENT_FILE_STEM + '.1'):
+            raise OSError('no space left on device')
+        return real_save(obj, f, *args, **kwargs)
+
+    # Nine parameters per file puts the two weights into two shards.
+    with patch.object(Frame, 'save_attr_content', lambda self, stem: save_attr_content(self, stem, params_per_file=9)):
+        generate(1.0)
+        # A package without the metadata file (e.g. from an older version) is traced again.
+        next(tmp_path.rglob(ParallelModule.ORIGIN_MODULE_METADATA_FILE)).unlink()
+        with patch('torch.save', fail_on_second_shard), pytest.raises(Exception):
+            generate(2.0)
+        # The failed trace replaced only the first shard. The next run must trace again
+        # instead of pairing the first run's graph with a mix of old and new weights.
+        generate(2.0)
+
+    module_class = _load_parallel_module_class(TwoLayers, gen_savedir=tmp_path, rank=0)
+    module = new_empty(module_class, device='cpu', init_params=True)
+    assert [float(p.flatten()[0]) for p in module.parameters()] == [2.0, 2.0]
+
