@@ -15,7 +15,7 @@ import builtins
 
 from types import FunctionType, MethodDescriptorType, MethodType, MethodWrapperType, ModuleType
 from typing import Any, Dict, Optional, Set, Tuple, Type, List, Callable, Union, Literal
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import weakref
 
 import torch
@@ -771,8 +771,17 @@ class ConcreteTracer(TracerBase):
                 kwargs = transform_recursively(kwargs, lambda x: x.value, target_types=ep.ConcreteProxy)
                 return func(*args, **kwargs)
 
+        # Disable torch.compile during tracing (PyTorch >= 2.6).
+        # Tracing only executes each node once for shapes and metadata;
+        # compiling wastes work and can hit a Dynamo guard bug when `_DeviceRedirect`
+        # (a TorchFunctionMode) is active across a graph break or frame skip.
+        compile_ctx = (
+            torch.compiler.set_stance('force_eager')
+            if torch.__version__ >= (2, 6, 0)
+            else nullcontext()
+        )
         try:
-            with self.patcher:
+            with compile_ctx, self.patcher:
                 for func, leaf_info in wrap_utils.default_never_wrap_function.items():
                     for loc in leaf_info.extra_locs:
                         self.patcher.patch_method(loc.ns, loc.name, partial(wrap_never_wrap_function, func), deduplicate=True)
