@@ -1303,6 +1303,31 @@ def test_update_builtin_descriptor_fake_fn():
     assert node.target == 'add'
 
 
+@pytest.mark.parametrize('model,strategy,override', [
+    (BuiltinDescriptorFakeFnModel, 'cuda_run_cpu_offload', False),
+    (BuiltinDescriptorFakeFnModel, 'cuda_run_cpu_offload', True),
+    (BuiltinMethodFakeFnModel, 'cpu', False),
+])
+def test_updated_method_fake_runs_on_cpu_inputs(model, strategy, override, monkeypatch):
+    from nnscaler.flags import CompileFlag
+
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', strategy)
+    devices = []
+    def fake_add(x, y):
+        devices.append((x.device.type, y.device.type))
+        return torch.zeros_like(x)
+    nnscaler.update_op(torch.Tensor.add, fake_fn=fake_add)
+    try:
+        x = torch.ones(3)
+        if override:
+            x = x.as_subclass(TensorWithOverriddenAdd)
+        traced = to_fx_graph(model(), {'x': x, 'y': torch.ones(3)})
+    finally:
+        _remove_updated_op('torch.Tensor.add')
+    assert devices == [('cpu', 'cpu')]
+    assert any(node.op == 'call_method' and node.target == 'add' for node in traced.graph.nodes)
+
+
 @replace_all_device_with('cpu')
 def test_update_builtin_descriptor_passes_fake_to_overridden_method():
     calls = []

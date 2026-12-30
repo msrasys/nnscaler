@@ -103,6 +103,7 @@ class ConcreteTracer(TracerBase):
         self.record_frames = record_frames
         self.patcher = FunctionPatcher()
         self.autowrap_leaf_function: Dict[Callable, wrap_utils.LeafWrapInfo] = {}
+        self.fake_fn_ids: Set[int] = set()
 
         # When we concrete executing some functions,
         # we need revert all the patched function to the unpatched version to ensure the correctness of some underlying code.
@@ -286,15 +287,16 @@ class ConcreteTracer(TracerBase):
             target_to_run = method_execution_target if method_execution_target is not None else target
             kind_to_run = 'call_function' if method_execution_target is not None else kind
 
+            def run_target():
+                if fake_result is EmptyResult and id(target_to_run) in self.fake_fn_ids:
+                    return self.strategy.run_fake_fn(target_to_run, args_unwrapped, kwargs_unwrapped)
+                return self.strategy.run_target(kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result)
+
             if self.need_revert(target_to_run) or wrap_utils.is_autograd_apply(target_to_run):
                 with self.patcher.revert():
-                    value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                        kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                    )
+                    value_unwrapped, args_run, kwargs_run = run_target()
             else:
-                value_unwrapped, args_run, kwargs_run = self.strategy.run_target(
-                    kind_to_run, target_to_run, args_unwrapped, kwargs_unwrapped, fake=fake_result
-                )
+                value_unwrapped, args_run, kwargs_run = run_target()
 
             # setitem and inplace container methods (e.g. `dict.update`) return None instead of the modified object,
             # so record the modified object as node result,
@@ -720,6 +722,9 @@ class ConcreteTracer(TracerBase):
         operator_patch_backlist = operator_patch_backlist if operator_patch_backlist is not None else []
 
         self.autowrap_leaf_function = {**wrap_utils.default_autowrap_leaf_function, **autowrap_leaf_function}
+        # A replacement that stays out of the traced code is the fake_fn of a registered operator.
+        self.fake_fn_ids = {id(info.replacement) for info in self.autowrap_leaf_function.values()
+                            if info.replacement is not None and not info.replace_traced_code}
         self.autowrap_leaf_class = {**autowrap_leaf_class, **wrap_utils.default_autowrap_leaf_class}
         if isinstance(root, torch.nn.Module):
             self.root = root

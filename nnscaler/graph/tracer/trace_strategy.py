@@ -255,6 +255,12 @@ class BaseTraceStrategy:
         with self._redirect_devices(device):
             return self.tracer.fetch_attr(target)(*args, **kwargs), args, kwargs
 
+    def run_fake_fn(self, target: Callable, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
+        """
+        Run the ``fake_fn`` of a registered operator in place of the operator.
+        """
+        return self.run_target('call_function', target, args, kwargs)
+
     def run_call_function(self, target: Target, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
         return self._run_call_function_on(target, args, kwargs, device=self.main_device)
 
@@ -405,6 +411,12 @@ class CudaRunCpuOffloadStrategy(BaseTraceStrategy):
 
     def __init__(self, tracer: 'ConcreteTracer'):
         super().__init__(tracer, 'cpu')
+
+    def run_fake_fn(self, target: Callable, args: Tuple[Any], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
+        # A fake only has to reproduce metadata, so it runs on the cpu inputs as they are
+        # instead of being moved to cuda and back. It is not cached either (`ReuseCacheStrategy`):
+        # a fake may read input values to decide its output shape, which tensor metadata cannot tell apart.
+        return self._run_call_function_on(target, args, kwargs, device='cpu')
 
     def run_call_function(self, target: Target, args: Tuple[Any], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
         try:
