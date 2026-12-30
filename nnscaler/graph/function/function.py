@@ -4512,6 +4512,56 @@ def MakeList(inputs: Iterable, signature=None):
     return IRPyFunc(signature, inputs=[inputs], outputs=[ir_value])
 
 
+def _static_dict_entries(op_name: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[Any, Any]:
+    """Entries given by the positional and keyword arguments of `dict(...)` or `d.update(...)` (excluding the receiver `d`),
+    whose keys must be known at compile time.
+
+    Keys decide which value each later lookup sees.
+    A key only known at runtime, from an opaque mapping (e.g. `d.update(sample['source'])`) or a traced key,
+    would silently specialize the graph to the traced example, so it is rejected.
+    Literal mappings, literal key/value pairs and keyword arguments have compile-time keys.
+    """
+    if len(args) > 1:
+        raise TypeError(f'{op_name} expected at most 1 positional argument, got {len(args)}')
+    error = ValueError(
+        f'{op_name} requires statically known keys; '
+        'use a literal mapping, literal key/value pairs or keyword arguments'
+    )
+    entries = {}
+    if args:
+        if isinstance(args[0], IRObject):
+            raise error
+        pairs = args[0].items() if isinstance(args[0], dict) else args[0]
+        for pair in pairs:
+            if isinstance(pair, IRObject) or IR.get_objects(pair[0]):
+                raise error
+            key, value = pair
+            entries[key] = value
+    entries.update(kwargs)
+    return entries
+
+
+def MakeDict(*args, **kwargs):
+    """
+    builtins.dict
+    There is no `signature` parameter, so every keyword (e.g. `dict(signature=...)`) is a dict entry.
+    1. An opaque IRObject mapping (e.g. `dict(ctx)` for a module input) is copied at runtime as an IRPyFunc, like `MakeList`.
+    2. Otherwise the entries have compile-time keys (see `_static_dict_entries`), so return a plain dict.
+    """
+    if args and isinstance(args[0], IRObject):
+        value = dict(args[0].value, **kwargs)
+        if IR.contains_object(value, lambda o: isinstance(o, IRTensor)):
+            output = IRObject.missing
+        else:
+            output = _derived_object('dict', _unwrap_value(value), (args[0], kwargs))
+        op = IRPyFunc('builtins.dict', inputs=list(args), outputs=[output])
+        # Add keywords after construction, so names like `signature` or `inputs` stay dict entries
+        # instead of binding to IRPyFunc's own parameters.
+        op.kwargs.update(kwargs)
+        return op
+    return _static_dict_entries('dict', args, kwargs)
+
+
 def MakeSlice(*inputs: Iterable, signature=None):
     return slice(*inputs)
 
@@ -5274,6 +5324,27 @@ def Item(input, signature = None):
         outputs=[IRObject('item', value=IRObject.missing_value, is_constant=False)],
         constant_foldable=False
     )
+
+
+def DictUpdate(mapping: Union[Dict, IRObject], /, *args, **kwargs):
+    """
+    builtins.dict.update, with compile-time keys (see `_static_dict_entries`).
+    The receiver is positional-only and there is no `signature` parameter,
+    so every keyword (e.g. `d.update(mapping=..., signature=...)`) is a dict entry.
+    1. A plain dict (e.g. one built in `forward`) returns the updated copy, so later lookups fold to the written values.
+    2. An IRObject dict (e.g. a module input) is updated at runtime as an IRPyFunc, like `SetItem`,
+       so the caller still observes the write.
+    """
+    entries = _static_dict_entries('dict.update', args, kwargs)
+    if not isinstance(mapping, IRObject):
+        return {**mapping, **entries}
+
+    value = {**mapping.value, **entries}
+    if IR.contains_object(value, lambda o: isinstance(o, IRTensor)):
+        output = IRObject.missing
+    else:
+        output = _derived_object('dict', _unwrap_value(value), (mapping, entries))
+    return IRPyFunc('nnscaler.runtime.function.dict_update', [mapping, entries], [output])
 
 
 def DictKeys(o: Union[Dict, IRObject], signature=None):

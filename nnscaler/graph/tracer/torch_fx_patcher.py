@@ -20,6 +20,23 @@ side_effectful_inplace_ops = {
     operator.setitem,
 }
 
+# Built-in container methods that mutate the receiver in place but return None,
+# keyed by (receiver type, method name).
+# Like `setitem`, DCE must keep them, tracing records the receiver as their result,
+# and the parser rewrites later uses of the receiver to their output (SSA form).
+side_effectful_inplace_methods = {
+    (dict, 'update'),
+}
+
+
+def is_side_effectful_inplace_method(node: Node) -> bool:
+    return (
+        node.op == 'call_method'
+        and bool(node.args)
+        and isinstance(node.args[0], Node)
+        and (node.args[0].meta.get('type', None), node.target) in side_effectful_inplace_methods
+    )
+
 
 class ExtraSEFPatcher:
     def __init__(self, extra_side_effectful_functions: Set[Callable]):
@@ -246,7 +263,7 @@ class TorchFXPatcher:
         # NOTE by nnscaler: we assume all method end with "_" is inplace operation,
         # and we take all inplace operations impure.
         if node.op == "call_method":
-            return node.target.endswith("_")
+            return node.target.endswith("_") or is_side_effectful_inplace_method(node)
 
         # Check if an impure module.
         if node.op == "call_module":
