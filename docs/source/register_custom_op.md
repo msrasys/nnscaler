@@ -360,8 +360,11 @@ def my_function(x: torch.Tensor) -> torch.Tensor:
     return x * 2
 
 nnscaler.register_op('* -> *')(my_function)
-
 ```
+
+On PyTorch >= 2.6, nnScaler automatically runs tracing under `torch.compiler.set_stance('force_eager')`, so registered `@torch.compile` functions execute eagerly during tracing (avoiding redundant trace-time compilation and Dynamo interactions with tracer device redirection) and still compile normally at runtime.
+
+On PyTorch < 2.6, `torch.compile` still runs during tracing. If a compiled leaf contains code that triggers a Dynamo graph break or frame skip during tracing (for example, inside a `torch.autograd.Function.forward`), provide a lightweight `fake_fn` when registering the operator.
 
 ## Dimension Annotion Operations
 

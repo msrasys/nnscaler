@@ -15,7 +15,7 @@ import builtins
 
 from types import FunctionType, MethodDescriptorType, MethodType, MethodWrapperType, ModuleType
 from typing import Any, Dict, Optional, Set, Tuple, Type, List, Callable, Union, Literal
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import weakref
 
 import torch
@@ -207,6 +207,9 @@ class ConcreteTracer(TracerBase):
         Add it here because this method of Pytorch1.13 and older version
         doesn't have the part related to `module_stack` and `node_name_to_scope`.
         If we don't add it here, we can not use these two attributes in Pytorch1.13 and older version.
+
+        Expected to be called inside `wrap_utils.do_temp_call_origin()` (all internal callers are),
+        so tracer wrappers call the original functions directly while building the node and its metadata.
         """
         if kind == 'call_function' and self.check_mutable_operations:
             check_for_mutable_operation(target, args, kwargs)
@@ -310,23 +313,25 @@ class ConcreteTracer(TracerBase):
             assert isinstance(args_, tuple)
             assert isinstance(kwargs_, dict)
 
-        node = self.create_node(kind, node_target or target, args_, kwargs_, name, type_expr, node_result)
+            node = self.create_node(kind, node_target or target, args_, kwargs_, name, type_expr, node_result)
 
-        if self.record_frames and kind != 'placeholder':
-            with wrap_utils.do_temp_call_origin():
+            if self.record_frames and kind != 'placeholder':
                 node.meta['frame_record'] = get_frame_record()
 
-        # For inplace ops returning None (setitem, dict.update), the node stands for the modified receiver,
-        # because the parser's SSA rewrite routes later reads of the receiver to it.
-        # Return the real `None` rather than a proxy bound to the node;
-        # otherwise code using the result (e.g. `return d.update(...)`) would get the modified receiver.
-        return value_unwrapped if returns_receiver else self.proxy(value_unwrapped, node)
+            # For inplace ops returning None (setitem, dict.update), the node stands for the modified receiver,
+            # because the parser's SSA rewrite routes later reads of the receiver to it.
+            # Return the real `None` rather than a proxy bound to the node;
+            # otherwise code using the result (e.g. `return d.update(...)`) would get the modified receiver.
+            return value_unwrapped if returns_receiver else self.proxy(value_unwrapped, node)
 
     @compatibility(is_backward_compatible=True)
     def create_arg(self, a: Any) -> Union[Node, Any]:
         """
         similar to _symbolic_trace.Tracer.create_arg
         move the base case to the top in case the wrapping of the function 'isinstance'
+
+        Expected to be called inside `wrap_utils.do_temp_call_origin()` (all internal callers are),
+        so tracer wrappers call the original functions directly while building the node and its metadata.
         """
         # base case: we unwrap the Proxy object
         if isinstance(a, ep.ConcreteProxy):
@@ -789,8 +794,17 @@ class ConcreteTracer(TracerBase):
                 kwargs = transform_recursively(kwargs, lambda x: x.value, target_types=ep.ConcreteProxy)
                 return func(*args, **kwargs)
 
+        # Disable torch.compile during tracing (PyTorch >= 2.6).
+        # Tracing only executes each node once for shapes and metadata;
+        # compiling wastes work and can hit a Dynamo guard bug when `_DeviceRedirect`
+        # (a TorchFunctionMode) is active across a graph break or frame skip.
+        compile_ctx = (
+            torch.compiler.set_stance('force_eager')
+            if torch.__version__ >= (2, 6, 0)
+            else nullcontext()
+        )
         try:
-            with self.patcher:
+            with compile_ctx, self.patcher:
                 for func, leaf_info in wrap_utils.default_never_wrap_function.items():
                     for loc in leaf_info.extra_locs:
                         self.patcher.patch_method(loc.ns, loc.name, partial(wrap_never_wrap_function, func), deduplicate=True)
@@ -826,8 +840,8 @@ class ConcreteTracer(TracerBase):
                             return pytree_utils.tree_map_only(ep.ConcreteProxy, unwrap_nested_proxy, proxy.value)
 
                         node_result = pytree_utils.tree_map_only(ep.ConcreteProxy, unwrap_nested_proxy, results)
-                    self.create_node('output', 'output', (self.create_arg(results),),
-                                     {}, type_expr=fn.__annotations__.get('return', None), node_result=node_result)
+                        self.create_node('output', 'output', (self.create_arg(results),),
+                                         {}, type_expr=fn.__annotations__.get('return', None), node_result=node_result)
         finally:
             _retain_weight_consistency(self.root)
             # clean up caches
