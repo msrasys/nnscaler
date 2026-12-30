@@ -273,6 +273,7 @@ class OptionalComputeConfig(OptionalReducerConfig):
 
     pas_config: Optional[Dict[str, Any]] = None
     user_config: Optional[Dict[str, Any]] = None
+    use_async_comm: Optional[bool] = None
 
 
 @dataclass

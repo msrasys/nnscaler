@@ -12,7 +12,7 @@ from nnscaler.ir.cten import IR, IRCell, IRTensor, IRObject, IRExpr, SymExpr
 from nnscaler.ir.tensor import IRSubTensor
 from nnscaler.ir.operator import IRDataOperation, IRFwOperation
 from nnscaler.ir.adapter import IRWeightReducer, IRAdapter
-from nnscaler.ir.adapter.prim import CommPrim, ShapeCommPrim, dynamic_shape_template
+from nnscaler.ir.adapter.prim import CommPrim, ObjectBroadcastPrim, ObjectMovePrim, ShapeCommPrim, dynamic_shape_template
 
 from nnscaler.graph.segment import IRSegment
 
@@ -541,7 +541,7 @@ class FuncEmission(CodeEmission):
                 # Use `tmpl` (runtime shape sync) when `use_shape_args` is False.
                 # `is_autograd_adapter` handles dynamic shapes in `AutogradAdapterCodeGen.emit_prim`.
                 prim_kwargs['shape'] = self.shape_arg_name(prim_idx) if use_shape_args else tmpl
-            if async_op and isinstance(prim, CommPrim):
+            if async_op and isinstance(prim, CommPrim) and not isinstance(prim, (ObjectMovePrim, ObjectBroadcastPrim)):
                 prim_kwargs['async_op'] = True
                 pending.update(out.tid for out in prim.outputs() if isinstance(out, IRTensor))
             kwargs = self.kwargs_name(**prim_kwargs)

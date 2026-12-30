@@ -286,8 +286,9 @@ class PPModule3(PPModule2):
         return loss, loss.data
 
 
+@pytest.mark.parametrize('async_comm', [True, False])
 @replace_all_device_with('cpu')
-def test_gencode_shared_irobject_loss_data(tmp_path):
+def test_gencode_shared_irobject_loss_data(tmp_path, async_comm):
     """
     Test the case when the segment output is also the graph output,
     and the segment output is replaced with an inserted identiy op
@@ -299,10 +300,11 @@ def test_gencode_shared_irobject_loss_data(tmp_path):
         m,
         {'data': torch.randn(64, 1024)},
         pas_policy=lambda graph, cfg: pp_pas(graph, cfg, nlayers_per_stage=1),
-        compute_config= ComputeConfig(
+        compute_config=ComputeConfig(
             4, 8,
             constant_folding=False,
             use_end2end=True,
+            use_async_comm=async_comm,
             pas_config=dict(
                 pipeline_nmicros=4,
                 pipeline_scheduler='1f1b'
@@ -313,6 +315,8 @@ def test_gencode_shared_irobject_loss_data(tmp_path):
         reuse='override',
     )
     group = rf'src={_su_rank(3)}, ranks={_su_ranks(range(4))}'
+    if async_comm:
+        group += ', async_op=True'
     for rank in (0, 1, 2, 4, 5, 6):
         assert _gencode_contains(
             tmp_path, PPModule3, rank,
