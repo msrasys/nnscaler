@@ -225,3 +225,117 @@ def test_dumps_from_threads_keep_their_cells():
         for future in [executor.submit(dump_and_load, device) for device in range(4)]:
             future.result()                                # re-raises a worker's assertion or error
     assert '__getstate__' not in IRObject.__dict__
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_codegen_worker_stream_keeps_closures_and_ir_cells(tmp_path, monkeypatch, fallback):
+    import pickle
+    import nnscaler.parallel as parallel
+    from nnscaler.ir.cten import IR, IRObject
+
+    node = IRFwOperation('op', 'op', inputs=[IRObject('x')], num_outputs=0)
+    node.device = 3
+    shared = [node.input(0)]
+
+    def emit():
+        return shared
+
+    if fallback:
+        class PartialWrite:
+            def __init__(self, stream, **kwargs):
+                self.stream = stream
+
+            def dump(self, obj):
+                self.stream.write(b'partial payload')
+                raise pickle.PicklingError('unsupported callable')
+
+        monkeypatch.setattr(parallel, 'CodegenPickler', PartialWrite)
+
+    filename = tmp_path / 'worker-args.pkl'
+    parallel._dump_codegen_worker_args((node, emit, shared), filename)
+    with filename.open('rb') as stream:
+        restored, closure, aliases = IR.load(stream)
+        assert not stream.read(1)
+    assert closure() is aliases
+    assert aliases[0] is restored.input(0)
+    assert aliases[0].cell is restored and aliases[0].device == (3,)
+    assert '__getstate__' not in IRObject.__dict__
+
+
+def test_codegen_worker_stream_preserves_shared_nonlocal(tmp_path):
+    from nnscaler.ir.cten import IR
+    from nnscaler.parallel import _dump_codegen_worker_args
+
+    count = 0
+
+    def advance():
+        nonlocal count
+        count += 1
+
+    def read():
+        return count
+
+    path = tmp_path / 'args.pkl'
+    _dump_codegen_worker_args((None, advance, read, read.__closure__[0]), path)
+    with path.open('rb') as stream:
+        _, write, load, cell = IR.load(stream)
+    write()
+    assert load() == cell.cell_contents == 1
+    assert write.__closure__[0] is load.__closure__[0] is cell
+
+
+def test_codegen_worker_stream_keeps_fast_path_for_reshape_rules(tmp_path, monkeypatch):
+    import torch
+    import nnscaler.parallel as parallel
+    from nnscaler.flags import CompileFlag
+    from nnscaler.graph.function.dimops import IRDimops
+    from nnscaler.graph.parser.converter import to_fx_graph, to_ir_graph
+    from nnscaler.ir.cten import IR
+
+    class Reshapes(torch.nn.Module):
+        def forward(self, x):
+            return x.reshape(2, 2, 8), x.view(8, 4)
+
+    monkeypatch.setattr(CompileFlag, 'trace_strategy', 'cpu')
+    args = {'x': torch.randn(4, 8)}
+    graph = to_ir_graph(to_fx_graph(Reshapes(), args), args, attr_savedir=tmp_path, constant_folding=True)
+    nodes = [node for node in graph.nodes() if isinstance(node, IRDimops) and node.transform_rules]
+    # reshape has two rules whose modifiers share closure cells; view has one.
+    assert sorted(len(node.transform_rules) for node in nodes) == [1, 2]
+
+    dumps = []
+    original = IR.dump
+    monkeypatch.setattr(IR, 'dump', lambda *a, **k: dumps.append(k) or original(*a, **k))
+    path = tmp_path / 'worker-args.pkl'
+    parallel._dump_codegen_worker_args((None, nodes), path)
+    assert len(dumps) == 1 and 'pickler_type' in dumps[0], 'fell back to dumping the whole plan with dill'
+
+    with path.open('rb') as stream:
+        _, restored = IR.load(stream)
+    for node, copy in zip(nodes, restored):
+        for rule, rule_copy in zip(node.transform_rules, copy.transform_rules):
+            for num in (1, 2):
+                assert rule_copy.modifier()(dict(node.kwargs), 0, 0, num, 0) == rule.modifier()(dict(node.kwargs), 0, 0, num, 0)
+
+
+class _BaseEmitter:
+    def emit(self):
+        return 'base'
+
+
+class _ChildEmitter(_BaseEmitter):
+    def emit(self):
+        return 'child'
+
+
+def test_codegen_worker_stream_keeps_base_method_selected_through_super(tmp_path):
+    from nnscaler.ir.cten import IR
+    from nnscaler.parallel import _dump_codegen_worker_args
+
+    instance = _ChildEmitter()
+    path = tmp_path / 'args.pkl'
+    _dump_codegen_worker_args((None, super(_ChildEmitter, instance).emit, instance.emit), path)
+    with path.open('rb') as stream:
+        _, base_emit, child_emit = IR.load(stream)
+    assert (base_emit(), child_emit()) == ('base', 'child')
+

@@ -16,7 +16,10 @@ from dataclasses import dataclass, asdict, field, replace
 from contextlib import contextmanager
 import logging
 import copy
+import errno
 import os
+import shutil
+import tempfile
 from collections import OrderedDict, defaultdict
 import pickle
 
@@ -25,6 +28,7 @@ import torch
 import torch.distributed
 
 from nnscaler.codegen import ModuleCodeGen
+from nnscaler.codegen.serialization import CodegenPickler
 from nnscaler.codegen.schedule.schedule import ScheduleCodeGen
 
 from nnscaler.execplan import ExecutionPlan
@@ -731,6 +735,7 @@ def _prepare_and_check_reusable(
         compute_config: ComputeConfig,
         instance_name: Optional[str] = None,
         reuse: ReuseType = ReuseType.MATCH,
+        export_rank_files: bool = False,
     ) -> Tuple[str, bool]:
     """
     Prepare the output directory for code generation, and also check if the existing code is reusable.
@@ -792,9 +797,13 @@ def _prepare_and_check_reusable(
         # The code is complete either as one file per runtime rank, or as one file per plan device
         # shared by all scale units (see `_gencode`).
         existing_gencode_files = set(outdir.glob(f'{_GENCODE_FILE_PREFIX}[0-9]*.py'))
-        is_gencode_complete = existing_gencode_files in (
-            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.runtime_ngpus)},
-            {outdir / _GENCODE_FILE_TEMPLATE.format(rank) for rank in range(compute_config.plan_ngpus)},
+        valid_counts = (compute_config.runtime_ngpus,) if export_rank_files else (
+            compute_config.plan_ngpus, compute_config.runtime_ngpus,
+        )
+        is_gencode_complete = any(
+            len(existing_gencode_files) == count
+            and all(outdir / _GENCODE_FILE_TEMPLATE.format(rank) in existing_gencode_files for rank in range(count))
+            for count in valid_counts
         )
         expected_output_files = list(trace_meta_files)
         expected_output_files.append(config_file)
@@ -997,20 +1006,48 @@ _GenRankCodeArgs = Tuple[
 _gen_rank_code_worker_args: Optional[_GenRankCodeArgs] = None
 
 
-def _init_gen_rank_code_worker(dilled_codegen: bytes) -> None:
+def _dump_codegen_worker_args(args: _GenRankCodeArgs, path: Path) -> None:
+    with path.open('w+b') as stream, recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
+        try:
+            IR.dump(args, stream, pickler_type=partial(CodegenPickler, module_codegen=args[0]))
+        except (pickle.PicklingError, AttributeError, TypeError, RecursionError) as exc:
+            logger.debug("Falling back to dill for rank code generation: %s", exc)
+            stream.seek(0)
+            stream.truncate()
+            IR.dump(args, stream)
+
+
+def _init_gen_rank_code_worker(payload_path: Path) -> None:
     global _gen_rank_code_worker_args
-    with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-        _gen_rank_code_worker_args = IR.loads(dilled_codegen)
+    with payload_path.open('rb') as stream, recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
+        _gen_rank_code_worker_args = IR.load(stream)
 
 
 def _gen_rank_code_worker(
         rank: int,
         outfile: str,
-) -> bytes:
+) -> Tuple[int, bytes]:
     if _gen_rank_code_worker_args is None:
         raise RuntimeError('Code generation worker is not initialized')
     with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-        return dill.dumps(_gen_rank_code(*_gen_rank_code_worker_args, rank, outfile))
+        rank, metadata = _gen_rank_code(*_gen_rank_code_worker_args, rank, outfile)
+        return rank, dill.dumps(metadata)
+
+
+def _decode_rank_metadata(
+    results: Iterable[Tuple[int, bytes]], plan_ngpus: int,
+) -> Iterable[Tuple[int, Dict[str, Any]]]:
+    # Legacy emitters need separate source files for every runtime rank, but
+    # replicas normally return identical metadata. Rebuilding every copy can
+    # stall the process pool while the parent collects the resulting objects.
+    # Keep distinct encodings for the existing semantic validation below.
+    seen = {}
+    for rank, payload in results:
+        plan_rank = rank % plan_ngpus
+        if plan_rank not in seen:
+            seen[plan_rank] = payload, dill.loads(payload)
+        original, metadata = seen[plan_rank]
+        yield rank, metadata if original == payload else dill.loads(payload)
 
 
 def _gencode(
@@ -1024,6 +1061,7 @@ def _gencode(
         module_fn: Optional[Callable[[], torch.nn.Module]] = None,
         autoset_requires_grad: bool = True,
         max_workers: int = 1,
+        export_rank_files: bool = False,
     ) -> RegenStatus:
     """
     Generate parallel module source code from a torch module, and save it to file.
@@ -1245,26 +1283,42 @@ def _gencode(
     if max_workers == 1 or gen_ngpus == 1:
         rank_results = [_gen_rank_code(*codegen_args, *rank_arg) for rank_arg in rank_args]
     else:
-        # pickle doesn't work for graph/codegen objects, so use dill for worker payloads.
-        # ExecutePlan is too complex. default recursion limit is too low for dill to serialize it.
-        # Codegen reads `IRObject.device`, which comes from `IRObject.cell`, so the cells are kept.
-        with recursion_limit(DILL_RECURSION_LIMIT, increase_only=True):
-            dilled_codegen = IR.dumps(codegen_args)
-        # Avoid inheriting parent CUDA/PyTorch runtime state through fork.
-        mp_context = multiprocessing.get_context('spawn')
-        with ProcessPoolExecutor(
-            max_workers=max_workers,
-            mp_context=mp_context,
-            initializer=_init_gen_rank_code_worker,
-            initargs=(dilled_codegen,),
-        ) as executor:
-            futures = [
-                executor.submit(_gen_rank_code_worker, *rank_arg)
-                for rank_arg in rank_args
-            ]
-            rank_results = [dill.loads(future.result()) for future in futures]
+        # Only send a path through multiprocessing's bootstrap pipe. Sending the
+        # whole execution plan blocks the parent behind each spawning worker's imports.
+        with tempfile.TemporaryDirectory(prefix='nnscaler-codegen-') as tmpdir:
+            payload = Path(tmpdir) / 'worker-args.pkl'
+            _dump_codegen_worker_args(codegen_args, payload)
+            with ProcessPoolExecutor(
+                max_workers=max_workers,
+                mp_context=multiprocessing.get_context('spawn'),
+                initializer=_init_gen_rank_code_worker,
+                initargs=(payload,),
+            ) as executor:
+                futures = [
+                    executor.submit(_gen_rank_code_worker, *rank_arg)
+                    for rank_arg in rank_args
+                ]
+                rank_results = list(_decode_rank_metadata(
+                    (future.result() for future in futures), compute_config.plan_ngpus,
+                ))
 
     attr_merged_meta_map.update(rank_results)
+
+    if export_rank_files and share_scale_unit_code:
+        # Deployment tools enumerate gencode<N>.py for every runtime rank.
+        # Link only files whose generated code resolves the rank at load time.
+        for rank in range(gen_ngpus, compute_config.runtime_ngpus):
+            source = outdir / _GENCODE_FILE_TEMPLATE.format(rank % gen_ngpus)
+            target = outdir / _GENCODE_FILE_TEMPLATE.format(rank)
+            try:
+                os.link(source, target)
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS, errno.EMLINK):
+                    raise
+                with tempfile.TemporaryDirectory(dir=outdir) as temporary:
+                    staged = Path(temporary) / target.name
+                    shutil.copyfile(source, staged)
+                    staged.replace(target)
 
     for rank in range(compute_config.plan_ngpus, gen_ngpus):
         assert attr_merged_meta_map[rank] == attr_merged_meta_map[rank % compute_config.plan_ngpus], \
@@ -1382,6 +1436,7 @@ def parallelize(
     broadcast_strategy: Union[str, BroadcastGenFilesStrategy] = 'none',
     autoset_requires_grad: bool = True,
     max_workers: int = 1,
+    export_rank_files: bool = False,
 ) -> Union[None, ParallelModule, Type[ParallelModule]]:
     """
     Convert a torch.nn.Module object or class to ParallelModule object or class.
@@ -1474,6 +1529,8 @@ def parallelize(
             If true, we will automatically set requires_grad according to compute_config and tensor dtypes.
             Note set requires_grad to True for end2end module is not useful,
             and this argument is mainly for non-end2end module.
+        export_rank_files (bool): write a gencode<N>.py path for every runtime rank,
+            including when multiple scale units share the same source.
         max_workers (int): the maximum number of worker processes to use for code generation.
             When max_workers is 1, code generation will be done in the main process.
             When max_workers is greater than 1, the caller must use an import-safe entry
@@ -1547,7 +1604,9 @@ def parallelize(
         # generate code only in node0
         # if it is not in a torchrun environment, just generate.
         if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-            outdir, reusable = _prepare_and_check_reusable(gen_savedir, module_class, compute_config, instance_name, reuse)
+            outdir, reusable = _prepare_and_check_reusable(
+                gen_savedir, module_class, compute_config, instance_name, reuse, export_rank_files,
+            )
             if not reusable:
                 config_file = outdir / ParallelModule.COMPUTE_CONFIG_FILE
                 ComputeConfig.safe_dump_to_file(compute_config, config_file)  # always refresh compute config
@@ -1563,7 +1622,7 @@ def parallelize(
                         module_dtype=module_dtype,
                         module_fn=module_fn,
                         autoset_requires_grad=autoset_requires_grad,
-                        max_workers=max_workers
+                        max_workers=max_workers, export_rank_files=export_rank_files,
                     )
             else:
                 regen_status = RegenStatus.NONE
