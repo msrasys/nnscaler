@@ -257,10 +257,15 @@ class ModuleParallelizeConfigAdapter(PrecisionMixin, PolicyMixin):
             load_module=load_module,
             autoset_requires_grad=self.autoset_requires_grad,
             max_workers=self.trainer_args.gen_max_workers,
+            export_rank_files=self.trainer_args.compile_mode,
+            allow_missing_init_weights=load_module and not init_params,
         )
         if load_module:
             with torch.device('cuda'):
                 pmodel = pmodel_class(init_params=init_params, build_buckets=False)
+            if not init_params:
+                # Rank zero checks the package, but each rank reads its local buffers.
+                pmodel._warn_uninitialized_non_persistent_buffers(raise_error=True)
             self.set_grad_dtype(pmodel)
             if build_buckets:
                 pmodel.build_buckets()

@@ -1083,7 +1083,14 @@ def broadcast_files(
 
     def _write_file(file: Union[str, Path], buffer, start, size):
         _logger.info(f'Rank {curr_rank}: Writing file {file} of size {size} bytes.')
-        # have better performance than open + write
+        # Exported ranks can share a hard link in an older package but
+        # receive different code after a plan change. Detach the destination
+        # on its writing rank before tofile truncates the shared inode.
+        try:
+            if os.stat(file).st_nlink > 1:
+                os.unlink(file)
+        except FileNotFoundError:
+            pass
         buffer[start: start + size].numpy().tofile(file)
 
     def _read_file(file, buffer, start, size):
