@@ -52,3 +52,25 @@ def test_pytree_related_utils():
     assert new_pytree['key'].value == 1
     assert new_pytree['value'].value[0] == 2
     assert new_pytree['value'].value[1].value == 3
+
+
+def test_node_types_during_builtin_patching(monkeypatch):
+    from collections import namedtuple
+    from nnscaler.graph.tracer import wrap_utils
+
+    Record = namedtuple('Record', 'a b')
+    named = Record(1, 2)
+    plain_tuple = (1, 2)
+    proxy = object.__new__(ConcreteProxy)
+    proxy.value = named
+    values = [named, plain_tuple, proxy, 3, [4], {'a': 5}]
+    with monkeypatch.context() as patches:
+        patches.setattr(pytree_utils, 'type', wrap_utils.type_wrapper_clz, raising=False)
+        types = [pytree_utils._get_node_type(x) for x in values]
+        leaves, spec = pytree_utils.tree_flatten(values)
+        rebuilt = pytree_utils.tree_unflatten(iter(leaves), spec)
+    assert types == [namedtuple, tuple, ConcreteProxy, int, list, dict]
+    assert rebuilt[2] is proxy
+    assert type(rebuilt[0]) is Record
+    assert rebuilt[:2] == [named, plain_tuple]
+    assert rebuilt[3:] == values[3:]
