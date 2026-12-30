@@ -12,8 +12,8 @@ import inspect
 import logging
 
 from textwrap import dedent
-from types import MethodType, FunctionType
-from typing import List, Optional, Tuple
+from types import CodeType, MethodType, FunctionType
+from typing import Dict, List, Optional, Tuple
 
 import torch
 
@@ -203,6 +203,11 @@ class OperatorPatcher:
         self.use_operator_patch = use_operator_patch
         self.operator_patch_backlist = operator_patch_backlist
         self.proxy_call_name = OperatorPatcherContext.patch_run.__name__
+        # Rewriting re-parses and re-compiles the source, which is costly.
+        # Wrapped modules are re-patched on every call, so cache the compiled code within one trace.
+        # (id of the original code, def name) -> (original code, compiled module code).
+        # The compiled code is None if no rewriting is needed.
+        self._compiled_codes: Dict[Tuple[int, str], Tuple[CodeType, Optional[CodeType]]] = {}
 
     def patch_func_or_module(self, func_or_module):
         if orig_func.isinstance(func_or_module, torch.nn.Module):
@@ -249,8 +254,59 @@ class OperatorPatcher:
         if not orig_func.isinstance(func_inner, FunctionType) or not hasattr(func_inner, '__code__'):
             return func
 
-        lines, lnum = inspect.findsource(func_inner)
         func_name = getattr(func, '__name__', 'new_func')
+        # The compiled code depends only on the source located by __code__ and on the def name.
+        # The name must be part of the key: functools.wraps copies __name__ onto wrappers,
+        # so one code object can be patched under different names.
+        # Key by identity: code equality ignores co_filename (and co_lnotab before 3.10),
+        # so equal code from another file would reuse code compiled with the wrong filename.
+        key = (id(func_inner.__code__), func_name)
+        entry = self._compiled_codes.get(key)
+        if entry is None:
+            # Hold the original code so that its id cannot be reused while the entry exists.
+            entry = (func_inner.__code__, self._compile_patched_code(func_inner, func_name))
+            self._compiled_codes[key] = entry
+        code = entry[1]
+        if code is None:
+            return func
+
+        # Globals and closure values are not part of the cache key.
+        # Instances of one code object (e.g. functools.wraps wrappers) carry different closures,
+        # so the function must be re-created from the cached code on every call.
+        closure_dict = {}
+        closures = func_inner.__closure__
+        co_freevars = func_inner.__code__.co_freevars
+        if (closures != None and orig_func.len(closures) != 0) or orig_func.len(co_freevars) != 0:
+            assert orig_func.len(closures) == orig_func.len(co_freevars)
+            closure_dict = orig_func.dict(zip(co_freevars, [c.cell_contents for c in closures]))
+
+        tuple_wrapped = tuple
+        try:
+            if sys.version_info < (3, 9):
+                setattr(builtins, 'tuple', orig_func.tuple)
+            var_dict = {}
+            exec(
+                code,
+                {
+                    self.proxy_call_name: OperatorPatcherContext._patch_run,
+                    **func_inner.__globals__,
+                    **closure_dict,
+                },
+                var_dict)
+            if the_self is not None:
+                return var_dict[func_name].__get__(the_self)
+            else:
+                return var_dict[func_name]
+        finally:
+            if sys.version_info < (3, 9):
+                setattr(builtins, 'tuple', tuple_wrapped)
+
+    def _compile_patched_code(self, func_inner: FunctionType, func_name: str):
+        """
+        Rewrite the source of `func_inner` and compile it into module code that defines `func_name`.
+        Returns None if the source needs no rewriting.
+        """
+        lines, lnum = inspect.findsource(func_inner)
         # align with original source code
         source = ''.join(('\n' * lnum, *inspect.getblock(lines[lnum:])))
         dedent_src = dedent(source)
@@ -263,7 +319,7 @@ class OperatorPatcher:
             ProxyCallTransformer(self.proxy_call_name)
         ])
         if not is_transformed:
-            return func
+            return None
         else:
             body0: ast.FunctionDef = new_tree.body[0]
             body0.body = [
@@ -298,35 +354,8 @@ class OperatorPatcher:
                     i.args[0].id not in transform_useless_decorators]
             ast.fix_missing_locations(new_tree)
 
-            # closure info
-            closure_dict = {}
-            closures = func_inner.__closure__
-            co_freevars = func_inner.__code__.co_freevars
-            if (closures != None and orig_func.len(closures) != 0) or orig_func.len(co_freevars) != 0:
-                assert orig_func.len(closures) == orig_func.len(co_freevars)
-                closure_dict = orig_func.dict(zip(co_freevars, [c.cell_contents for c in closures]))
-
-            tuple_wrapped = tuple
-            try:
-                if sys.version_info < (3, 9):
-                    setattr(builtins, 'tuple', orig_func.tuple)
-                var_dict = {}
-                exec(
-                    # use func.__code__.co_filename to make the new function easily debuggable.
-                    compile(new_tree, func_inner.__code__.co_filename, 'exec'),
-                    {
-                        self.proxy_call_name: OperatorPatcherContext._patch_run,
-                        **func_inner.__globals__,
-                        **closure_dict,
-                    },
-                    var_dict)
-                if the_self is not None:
-                    return var_dict[func_name].__get__(the_self)
-                else:
-                    return var_dict[func_name]
-            finally:
-                if sys.version_info < (3, 9):
-                    setattr(builtins, 'tuple', tuple_wrapped)
+            # use func.__code__.co_filename to make the new function easily debuggable.
+            return compile(new_tree, func_inner.__code__.co_filename, 'exec')
 
 
 class OperatorPatcherContext:
