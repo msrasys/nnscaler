@@ -14,8 +14,10 @@ from .legacy import (
     pas_tp,
 )
 from .fn_plan import (
+    ModuleRecomputeResult,
     OpPartition,
     OpPlan,
+    apply_module_recompute,
     fn,
     get_called_self_module_name,
     get_layer_index,
@@ -30,8 +32,10 @@ from .yaml import (
 )
 
 __all__ = [
+    'ModuleRecomputeResult',
     'OpPartition',
     'OpPlan',
+    'apply_module_recompute',
     'auto_multiref',
     'fn',
     'from_yaml',
