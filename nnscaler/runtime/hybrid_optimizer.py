@@ -70,26 +70,37 @@ class ScaleDelayedOptimizerMixin(TrainHook):
         # forward __init__ call to the next class in mro(method resolution order)
         super().__init__(*args, **kwargs)
         self._multiply_factor = 1.0
+        self._gradient_scaling_bound = False
 
-    def after_setup(self, trainer: 'Trainer') -> None:
-        if trainer.optimizer is self:
-            # do nothing if we are in the hybrid optimizer,
-            # who is responsible for overriding these methods.
-            trainer.optimizer._clip_gnorm =  trainer.optimizer.clip_gnorm
-            trainer.optimizer.clip_gnorm = self.overrided_clip_gnorm
-            trainer.optimizer._scale_grads = trainer.optimizer.scale_grads
-            trainer.optimizer.scale_grads = self.overrided_scale_grads
+    def _bind_gradient_scaling(self, is_root: bool = True) -> None:
+        if getattr(self, '_gradient_scaling_bound', False):
+            return
+        self._gradient_scaling_bound = True
+        if is_root:
+            # Do not override on child optimizers owned by HybridOptimizer,
+            # which coordinates `clip_gnorm` and `scale_grads` across all children.
+            self._clip_gnorm = self.clip_gnorm
+            self.clip_gnorm = self.overrided_clip_gnorm
+            self._scale_grads = self.scale_grads
+            self.scale_grads = self.overrided_scale_grads
 
-        # we need to override the step method to apply the scaling factor
-        # hybrid optimizer will also call `step` of child optimizers,
+        # Override `step` and `zero_grad` to apply/reset `_multiply_factor`.
         self._step = self.step
         self.step = self.override_step
+        self._zero_grad = self.zero_grad
+        self.zero_grad = self.override_zero_grad
+
+    def after_setup(self, trainer: 'Trainer') -> None:
+        self._bind_gradient_scaling(is_root=(trainer.optimizer is self))
 
     def overrided_scale_grads(self, scale: float):
         """
         Scale the gradients by a factor.
         Will override the original scale_grads method in ParallelOptimizer.
         """
+        sync_req_fn = getattr(self, '_sync_grad_required_fn', None)
+        if sync_req_fn is not None and sync_req_fn():
+            raise RuntimeError("You can only call scale_grads() after gradients are synchronized.")
         self._multiply_factor *= scale
 
     def overrided_clip_gnorm(self, max_norm: Optional[float] = None) -> float:
@@ -103,29 +114,56 @@ class ScaleDelayedOptimizerMixin(TrainHook):
             self._multiply_factor *= clip_coef
         return grad_norm
 
-    def override_step(self, closure=None):
-        """
-        Performs a single optimization step.
-        """
-        # apply the accumulated multiply factor to grads
+    def _apply_multiply_factor(self) -> None:
+        """Multiply all grads by the accumulated factor and reset it."""
         if self._multiply_factor != 1.0:
-            for pg_idx in range(len(self.param_groups)):
-                for p in self.param_groups[pg_idx]['params']:
+            for pg in self.param_groups:
+                for p in pg['params']:
                     if p.grad is not None:
                         p.grad.mul_(self._multiply_factor)
             self._multiply_factor = 1.0
+
+    def override_step(self, closure=None):
+        """
+        Performs a single optimization step.
+
+        When a closure is given, gradients are only produced (and synchronized /
+        scaled by the caller, e.g. the Lightning precision plugin) inside it. The
+        accumulated factor must therefore be applied after the closure returns and
+        before the wrapped optimizer updates parameters.
+        """
         # can't use super() here because we need to support applying this mixin to existing optimizers
-        self._step(closure)
+        if closure is None:
+            if hasattr(self, 'sync_shard_grad'):
+                self.sync_shard_grad()
+            self._apply_multiply_factor()
+            return self._step()
+
+        def wrapped_closure():
+            with torch.enable_grad():
+                loss = closure()
+            self._apply_multiply_factor()
+            return loss
+
+        return self._step(wrapped_closure)
+
+    def override_zero_grad(self, set_to_none: bool = True):
+        self._multiply_factor = 1.0
+        self._zero_grad(set_to_none=set_to_none)
 
     @classmethod
     def apply_mixin(cls, obj: Any) -> Any:
         """Apply this mixin to an existing object."""
         obj._multiply_factor = 1.0
+        obj._gradient_scaling_bound = False
         # bind the new methods
+        obj._bind_gradient_scaling = types.MethodType(cls._bind_gradient_scaling, obj)
         obj.after_setup = types.MethodType(cls.after_setup, obj)
         obj.overrided_scale_grads = types.MethodType(cls.overrided_scale_grads, obj)
         obj.overrided_clip_gnorm = types.MethodType(cls.overrided_clip_gnorm, obj)
+        obj._apply_multiply_factor = types.MethodType(cls._apply_multiply_factor, obj)
         obj.override_step = types.MethodType(cls.override_step, obj)
+        obj.override_zero_grad = types.MethodType(cls.override_zero_grad, obj)
 
         return obj
 
@@ -229,30 +267,31 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
 
         # to support scale-delayed optimizers like mixed-precision f16 optimizer
         self._has_scale_delayed = any(isinstance(opt, ScaleDelayedOptimizerMixin) for opt in self.optimizers)
+        self._gradient_scaling_bound = False
 
-    def after_setup(self, trainer: 'Trainer') -> None:
-        if not self._has_scale_delayed:
+    def _bind_gradient_scaling(self, is_root: bool = True) -> None:
+        if not self._has_scale_delayed or getattr(self, '_gradient_scaling_bound', False):
             return
+        if not is_root:
+            raise RuntimeError("HybridOptimizer should not be nested inside another optimizer")
+        self._gradient_scaling_bound = True
 
-        assert trainer.optimizer is self, "HybridOptimizer should not be nested inside another optimizer"
-        trainer.optimizer._clip_gnorm = trainer.optimizer.clip_gnorm
-        trainer.optimizer._scale_grads = trainer.optimizer.scale_grads
+        self._clip_gnorm = self.clip_gnorm
+        self._scale_grads = self.scale_grads
 
-        # if any one of the optimizers is scale-delayed,
-        # we must apply the mixin to make sure all optimizers are scale-delayed
-        # this is the only way to calculate gnorm correctly.
+        # If any child optimizer is scale-delayed, apply the mixin to all children
+        # so delayed scaling and gnorm calculation stay consistent across groups.
+        # Children keep their own `after_setup`: Trainer dispatches it with
+        # `trainer.optimizer is self`, so it resolves to a no-op re-bind.
         for opt in self.optimizers:
             if not isinstance(opt, ScaleDelayedOptimizerMixin):
                 ScaleDelayedOptimizerMixin.apply_mixin(opt)
-            # after_setup of non-scale-delayed optimizers can't be called automatically by Trainer
-            # we need to call it here manually
-            # For consistency, let's call all optimizers' after_setup manually here (including scale-delayed ones)
-            opt.after_setup(trainer)
-            # disable after_setup for sub optimizers
-            # as we have already handled it here
-            opt.after_setup = lambda *args, **kwargs: None
+            opt._bind_gradient_scaling(is_root=False)
 
         def overrided_scale_grads(self, scale: float) -> None:
+            sync_req_fn = getattr(self, '_sync_grad_required_fn', None)
+            if sync_req_fn is not None and sync_req_fn():
+                raise RuntimeError("You can only call scale_grads() after gradients are synchronized.")
             for optimizer in self.optimizers:
                 optimizer.overrided_scale_grads(scale)
 
@@ -269,6 +308,12 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
             return grad_norm
 
         self.clip_gnorm = types.MethodType(override_clip_gnorm, self)
+
+    def after_setup(self, trainer: 'Trainer') -> None:
+        if not self._has_scale_delayed:
+            return
+        assert trainer.optimizer is self, "HybridOptimizer should not be nested inside another optimizer"
+        self._bind_gradient_scaling(is_root=True)
 
     def _get_hook_objects(self):
         return self.optimizers
