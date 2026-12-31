@@ -106,6 +106,9 @@ _ZERO3_FBW_UNSUPPORTED = (
 )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A200 [violated] Every ZeRO-3 plan that parallelize accepts has rank-consistent collective
+#   sequences on each zero subgroup.
 def _check_zero3_schedule(graph: IRGraph, compute_config: 'ComputeConfig') -> None:
     """Reject bound schedules with explicit I/W actions under ZeRO-3.
 
@@ -725,6 +728,9 @@ def _prepare_namespace(
     return namespace, outdir
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A464 [violated] When FULL to SHARD graph reuse is allowed, resuming with init_params=False
+#   reproduces the non-persistent buffers used during FULL training.
 def _prepare_and_check_reusable(
         gen_savedir: str,
         module_or_module_class: Union[Type[torch.nn.Module], torch.nn.Module],
@@ -888,6 +894,11 @@ def _prepare_and_check_reusable(
     return outdir, reusable
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A449 [violated] Compiling a module does not change the module's state (buffers) nor the initial
+#   state of the parallel module
+# - A459 [violated] Tracing must not change the module's parameters, persistent buffers or
+#   non-persistent buffers.
 def _gen_graph(
     module: torch.nn.Module,
     dummy_forward_args: dict,
@@ -1013,6 +1024,13 @@ def _gen_rank_code_worker(
         return dill.dumps(_gen_rank_code(*_gen_rank_code_worker_args, rank, outfile))
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A32 [violated] Every per-nmicros execution plan of a multi-scheduler module contains the same
+#   weight reducers (intra-graph and scale-unit).
+# - A61 [violated] Tracing leaves the module's parameters and buffers unchanged.
+# - A402 [violated] Tracing does not change the module passed to parallelize
+# - A452 [violated] the graph traced at compile time and the tensors initialized at runtime describe
+#   one construction of the model
 def _gencode(
         module_or_module_class: torch.nn.Module,
         dummy_forward_args: Dict[str, Any],
@@ -1360,6 +1378,10 @@ def _load_parallel_module_class(
     return parallel_module_class
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A237 [violated] Tracing does not change the module state and the parallel module starts from the
+#   module's state
+# - A339 [violated] parallelize does not mutate the user's module instance's buffers
 def parallelize(
     module_or_module_class: Union[torch.nn.Module, Type[torch.nn.Module]],
     dummy_forward_args: Dict[str, Any],
@@ -1862,6 +1884,19 @@ def _mark_sync_grad_required(module: torch.nn.Module, *_) -> None:
         setattr(module, _SYNC_GRAD_REQUIRED_ATTR, True)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A30 [violated] The non-parallel-module reducer honours the ZeRO options of the compute_config
+#   passed to build_optimizer
+# - A72 [violated] The npp reducer is only built when at least one trainable npp parameter exists
+# - A369 [held] The no-ZeRO optimizer param order (named_modules then _parameters, deduped,
+#   trainable only) matches the state_dict order of the non-parallel keys filtered by
+#   named_parameters requires_grad.
+# - A378 [violated] The non-parallel-module Reducer uses the same ZeRO settings as compute_config,
+#   including zero_param_level_sharding
+# - A387 [violated] Every zero subgroup the non-parallel Reducer needs already exists in DeviceGroup
+#   when build_optimizer runs.
+# - A583 [held] Optimizer state layout (opt_module_locs / configs) is per module, so mixed
+#   per-module use_zero levels merge and reload correctly
 def build_optimizer(
     module: torch.nn.Module,
     optimizer_fn: Union[Type[OptimizerT], Callable[..., OptimizerT]],
@@ -2091,6 +2126,11 @@ def build_optimizer(
         if isinstance(m, ParallelModule)
     }
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A369 [held] The no-ZeRO optimizer param order (named_modules then _parameters, deduped,
+    #   trainable only) matches the state_dict order of the non-parallel keys filtered by
+    #   named_parameters requires_grad.
+    # - A584 [violated] Only trainable parameters reach the optimizer
     def _local_parameters(module: torch.nn.Module):
         offset = 0
         seen = set()
@@ -2170,6 +2210,9 @@ def build_optimizer(
     optimizer.step = types.MethodType(_patched_step, optimizer)
 
     orig_zero_grad = optimizer.zero_grad
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A360 [held] optimizer.zero_grad() clears every parameter grad of the parallel module,
+    #   including non-reducer ones.
     def _patched_zero_grad(self, set_to_none: bool = True):
         orig_zero_grad(set_to_none)
         for m in parallel_modules:
@@ -2209,6 +2252,9 @@ def build_optimizer(
             return module._sync_grad_required
         return getattr(module, _SYNC_GRAD_REQUIRED_ATTR, False)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A176 [held] A scale unit that skipped a module still joins its reducer collectives (activity
+    #   MAX), so its zero grads are summed in; when every rank skipped it, grads stay None
     def _sync_shard_grad(self):
         with _runtime_flags(skip_reducer=False):
             if _sync_grad_required():
@@ -2239,6 +2285,10 @@ def build_optimizer(
 
     optimizer.sync_shard_grad = types.MethodType(_sync_shard_grad, optimizer)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A71 [held] Sum over the world of the npp opt-param grad norms^2 equals
+    #   zero_ngroups*plan_ngpus*||g_npp||^2 (padding grads are zero), also with param-level padding
+    # - A388 [violated] clip_gnorm works with float64 params.
     @torch.no_grad()
     def _clip_gnorm(self, max_norm: Optional[float] = None):
         self.sync_shard_grad()
@@ -2311,6 +2361,13 @@ def build_optimizer(
     return optimizer
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A563 [violated] Non-parallel-module state is identical in every rank file being merged (comment:
+#   'here we assume values from all ranks are the same').
+# - A564 [violated] Every rank file has the same module_dedup_group_size as rank 0's (the list is
+#   sized by the first file).
+# - A567 [held] Rank files with rank >= module_dedup_group_size contribute no parallel-module state
+#   (so stale replicas of the first scale unit are ignored).
 def _get_parallel_module_state_dict_info(
     model_state_dicts: List[Dict[str, Any]]
 ) -> Tuple[
@@ -2502,6 +2559,13 @@ def _sort_state_dicts(state_dicts: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return sorted_state_dicts
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A149 [held] merged optimizer state is indexed by module.parameters() order of the composite
+#   (root params first) and contains every original param incl. inactive-module params
+# - A300 [violated] load_merged_state_dict(pm, merge_state_dicts(pm states)) round-trips for any
+#   accepted module.
+# - A418 [violated] Every key of the original module's state_dict appears in the merged state dict
+#   (aliases resolved via origin_shared_param_names)
 @torch.no_grad()
 def merge_state_dicts(
     module_state_dicts: List[Dict[str, Any]],
@@ -2717,6 +2781,9 @@ def merge_state_dicts(
     return ret_state_dict, ret_opt_state_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A300 [violated] load_merged_state_dict(pm, merge_state_dicts(pm states)) round-trips for any
+#   accepted module.
 @torch.no_grad()
 def load_merged_state_dict(
     module: torch.nn.Module,
@@ -2763,6 +2830,12 @@ def load_merged_state_dict(
         optimizer.load_state_dict(new_optimizer_state_dict)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A592 [violated] States produced for a ParallelModule are only placed within its own optimizer
+#   location [offset, offset+count).
+# - A604 [held] After removing non_parallel_param_locs and appending them at start_idx = sum(PM
+#   origin param counts), the PM slots are contiguous and the npp states line up with the
+#   NonParallelModule's origin_param_names.
 def _trim_optimizer_merged_state_dict(
     module: torch.nn.Module,
     opt_extra_state: OptimizerExtraState,
@@ -2978,6 +3051,12 @@ def _construct_optim_state_zero3(
     return state_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A179 [held] Target-side ZeRO-1 bucket state is built from local reducers only, so it is
+#   consistent per rank
+# - A321 [violated] All original params placed in one ZeRO-1 bucket have the same optimizer 'step'
+#   in the loaded state
+# - A370 [violated] Every checkpoint from an accepted plan can be resumed under a ZeRO-1 plan.
 def _construct_optim_state_zero(
         module: ParallelModule,
         orig_param_dict: Mapping[str, Dict[str, Any]],
@@ -3076,6 +3155,9 @@ def _construct_optim_state_zero(
     return state_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A593 [violated] Returned state indices follow the optimizer's local param order (trainable
+#   params only).
 def _construct_optim_state_nonzero(
         module: ParallelModule,
         orig_param_dict: Mapping[str, Dict[str, Any]]
@@ -3105,6 +3187,9 @@ def _construct_optim_state_nonzero(
     return new_states
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A427 [violated] dist_param_map['_'.join(local_name.split('_')[:-1])] equals
+#   fullmap[local_name].orig_name for every local parameter.
 def _extract_new_state(
         local_name: str,
         orig_param_dict: Mapping[str, Dict[str, Any]],
@@ -3865,6 +3950,9 @@ def _receive_trimmed_module_state_dict(
     return trimmed_state_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A538 [inconclusive] All 'step' states of a (hybrid) optimizer share one dtype/shape so they can
+#   be stacked
 def _send_trimmed_opt_state_dict(
     trimmed_opt_state_dict: OptStateDict,
     group: torch.distributed.ProcessGroup,
@@ -3978,6 +4066,9 @@ def _receive_trimmed_opt_state_dict(
     return trimmed_opt_state_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A536 [held] For every dst rank, the trimmed dict sent by src equals what load_merged_state_dict
+#   would trim locally, including inactive ranks with empty ParallelModule dicts
 def trimmed_broadcast_merged_state_dict(
     module: torch.nn.Module,
     module_state_dict: Optional[Dict[str, Any]] = None,
@@ -4125,6 +4216,9 @@ def trimmed_broadcast_merged_state_dict(
     return ret
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A428 [held] Loading through the _pack/_unpack stub on the source rank gives the same per-rank
+#   model and optimizer state as load_merged_state_dict.
 def load_merged_state_dict_from_rank(
     module: torch.nn.Module,
     module_state_dict: Optional[Dict[str, Any]] = None,

@@ -142,6 +142,10 @@ def _get_init_source_groups(
     return groups
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A63 [held] Shard replay of a deterministic constructor equals eager construction.
+# - A451 [held] tied weights / same source object share one materialization and replicas are bitwise
+#   equal
 def capture_init_weights(
     attr_meta_map: Dict[str, "AttrMeta"],
     *,
@@ -588,6 +592,9 @@ class DeferredInitialization(TorchDispatchMode):
                 # no action needed.
         return result
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A472 [held] Backend-selecting composites (sdpa, conv, batch_norm, max_pool1d, cdist)
+    #   decompose the same way with grad on/off on meta tensors.
     def _op(self, func, name, args, kwargs):
         """Capture factories, copies and other pure operations using meta execution.
 
@@ -680,6 +687,13 @@ class DeferredInitialization(TorchDispatchMode):
             return torch.empty_strided(value.shape, value.stride(), dtype=value.dtype, device="meta")
         return value
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A450 [held] per-op seeds depend only on initial seed and dispatch index, so the stream does
+    #   not depend on which tensors a rank replays
+    # - A463 [violated] The ATen dispatch sequence of a constructor is the same in the compile-time
+    #   capture (grad on) and the runtime capture (no_grad), so _calls-based seeds match.
+    # - A471 [violated] The compile capture and the runtime capture dispatch the same op sequence
+    #   for the same constructor, so per-op seeds (initial_seed + _calls*K) agree.
     def _seed(self, name, kwargs, *, random_op=False):
         if name not in self._random and not random_op:
             return None

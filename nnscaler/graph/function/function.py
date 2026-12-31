@@ -233,6 +233,9 @@ def Identity(tensor: IRObject, signature = None):
         return IRDimops(Identity, 'identity', signature, ['? -> ?'], [tensor])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A190 [violated] An IRPyFunc with tensor inputs/outputs (ifexpr) passes gradients from its output
+#   to the selected input tensor.
 def Ifexpr(cond: Any, true_value: Any, false_value: Any, signature = None) -> IRPyFunc:
     """nnscaler.runtime.function.ifexpr(cond, true_value, false_value).
 
@@ -338,6 +341,9 @@ def BMMAdd(input, batch1, batch2, *, beta=1, alpha=1, out=None, signature = None
     return IRDimops(BMMAdd, 'baddbmm', signature, [anno], [input, batch1, batch2], alpha=alpha, beta=beta)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A383 [violated] A dynamic dim traced as 1 never shares an identifier with a static-1 dim of
+#   another operand (otherwise it is unified with a provable constant)
 def CubeEinSum(*operands, equation=None, signature = None):
     equation_val = _unwrap_value(equation)
     assert isinstance(equation_val, str)
@@ -356,6 +362,9 @@ def EinSum(equation: str, *operands, signature = None):
     return CubeEinSum(*operands, equation=equation, signature=signature)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A40 [held] Broadcast batch dims of size 1 are annotated '1' and never share an identifier with a
+#   partitionable dim
 def Matmul(input, other, *, out=None, signature=None):
     """
     torch.matmul
@@ -404,6 +413,10 @@ def _get_creator_anno_rules(size: Tuple[int], partitionable: bool) -> str:
     return anno, rules
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
+# - A240 [violated] start/end/step are python numbers or non-tensor IRObjects whose .value is a
+#   number
 def CubeArange(start: Union[int, IRObject], end: Union[int, IRObject], step: Union[int, IRObject],
                dtype=None, requires_grad=False, signature=None):
     dtype_val = _unwrap_value(dtype)
@@ -487,6 +500,8 @@ def Arange(*args, start=None, end=None, step=None, out=None, dtype=None, layout=
     return CubeArange(resolved_start, resolved_end, resolved_step, dtype, requires_grad=requires_grad)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
 def CubeLinspace(start: Union[int, IRObject], end: Union[int, IRObject], steps: Union[int, IRObject],
                  dtype=None, requires_grad=False, signature=None):
     dtype_val = _unwrap_value(dtype)
@@ -600,6 +615,8 @@ def Empty(size, *arg_size, out=None, dtype=None, layout=None, device=None, requi
     )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
 def Zeros(size, *arg_size, out=None, dtype=None, layout=None,
           device=None, requires_grad=False, signature=None):
     """
@@ -619,6 +636,8 @@ def Zeros(size, *arg_size, out=None, dtype=None, layout=None,
     )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
 def Ones(size, *arg_size, out=None, dtype=None, layout=None,
          device=None, requires_grad=False, signature=None):
     """
@@ -680,6 +699,8 @@ def Randn(size, *arg_size, generator=None, out=None, dtype=None, layout=None, de
     )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A140 [violated] The dtype that Full emits equals torch.full's inferred dtype when dtype is None
 def Full(size, fill_value, *, out=None, dtype=None, layout=None,
          device=None, requires_grad=False, signature=None):
     """
@@ -736,6 +757,8 @@ def NewEmpty(input, size, *arg_size, dtype=None, layout=None, device=None, requi
                  requires_grad=requires_grad, pin_memory=pin_memory, signature=signature)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
 def NewFull(input, size, fill_value, *, dtype=None, layout=None, device=None, requires_grad=False,
             pin_memory=False, signature=None):
     """
@@ -747,6 +770,8 @@ def NewFull(input, size, fill_value, *, dtype=None, layout=None, device=None, re
                 requires_grad=requires_grad, signature=signature)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A174 [held] dtype=None is passed through so torch infers the dtype at runtime
 def NewTensor(data, *, dtype=None, device=None,
               requires_grad=False, pin_memory=False, signature=None):
     """
@@ -785,6 +810,8 @@ def NewTensor(data, *, dtype=None, device=None,
     return op
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A141 [held] The default dtype of these creators matches PyTorch
 def Eye(n: int, m: Optional[int] = None, *, dtype=None, device=None,
         requires_grad=False, signature=None):
     """
@@ -1216,6 +1243,10 @@ def _compute_binary_op(input, other, fn, name):
     return _derived_object(name, out_val, (input, other), expr)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A182 [violated] Every kwarg of the traced call (alpha) is kept in the IR node in every branch
+# - A192 [violated] The folded value of a torch.* op on Python numbers has the same type and value
+#   as PyTorch's result.
 def Add(input, other, alpha=1, *, out=None, signature = None):
     assert out is None
     if (not isinstance(input, IRObject)) and (not isinstance(other, IRObject)):
@@ -1230,6 +1261,12 @@ def Add(input, other, alpha=1, *, out=None, signature = None):
     return IRDimops(Add, 'add', signature, annos, [input, other], alpha=alpha)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A181 [violated] The IRPyFunc for a scalar op emits a function with the same Python result type
+#   as the traced operator (int/float, not a tensor)
+# - A182 [violated] Every kwarg of the traced call (alpha) is kept in the IR node in every branch
+# - A192 [violated] The folded value of a torch.* op on Python numbers has the same type and value
+#   as PyTorch's result.
 def Sub(input, other, alpha=1, *, out=None, signature = None):
     assert out is None
     signature = 'torch.sub'
@@ -1244,6 +1281,9 @@ def Sub(input, other, alpha=1, *, out=None, signature = None):
     return IRDimops(Sub, 'sub', signature, annos, [input, other], alpha=alpha)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A192 [violated] The folded value of a torch.* op on Python numbers has the same type and value
+#   as PyTorch's result.
 def Mul(input, other, *, out=None, signature = None):
     assert out is None
     if (not isinstance(input, IRObject)) and (not isinstance(other, IRObject)):
@@ -1258,6 +1298,11 @@ def Mul(input, other, *, out=None, signature = None):
     return IRDimops(Mul, 'mul', signature, annos, [input, other])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A172 [violated] The generated call for operator.mod on a tensor computes the same function as
+#   Tensor.__mod__ (torch.remainder)
+# - A600 [violated] The emitted function for _operator.mod on tensors has Python % (torch.remainder)
+#   semantics
 def Mod(input, other, *, out = None, signature = None):
     assert out is None
     if (not isinstance(input, IRObject)) and (not isinstance(other, IRObject)):
@@ -1272,6 +1317,10 @@ def Mod(input, other, *, out = None, signature = None):
     return IRDimops(Mod, 'mod', signature, annos, [input, other])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A191 [violated] Scalar operands of Div only come from _operator.truediv (no rounding_mode).
+# - A192 [violated] The folded value of a torch.* op on Python numbers has the same type and value
+#   as PyTorch's result.
 def Div(input, other, *, rounding_mode=None, out=None, signature = None):
     rounding_mode_val = _unwrap_value(rounding_mode)
     assert rounding_mode_val in (None, 'trunc', 'floor') and out is None
@@ -1567,6 +1616,8 @@ def CumProd(input, dim, *, dtype=None, out=None, signature = None):
     return IRDimops(CumProd, 'cumprod', signature, [anno], [input], dim=dim, dtype=dtype)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_freeze_anno_if_dynamic('dim')
 def Sort(input, dim=-1, descending=False, stable=False, *, out=None, signature = None):
     """torch.sort: the sorted dim cannot be partitioned, the other dims are kept."""
@@ -1658,6 +1709,8 @@ def Unbind(input, dim=0, signature = None):
     return IRDimops(Unbind, 'unbind', signature, [anno], [input], dim=dim)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def _reduce_frozen(create_fn: Callable, name: str, input, dim, keepdim, signature, **kwargs):
     """A reduction whose partial results cannot be summed (e.g. max): the reduced dims are frozen."""
     dim_val = _unwrap_value(dim)
@@ -1711,6 +1764,8 @@ def _norm_inputs(input, params: List[Any], frozen: List[bool]):
     return [edim_in] + [[edim_in[1]] for _ in params]
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def GroupNorm(input, num_groups, weight=None, bias=None, eps=1e-05, signature = None):
     """
     torch.nn.functional.group_norm(input, num_groups, weight=None, bias=None, eps=1e-05)
@@ -1741,6 +1796,9 @@ def CubeGroupNorm(input, weight=None, bias=None, num_groups=1, eps=1e-05, signat
                     num_groups=num_groups, eps=eps, **kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A529 [violated] Replicas of a BatchNorm buffer across scale units stay identical after
+#   train_step
 def BatchNorm(input, running_mean, running_var, weight=None, bias=None, training=False,
               momentum=0.1, eps=1e-05, signature = None):
     """
@@ -1788,6 +1846,8 @@ def InstanceNorm(input, running_mean=None, running_var=None, weight=None, bias=N
                     use_input_stats=use_input_stats, momentum=momentum, eps=eps)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def _pool(create_fn: Callable, name: str, input, nspatial: int, kernel_size, stride, padding, dilation,
           ceil_mode, signature, **kwargs):
     """A pooling op on the last `nspatial` dims, with partitionable leading dims."""
@@ -1936,6 +1996,9 @@ def ClampMin(input, min, *, out=None, signature = None):
     return Clamp(input, min=min, out=out, signature='torch.clamp')
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A10 [violated] The softmax / log_softmax dim is frozen in the annotation.
+# - A588 [violated] The softmax dim is frozen even when PyTorch chooses it implicitly (dim=None).
 @_freeze_anno_if_dynamic('dim')
 def Softmax(input, dim=None, _stacklevel=3, dtype=None, signature = None):
     """
@@ -2112,6 +2175,9 @@ def Bool(input, memory_format=None, signature = None):
     return IRDimops(Bool, 'bool', signature, annos, [input])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A151 [violated] Every IRTensor an op reads must be an op input, so codegen lifetime and adapters
+#   see it
 def Fill(input, value, signature = None):
     """
     torch.Tensor.fill_(value)
@@ -2186,6 +2252,9 @@ def _dynamic_spatial_dims(
     return in_annos, out_annos, out_tracks
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
+# - A586 [violated] A wrapper's default for a keyword it emits equals torch's default.
 @_ignore_anno_if_dynamic('dim')
 def Topk(input, k, dim=None, largest=True, sorted=True, *, out=None, signature = None):
     """
@@ -2287,6 +2356,8 @@ def CubeLayerNorm(input, weight=None, bias=None, normalized_shape=None, eps=1e-0
     return IRDimops(CubeLayerNorm, 'layernorm', signature, [anno], inputs, **kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def LayerNorm(input, normalized_shape, weight=None, bias=None, eps=1e-05, signature = None):
     """
     torch.nn.functional.layer_norm(input, normliazed_shape, weight=None, bias=None, eps)
@@ -2294,6 +2365,8 @@ def LayerNorm(input, normalized_shape, weight=None, bias=None, eps=1e-05, signat
     return CubeLayerNorm(input, weight, bias, normalized_shape, eps, signature=signature)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_ignore_anno_if_dynamic('dim', 'keepdim')
 def Norm(input, p='fro', dim=None, keepdim=False, out=None, dtype=None, signature=None):
     assert _unwrap_value(dtype) is None, "Currently Norm only support dtype=None"
@@ -2682,6 +2755,8 @@ def _reshape_size_entries(size: Any) -> Tuple[List[Any], Optional[IRObject]]:
     return list(size), None
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A436 [violated] An output dim given by a literal int size entry of view/reshape is constant
 def _reshape_anno(
     input: IRTensor, size: Any, kwarg_name: str,
 ) -> Tuple[str, List[TransformRule], Dict[int, ValueTrack], List[int]]:
@@ -3102,6 +3177,8 @@ def Tril(input, diagonal=0, *, out=None, signature=None):
                     diagonal=diagonal)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_freeze_anno_if_dynamic('dim')
 def CumSum(tensor, dim, signature = None):
     """
@@ -3136,6 +3213,8 @@ def CumSum(tensor, dim, signature = None):
 #     return IRDimops(Pad, 'pad', signature, [anno], [tensor], pad=pad, mode=mode, value=value)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def Pad(input, pad, mode='constant', value=0.0, signature = None):
     """
     torch.nn.functional.pad(input, pad, mode='constant', value=0.0)
@@ -3393,6 +3472,8 @@ def Chunk(input: IRTensor, chunks, dim=0, signature = None):
     return ret
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A241 [held] A 0-dim tensor index to select gives the same values as the reference
 @_ignore_anno_if_dynamic('dim')
 def Select(input, dim, index, signature = None):
     """
@@ -4021,6 +4102,8 @@ def CompareNE(input, other, *, out=None, signature = None):
     return _comparison(CompareNE, operator.ne, 'ne', signature, input, other)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_ignore_anno_if_dynamic('other_or_dim', 'dim', 'keepdim')
 def Max(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, **kwargs):
     """
@@ -4075,6 +4158,11 @@ def ShapeAsTensor(input: IRTensor, signature = None):
 
 # ================== Non-autograd Function Space =================
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A486 [held] torch.Tensor.size on a partitioned tensor reads the global length (an adapter
+#   materializes the full tensor first)
+# - A612 [violated] the runtime value passed to a consumer of x.size()/x.shape has the same type
+#   (torch.Size) as in PyTorch
 def Size(tensor, dim=None, signature = None) -> Union[List[int], IRPyFunc]:
     """
     torch.Tensor.size(tensor, dim=None)
@@ -4248,6 +4336,8 @@ def To(
         return IRDimops(To, 'to', signature, annos, [input], **filtered_kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A143 [violated] A list index keeps advanced-indexing semantics
 def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
     """_operator.getitem(a, b): return a[b]"""
     obj, index = a, b
@@ -4287,6 +4377,12 @@ def GetItem(a: Any, b: Any, signature = None) -> Union[Any, IRPyFunc]:
     return obj[index]
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A152 [held] setitem is never partitioned
+# - A198 [held] setitem on a container obtained by getitem from a traced dict is visible to later
+#   getitems of the dict
+# - A218 [held] setitem is never partitioned.
+# - A374 [held] setitem on a tensor is never dim-partitioned by a policy (all identifiers '^').
 def SetItem(__a: Any, __b: Any, __c: Any, *additonal, signature = None) -> Union[Any, IRPyFunc]:
     """
     _operator.setitem(__a, __b, __c) / nnscaler.runtime.function.setitem(__a, *__bc)
@@ -4364,6 +4460,11 @@ def Len(__obj: Any, signature = None) -> Union[Any, IRPyFunc]:
         return IRPyFunc(signature, [__obj], [IRObject(value=len(__obj))])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A226 [violated] Every field of a torch.return_types output that the user reads by name resolves
+#   to the matching IRTensor of the producing op
+# - A612 [violated] the runtime value passed to a consumer of x.size()/x.shape has the same type
+#   (torch.Size) as in PyTorch
 def GetAttr(instance: object, field: str, signature = None) -> Union[List[int], IRPyFunc]:
     """
     builtins.getattr(object, name[, default])
@@ -4455,6 +4556,9 @@ def NLLLoss(input, target, weight=None, size_average=None,
         reduce=reduce, reduction=reduction)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A393 [violated] An op annotation must not give one identifier to two input dims that can
+#   broadcast against each other at runtime (here F.l1_loss input vs target)
 @_ignore_anno_if_dynamic('reduction')
 def L1Loss(input, target, size_average=None, reduce=None, reduction='mean', signature=None):
     """
@@ -4530,6 +4634,9 @@ def IsNot(input, other, signature=None):
         return IRPyFunc(signature, [input, other], [_compute_binary_op(input, other, operator.is_not, 'is_not')])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A385 [violated] The equal-prefix fast path must not share a label between a dynamic traced-1 dim
+#   and a static-1 dim
 def ScaledDotProductAttention(query, key, value, attn_mask=None, dropout_p=0.0,
                               is_causal=False, signature = None, **kwargs):
     """
@@ -4585,6 +4692,8 @@ def ScaledDotProductAttention(query, key, value, attn_mask=None, dropout_p=0.0,
                         dropout_p=dropout_p, is_causal=is_causal, **kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_ignore_anno_if_dynamic('other_or_dim', 'dim', 'keepdim')
 def Min(input, other_or_dim=None, keepdim=False, *, out=None, signature = None, **kwargs):
     """
@@ -4638,6 +4747,8 @@ def Log(input, *, out=None, signature=None):
     return IRDimops(Log, 'log', signature, annos, [input])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A174 [held] dtype=None is passed through so torch infers the dtype at runtime
 def FullLike(input, fill_value, *, dtype=None, layout=None,
              device=None, requires_grad=False, memory_format=None, signature=None):
     """
@@ -4650,6 +4761,8 @@ def FullLike(input, fill_value, *, dtype=None, layout=None,
     return IRDimops(FullLike, 'full_like', signature, annos,[input],**kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A174 [held] dtype=None is passed through so torch infers the dtype at runtime
 def ZerosLike(input, *, dtype=None, layout=None, device=None, requires_grad=False, memory_format=None, signature=None):
     """
     torch.zeros_like(input, *, dtype=None, layout=None, device=None, requires_grad=False, memory_format=torch.preserve_format) → Tensor
@@ -4860,6 +4973,9 @@ def Conv1D(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, 
     )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A9 [violated] A '+' (value-partitioned) dim is used only when every other input is multiplied,
+#   not added (no bias term).
 def ConvTranspose1D(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1, signature=None):
     """
     torch.nn.functional.conv_transpose1d(input, weight, bias=None, stride=1, padding=0, output_padding=0, groups=1, dilation=1)
@@ -5154,6 +5270,8 @@ def Diag(input, diagonal=0, *, out=None, signature=None):
     return _set_output_dim_tracks(op, out_shape, {dim: out_track for dim in range(len(out_shape))})
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 @_ignore_anno_if_dynamic('dim')
 def Gather(input: IRTensor, dim, index: IRTensor, sparse_grad=False, out=None, signature=None):
     """
@@ -5208,6 +5326,8 @@ def Sign(input: IRTensor, out=None, signature=None):
     return IRDimops(Sign, 'sign', signature, annos, [input])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A13 [held] Non-additive reductions and normalized / spatial dims are frozen ('^') or constant.
 def Unfold(input: IRTensor, kernel_size, dilation=1, padding=0, stride=1, signature=None):
     """
     Extracts sliding local blocks from a batched input tensor.
@@ -5262,6 +5382,10 @@ def Sigmoid(input, *, out=None, signature=None):
     return IRDimops(Sigmoid, 'sigmoid', signature, annos, [input])
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A37 [held] .item() output is a non-constant IRObject that is never constant-folded
+# - A478 [held] Scalar values taken from tensors (item/float/int) are recomputed at run time, not
+#   baked from the trace.
 def Item(input, signature = None):
     """
     torch.Tensor.item()

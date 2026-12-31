@@ -106,6 +106,8 @@ def _collect_tp_intervals(
     return selected_groups
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A99 [violated] The user's parallel_profile=False is respected in pipeline search
 def _compute_tp_info(
     model_graph: ModelGraph,
     cfg: AutoDistConfig,
@@ -192,6 +194,9 @@ def _compute_tp_info(
     # intervals in a same group share a distributed plan. To make the code generation
     # correct, we need to adjust the plan for each interval based on each offset with
     # respect to the first interval in the group.
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A504 [violated] For intervals grouped as equivalent, op j of the iso interval has cid =
+    #   cid(op j of the first interval) + (cid(iso_start) - cid(start)).
     def shift_plan(solver, spmd_desc, offset: int, shifted_start: int, shifted_end: int):
         assert offset >= 0, f'invalid offset {offset}'
         if offset == 0:

@@ -291,6 +291,9 @@ def dp_scale_unit_all_gather(x: torch.Tensor, plan_ngpus: int, num_scale_units: 
     return _DpScaleUnitAllGather.apply(x, plan_ngpus, num_scale_units, dim)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A434 [violated] With the documented pattern every parameter's gradient has the same scale
+#   relative to the single-device reference
 def dp_scale_unit_param_config(trainer_args: 'TrainerArgs') -> dict:
     """Return bucket settings for parameters consuming DP-group data shards.
 

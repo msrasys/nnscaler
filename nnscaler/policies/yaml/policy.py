@@ -131,6 +131,9 @@ class _OutputPartition(NamedTuple):
     output: int
     dim: int
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A53 [held] An output partition index len(inputs)+o put into op_partition_map does not break
+    #   the input split bookkeeping
     def resolve(self, node: IRFwOperation) -> OpPartition:
         # OpPartition (like the dim algorithm) indexes the inputs, then the outputs.
         if not 0 <= self.output < len(node.outputs()):

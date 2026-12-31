@@ -17,8 +17,23 @@ from nnscaler.graph.schedule.schedplan import ScheduleAction
 from nnscaler.codegen.emit import FuncEmission
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A160 [violated] Every IRTensor that a node reads, kwargs included, stays alive until that node
+#   runs.
+# - A221 [violated] A tensor is not deleted before its last reading statement.
+# - A407 [held] Outputs produced by identity/multiref fan-outs are never passed to release_storage
+# - A489 [held] IRObjects referenced only inside IRExpr kwargs are not released before their use
+# - A526 [held] The 'del' emitted after a recompute group never names attribute tensors (lifetime
+#   only tracks non-attr IRSubTensors).
 class LifeCycle:
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A42 [inconclusive] Lifetimes only follow node.inputs(), not kwargs (FIXME in code);
+    #   correctness relies on every tensor argument being an op input.
+    # - A239 [violated] Every IRTensor an emitted op reads is in node.inputs(), so its lifetime
+    #   covers that op
+    # - A303 [held] release_storage is emitted only for stage outputs whose every forward consumer
+    #   after production is a pure send and which are not graph outputs
     def __init__(self, nodes: List[IRCell], graph_inputs: List[Any], graph_outputs: List[Any]):
 
         graph_inputs = IRSegment.get_objects_from_complex(graph_inputs)
@@ -152,6 +167,9 @@ class LifeCycle:
                 if fw_lifetime[tensor] < self.lifetime[tensor]:
                     self.release_storage.setdefault(fw_lifetime[tensor], []).append(tensor)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A165 [held] identity/multiref/IdentityPrim outputs are never released, so pass-through stage
+    #   outputs that alias inputs are kept
     @staticmethod
     def _is_releasable_output(segment: IRSegment, output: IRSubTensor) -> bool:
         """

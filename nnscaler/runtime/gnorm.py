@@ -107,6 +107,9 @@ def _check_no_intersection(ranks_set):
     return True
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A49 [held] For one tid, nreplicas (nranks without ZeRO, nreplicated*zero_ngroups with ZeRO)
+#   equals the number of full copies of that grad summed over the world.
 def _calc_grad_replicas(tid2ranks_list: List[Dict[int, Tuple[int]]]) -> Dict[int, TidReplicaInfo]:
     """This function is used to calculate the number of replicas of each model parameter.
     Each parameter has a tuple of `len(ranksset)` (we call it nreplicated) and `nranks`,
@@ -139,6 +142,10 @@ def _calc_grad_replicas(tid2ranks_list: List[Dict[int, Tuple[int]]]) -> Dict[int
     return tid2nreplicas
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A6 [held] Under ZeRO, a reducer whose subgroup has 1 rank (zero disabled) still uses
+#   nreplicated*zero_ngroups, which equals its number of full-grad copies
+# - A361 [held] Non-reducer params are counted with nreplicas equal to their number of replicas.
 def prepare_for_grad_clip(cube_model: 'CubeModule', use_zero: int) -> Dict[int, List[torch.nn.Parameter]]:
     params_info_for_gnorm = cube_model.parameters_for_calc_gnorm()
     tid2ranks = {}
@@ -250,6 +257,9 @@ def _multi_tensor_total_norm(grads, chunk_size=2048 * 32) -> torch.Tensor:
     return total_norm
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A50 [violated] The gnorm is computable for any floating parameter dtype that the model trains
+#   in.
 @torch.no_grad()
 def calcuate_gnorm(params: List[torch.Tensor], device: Optional[torch.device] = None) -> Tuple[torch.Tensor, List[torch.Tensor]]:
     """
@@ -311,6 +321,9 @@ def clip_grads(grads: List[torch.Tensor], gnorm, max_norm: float) -> None:
         g.mul_(clip_coef)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A148 [held] global gnorm equals the single-device grad norm when some ranks hold no params of a
+#   module
 @torch.no_grad()
 def clip_gnorm(
     nreplicas2localparams: Dict[int, List[torch.Tensor]],

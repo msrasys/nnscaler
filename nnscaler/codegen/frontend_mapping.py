@@ -43,6 +43,9 @@ class Sign2EmitRule:
         else:
             return self._sign2rule.get(signature, self.emit_common)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A231 [violated] The emitted call f(*inputs, **kwargs) binds every argument to the same
+    #   parameter as the user's original call
     def emit_common(self, node: IRFwOperation, args: List[str], kwargs: Dict[str, str], ctx: EmitContext) -> str:
         """Default rule to join all args and kwargs"""
 

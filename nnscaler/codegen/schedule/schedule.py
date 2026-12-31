@@ -37,6 +37,9 @@ bw_fn_name = 'nnscaler.runtime.executor.backward_weight'
 ssign = '{inputs} = nnscaler.runtime.executor.sync_tensors({inputs})'
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A371 [violated] In end2end mode, every output_grad passed to executor.backward is None (loss) or
+#   assigned earlier in _train_step
 class ScheduleCodeGen(FuncEmission):
 
     def __init__(
@@ -135,6 +138,15 @@ class ScheduleCodeGen(FuncEmission):
                 f.write(code)
         return code
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A274 [held] Per local segment exactly one backward ExeReuseCell (its last W) runs with
+    #   skip_reducer=False, so each param fires num_segments counted hooks per step
+    # - A395 [violated] In a pipeline schedule every output grad passed to executor.backward is None
+    #   (loss) or produced by a recv adapter earlier in _train_step
+    # - A429 [held] A hoisted adapter reads only outputs of the pending W node (the I input grads);
+    #   recv-only adapters (empty inputs) also pass _depends_totally_on and are hoisted
+    # - A430 [held] Hoisting keeps the relative order of all adapters (it only moves a prefix of the
+    #   adapters after W ahead of W), so p2p message matching between ranks is unchanged
     def _gen(self, execplan: ExecutionPlan, device: int, fn_name_suffix="") -> Tuple[List[str], List[str]]:
         """
         Generate scheduling code on device

@@ -312,6 +312,8 @@ class Checkpointer:
             for extra_file in Path(dir).glob(f"{rank}{suffix}.*"):
                 extra_file.unlink(missing_ok=True)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A549 [violated] checkpoint last/ contains only files of the most recent checkpoint
     def copy_for_rank(self, src: str | Path, dst: str | Path, rank: int, symlink: bool = False) -> None:
         """
         Copies a checkpoint file for a specific rank from one directory to another.

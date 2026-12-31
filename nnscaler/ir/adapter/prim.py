@@ -156,6 +156,10 @@ class IdentityPrim(SpatialPrim):
 
 class SelectPrim(SpatialPrim):
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A441 [held] For every dynamic dim, the select indmap is a rational triple or slice(None),
+    #   never a static slice computed from the traced size
+    # - A577 [held] A dim sliced with literal slice(s, e) is constant at runtime
     def __init__(self,
                  itensor: IRSubTensor,
                  indmap: IndexMap, valmap: ValueMap,
@@ -572,6 +576,9 @@ class ChunkPrim(CollectivePrim):
         return f"{self.outputs()} = split[{self.device}]({self.inputs()}, dim={self.kwargs['dim']})"
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A102 [violated] Every adapter primitive signature emitted by codegen exists in
+#   nnscaler.runtime.adapter.
 class VChunkPrim(CollectivePrim):
     """
     split value in n chunks and take idx-th chunk
@@ -712,6 +719,9 @@ ShapeCommPrim = Union[
 SHAPE_COMM_PRIMS = get_args(ShapeCommPrim)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A572 [violated] A tensor whose runtime length follows the dynamic batch gets a dynamic shape
+#   template on a pipeline move
 def dynamic_shape_template(prim: IRAdapterPrim) -> Optional[Tuple[Optional[int], ...]]:
     """Return a shape template `(None | int, ...)` for dynamic `SHAPE_COMM_PRIMS`, or `None` if static/unsupported."""
     if not isinstance(prim, SHAPE_COMM_PRIMS):

@@ -176,6 +176,11 @@ class Frame:
                 tid_to_chunk.update((tid, idx) for tid in chunk)
         torch.save(tid_to_chunk, f'{save_file_stem}.index')
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A255 [violated] npbuffer.pt holds the non-persistent buffer values of the module as given to
+    #   parallelize (before any forward).
+    # - A338 [violated] npbuffer.pt holds the non-persistent buffer values of the module as
+    #   constructed (before any forward)
     def save_np_buffer_content(self, save_file: str):
         """
         Save non-persistent buffer content into a separate file.
@@ -191,6 +196,8 @@ class Frame:
         }
         torch.save(tid2value, save_file)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A423 [violated] name.replace('.', '_') is injective over the module's attribute names
     def save_attr_map(self, save_file: str = 'dist_param_map.pt'):
         """
         Save local_param -> origin_param name map.

@@ -137,6 +137,9 @@ class ConcreteTracer(TracerBase):
             and hasattr(func, '__wrapped__') \
             and callable(func.__wrapped__)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A615 [violated] Memoised (lru_cache) functions never return a result traced for a different
+    #   symbolic input
     def _track_cache_wrapped_function(self, func):
         while func is not None:
             if self._is_cache_wrapped_function(func):
@@ -311,6 +314,12 @@ class ConcreteTracer(TracerBase):
         proxy = self.proxy(value_unwrapped, node)
         return proxy
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A264 [violated] A module Parameter passed as a plain argument to a traced op is emitted as
+    #   get_attr of its qualified name.
+    # - A278 [violated] Every tensor stowed as a constant is truly constant across steps
+    # - A287 [violated] A stowed _tensor_constantN is never the target of an in-place op (otherwise
+    #   it becomes cross-call state)
     @compatibility(is_backward_compatible=True)
     def create_arg(self, a: Any) -> Union[Node, Any]:
         """
@@ -400,6 +409,9 @@ class ConcreteTracer(TracerBase):
 
         return super().create_arg(a)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A265 [held] No call_module node is ever created, so
+    #   CudaRunCpuOffloadStrategy.run_call_module is unreachable.
     @compatibility(is_backward_compatible=True)
     def is_leaf_module(self, m: torch.nn.Module, module_qualified_name: str) -> bool:
         """
@@ -642,6 +654,10 @@ class ConcreteTracer(TracerBase):
 
         return wrapped_leaf_leaves
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A283 [violated] Every module-state write in forward (buffer reassignment, .data assignment)
+    #   appears as a node in the traced graph
+    # - A292 [violated] Traced module instances keep their __dict__ key set
     @compatibility(is_backward_compatible=True)
     def trace(self, root: Union[torch.nn.Module, Callable[..., Any]], *,
               autowrap_leaf_function: Optional[Dict[Any, wrap_utils.LeafWrapInfo]] = None,
@@ -851,6 +867,9 @@ class GraphAppendingConcreteTracer(ConcreteTracer):
         self.graph = graph
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A236 [violated] Restoring proxied params uses names relative to the module being set
+# - A284 [violated] After the trace, the user's module holds the pre-trace buffer values
 def _retain_weight_consistency(root: torch.nn.Module):
     _flag = 0
     for module in root.modules():

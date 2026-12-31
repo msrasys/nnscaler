@@ -25,6 +25,8 @@ _logger = logging.getLogger(__name__)
 
 class DiffFusion(PlanPass):
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A76 [held] Each adapter is fused once even when it appears in several plans
     @staticmethod
     def apply(execplan: ExecutionPlanType) -> ExecutionPlanType:
         visited = set()
@@ -62,6 +64,11 @@ class DiffFusion(PlanPass):
         _logger.info(f'adapter fusion: successfully fuse {cnt} differentiable adapters')
         return execplan
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A438 [violated] For every fused fw/bw pair, the fused prim's backward collective uses the
+    #   same rank group as the mirror adapter's prim.
+    # - A439 [held] Paired single prims (allgather/chunk, allgather/reduce_scatter, alltoall) act on
+    #   the same dim in fw and bw.
     @staticmethod
     def nnfuse(fadapter: IRAdapter) -> bool:
         """

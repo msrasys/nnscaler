@@ -174,6 +174,10 @@ class PartitionConstraint:
             'replica_allowed': self.replica_allowed,
         }
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A98 [violated] docs/source/partition_constraints_guide.md says parent_module is optional;
+    #   from_yaml indexes content['parent_module'] directly, and _load_partition_constraints catches
+    #   the KeyError and silently drops ALL constraints
     @staticmethod
     def from_yaml(content: Dict[str, Any]):
 

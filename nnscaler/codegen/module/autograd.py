@@ -45,6 +45,11 @@ class AutogradAdapterCodeGen(FuncEmission):
         code = f'{outputs} = {prim.signature}({itensors}, {kwargs})'
         return code
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A247 [violated] An adapter autograd.Function's backward takes one grad per forward output
+    # - A250 [violated] len(badapter.inputs()) on a device equals the number of fadapter.outputs()
+    #   on that device
+    # - A325 [violated] backward returns len(extra_args)+len(fadapter.inputs()) grads
     def gen(self, fadapter: IRAdapter, extra_args: Optional[List[str]] = None) -> List[str]:
         """
         Generate a `torch.autograd.Function` class for a custom differentiable adapter.

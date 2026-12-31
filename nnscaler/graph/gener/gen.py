@@ -198,6 +198,14 @@ class IRAdapterGener:
                 segment.insert(pyfunc, position)
         return graph
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A28 [held] A weight tied across PP stages without multiref gets a reducer that sums the
+    #   per-stage contributions once, including DP replicas.
+    # - A110 [violated] Whether a weight is classified as PP-shared depends only on that weight's
+    #   consumers.
+    # - A131 [inconclusive] A nested partition whose first level is no-grad-reduce and second level
+    #   grad-reduce on the same replicated weight yields duplicated valmaps (0,2),(1,2),(0,2),(1,2),
+    #   which _is_grad_complete rejects with RuntimeError instead of reducing per sub-group
     @staticmethod
     def _get_gen_reducer_info(
         sub_weights : Dict[IRFullTensor, List[IRSubTensor]],
@@ -562,6 +570,23 @@ class IRAdapterGener:
 
         return [(sw, devices, replicas) for sw, devices, replicas in reducer_info if len(devices) > 1]
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A86 [violated] Every rank that holds a trainable parameter either receives its gradient
+    #   through a reducer or holds a copy that is identical to the trained one.
+    # - A112 [held] Consumers of one sub-weight are either all replicas (same cid on every device)
+    #   or all distinct partitions.
+    # - A159 [held] Graph reducers are emitted in one global order, so two reducers on the same rank
+    #   set appear in the same order on all their ranks (gather_params/all_gather order is
+    #   consistent)
+    # - A205 [violated] Every parameter that gets a gradient at runtime is registered in a reducer
+    #   under dp.
+    # - A260 [held] A colocated parameter used by two segments is registered with num_segments=2, so
+    #   the reducer fires once after both segments' last backward
+    # - A412 [violated] Each device holds at most one sub-tensor of each attribute (otherwise the
+    #   copies are separate storage)
+    # - A591 [held] Graph-level reducers are inserted in one global order and every device appends
+    #   the reducers containing it in that order, so ranks sharing a reducer may see a different
+    #   number of earlier reducers.
     @staticmethod
     def gen_weight(graph: IRGraph) -> IRGraph:
         """Generate cross-device weight reducers for gradient accumulation.
@@ -699,6 +724,9 @@ class IRAdapterGener:
 
         return graph
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A470 [held] Colocated dim-split producers of a no-grad tensor are merged correctly by local
+    #   split/smerge adapters.
     @staticmethod
     def _local_optimize(graph: IRSegment):
         # Here are two optimization passes that are applied before generating communication adapters:
@@ -741,6 +769,10 @@ class IRAdapterGener:
         graph._reorder_producer_consumer()
         _logger.info("finish reordering producer and consumer")
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A162 [held] An adapter is generated for a kwarg consumer whose producer is value-partial.
+    # - A465 [held] A non-constant IRObject produced in one pipeline stage and consumed in another
+    #   is moved per microbatch
     @staticmethod
     def gen_activation(graph: IRGraph, *, allow_recompute: bool = True, allow_offload: bool = True, cost_fn: Optional[Callable] = None) -> IRGraph:
         """
@@ -794,6 +826,21 @@ class IRAdapterGener:
 
         return graph
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A3 [held] Value-partitioned producers with partial replication (2x2, interleaved device
+    #   groups) and 3-way layouts get adapters delivering full values and summed gradients.
+    # - A65 [held] A non-tensor object produced in one stage and consumed two stages later reaches
+    #   every consuming rank with its runtime value.
+    # - A104 [held] In SPMD plans an inserted multiref or adapter always takes the recompute id of a
+    #   neighbour it is adjacent to, so it never splits a contiguous user recompute group
+    # - A108 [held] The gradient of a pipeline segment input is complete (valmap (0,1)) on every
+    #   device, so stage-boundary dX is never value-partitioned.
+    # - A119 [held] A forward adapter inserted between two nodes of one recompute group inherits
+    #   that group (recompute = previous node), so it never splits the region in SPMD plans
+    # - A372 [held] When a tensor is both a graph output and consumed, the producer's gradient is
+    #   exactly the sum of the consumer gradient and the output gradient
+    # - A551 [held] A dynamic IRObject that a kwarg of a later stage's op consumes gets an
+    #   ObjectMovePrim and is not replaced by its traced value
     @staticmethod
     def _gen_activation(graph: IRSegment, *, allow_recompute: bool = True, allow_offload: bool = True, cost_fn: Optional[Callable] = None) -> IRSegment:
         def skip(ptensors: List[IRSubTensor], ctensors: List[IRSubTensor]) -> bool:
@@ -1075,6 +1122,28 @@ class IRAdapterGener:
 
         return graph
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A1 [violated] The split_dim branch can concatenate several dim-partitions of a tensor held
+    #   by one device.
+    # - A106 [violated] The split_dim fusion branch can run
+    # - A309 [violated] The split_dim branch can run for any device holding >1 dim-partitioned
+    #   producer pieces
+    # - A310 [violated] Each quick-accum Accum node is inserted after the producers of both of its
+    #   inputs
+    # - A318 [violated] After fusion, every reader of the original ftensor (including segment /
+    #   graph outputs) reads the fused tensor
+    # - A319 [held] ptensors of a device are in graph order when the quick-accum chain is built
+    #   (same-nchunks branch)
+    # - A326 [violated] After fusion, graph outputs refer to the fused ftensor (as consumers do)
+    # - A328 [violated] split_dim catdim search is executable
+    # - A337 [violated] After fusion every consumer of the value-split tensor, including graph
+    #   outputs, reads the fused tensor
+    # - A346 [violated] Every consumer of a requires-grad, locally fused tensor has a non-None input
+    #   grad (ctensor.grad)
+    # - A515 [violated] Every inserted Accum node is placed after the producers of both of its
+    #   inputs
+    # - A516 [violated] All readers of the fused full tensor (consumers and segment outputs) are
+    #   redirected to the fused tensor
     @staticmethod
     def local_producer_fusion(graph: IRSegment, ftensor: IRFullTensor) -> IRFullTensor:
         """
@@ -1240,6 +1309,23 @@ class IRAdapterGener:
 
         return new_ftensor
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A2 [held] All consumers of a requires-grad tensor on one device consume the identical
+    #   sub-tensor (otherwise assertion).
+    # - A26 [held] A local multiref inherits the recompute flag of its first consumer, and gradients
+    #   still accumulate correctly when the other consumer is outside the region.
+    # - A104 [held] In SPMD plans an inserted multiref or adapter always takes the recompute id of a
+    #   neighbour it is adjacent to, so it never splits a contiguous user recompute group
+    # - A251 [held] Per device, the consumers that have a mirror read a single distinct sub-tensor
+    #   of the full tensor (otherwise the assertion fires or a multiref is inserted)
+    # - A254 [violated] Every multiref output has a consumer that reads it through inputs(), so
+    #   LifeCycle keeps it alive until use.
+    # - A311 [held] Requires-grad tensors consumed with different slices by pieces on one device are
+    #   rejected
+    # - A354 [violated] A param read by two forward ops on one device is fed through a clone_level=1
+    #   multiref.
+    # - A523 [held] Before build_expander, each device has at most one grad-carrying consumer per
+    #   stage-input partition
     @staticmethod
     def local_consumer_multiref(graph: IRSegment, ftensor: IRFullTensor):
         """!
@@ -1329,6 +1415,9 @@ class IRAdapterGener:
             multiref.offload = graph.node(min_fidx).offload
             graph.finsert(multiref, min_fidx)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A104 [held] In SPMD plans an inserted multiref or adapter always takes the recompute id of a
+    #   neighbour it is adjacent to, so it never splits a contiguous user recompute group
     @staticmethod
     def autoref(graph: IRSegment) -> IRGraph:
         """

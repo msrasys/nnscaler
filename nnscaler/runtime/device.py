@@ -95,6 +95,9 @@ class _DeviceGroup:
         rank_bits = self.bitmap(ranks)
         return rank_bits in self.groups
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A456 [violated] Every uncached group passed to get_group is requested by all world ranks in
+    #   the same order (torch.distributed.new_group contract).
     def get_group(self, ranks):
         """
         Create and return rank groups on-demand

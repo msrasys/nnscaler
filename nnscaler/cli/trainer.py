@@ -392,6 +392,8 @@ class Trainer:
 
         self.hook.after_setup(self)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A566 [violated] Rank files from different steps are rejected.
     @classmethod
     def _merge_checkpoint(cls, checkpoint_files: List[str],
         *,
@@ -831,6 +833,9 @@ class Trainer:
             callable(getattr(self.dataloader['train'], 'load_state_dict', None))
         )
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A562 [violated] After any save, last/ holds exactly world_size rank files of one checkpoint
+    #   (docs: 'a folder with as many files as the world size').
     def _save_checkpoint(self, loss):
         checkpoint_config = self.train_args.checkpoint
 
@@ -998,6 +1003,9 @@ class Trainer:
         """Map a global finished-step count to ``(epoch, offset_within_epoch)``."""
         return StepwiseConfig.step_and_offset(self.total_train_steps_per_epoch, finished_steps, 0)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A548 [held] With a fixed global_batch_size, n_skip_micro after a dp-degree change covers
+    #   exactly the samples consumed before the checkpoint
     def _global_batch_iterator(self, num_skip_first=0, stage='train', start_step=0):
         if stage == 'train':
             if self.dataloader_resumed or num_skip_first == 0:
@@ -1047,6 +1055,9 @@ class Trainer:
             loss_fn=lambda loss: loss if isinstance(loss, torch.Tensor) else loss[0]
         )
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A541 [held] With the default DistributedSampler, all ranks get the same number of batches,
+    #   so dummy flags are identical across ranks
     def _fix_batches(self, batches, target_freq):
         num_batches = len(batches)
         is_dummy_batch = [False] * num_batches
@@ -1256,6 +1267,10 @@ class Trainer:
             logger.info(self._format_metrics(f'Validation', None, asdict(step_stat)))
         return step_stat.val_loss
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A533 [violated] Every epoch yields exactly _steps_in_epoch(epoch) steps (derived from
+    #   len(dataloader)), so finished_train_steps == _epoch_start_step(epoch) at each fresh epoch
+    #   start
     def _train_epoch(self, epoch: int) -> None:
         VAL_STATUS_NO = 0     # not validated or saved
         VAL_STATUS_VAL = 1    # validated but not saved
@@ -1429,6 +1444,9 @@ class Trainer:
             'torch_cuda': torch.cuda.get_rng_state(),
         }
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A535 [held] Resumed RNG states are applied once (cleared after use), not at every epoch's
+    #   iterator creation
     def _try_resume_rng_states(self) -> None:
         # assuming hooks do not use rng
         if self.rng_states_from_resume is not None:

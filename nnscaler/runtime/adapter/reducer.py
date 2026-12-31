@@ -112,6 +112,10 @@ class FlattenParamInfo:
             "internal error: flattened parameter numel is not chunkable"
         return self.opt_numel // self.opt_num_chunks
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A29 [held] With ZeRO-1 param-level sharding every parameter lies wholly inside one rank's
+    #   optimizer chunk, and the embedded params alias the contiguous param/grad buffers so Muon's
+    #   in-place update is all-gathered
     def get_embeded_params(self) -> List[torch.nn.Parameter]:
         """
         Get the parameters embedded in this flattened parameter
@@ -131,6 +135,9 @@ class FlattenParamInfo:
                 )
         return params
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A377 [held] flatten / unflatten place every embedded param at its bucket_param_buffer_start
+    #   offset, consistent with the param reordering done by param-level sharding
     def flatten(self, tensors: list[Optional[torch.Tensor]], *, dtype=None, device=None) -> torch.Tensor:
         """
         Flatten the given tensors into a single tensor
@@ -199,6 +206,9 @@ class FlattenParamInfo:
             torch.cuda.synchronize()
         return flat_tensors
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A377 [held] flatten / unflatten place every embedded param at its bucket_param_buffer_start
+    #   offset, consistent with the param reordering done by param-level sharding
     def unflatten(self, tensor: torch.Tensor, *, device=None) -> list[torch.Tensor]:
         """
         Unflatten the given tensor into a list of tensors
@@ -324,6 +334,9 @@ class ParamBucketConfig:
         )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A382 [held] Buffer regions that hold no chunk on a rank stay zero and get zero grads, so AdamW
+#   (with wd) leaves them at 0 and they do not affect gnorm
 class Bucket:
     def __init__(self, reducer: 'Reducer', params: List[torch.nn.Parameter],
                  param_buffer: torch.Tensor, grad_buffer: torch.Tensor,
@@ -546,6 +559,10 @@ class Bucket:
             set_grad_dtype(self._param_for_optimizer, self._contiguous_grads.dtype)
         set_fparam_meta(self._param_for_optimizer, self._flatten_param_info)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A7 [inconclusive] ZeRO-3 hook-time reduce_scatter needs every rank of the zero subgroup to
+    #   fire AccumulateGrad hooks for the same params in the same order (synchronous collectives in
+    #   backward hooks)
     def register_hooks(self):
         """
         Register post-backward hook to each paramter
@@ -558,6 +575,11 @@ class Bucket:
         This should only be called once during the construction of bucket.
         """
 
+        # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+        # - A158 [held] With the same param order, async buckets complete in the same order on all
+        #   ranks even when num_segments differs per rank
+        # - A233 [inconclusive] The reduce_scatter_tensor issued inside AccumulateGrad hooks runs in
+        #   the same param order on every rank of the zero subgroup
         @torch.no_grad()
         def post_grad_hook(param: torch.nn.Parameter, *unused): # pragma: no cover
             # stream = DeviceGroup().get_stream('reducer')
@@ -671,6 +693,18 @@ class Bucket:
 
         torch.cuda.empty_cache()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A4 [held] After zero_use_reduce_scatter, only the local chunk of _contiguous_grads is
+    #   reduced, but param.grad of every bucket param is set to a view of the whole buffer
+    #   (non-local chunks hold partial grads); the optimizer and gnorm read only
+    #   _param_for_optimizer.grad, so values stay correct
+    # - A175 [held] With async reducers the per-group order of collectives (hook
+    #   all_reduce/reduce_scatter, then the presence all_reduce) is identical on all ranks of a
+    #   reducer group, including when an encoder is inactive on some plan ranks
+    # - A322 [violated] Under ZeRO-3 every bucket param is evicted (1-D shard) before sync_grads
+    # - A323 [held] With use_none_grad, a bucket used on any reducer rank is reduced on all ranks
+    #   (MAX presence), and an all-unused bucket leaves the opt param grad None
+    # - A357 [violated] Reducer pre-hooks see the grads before any synchronization
     def sync_grads(self):
         """
         Wait until allreduce finished (async), or perform allreduce (sync).
@@ -791,6 +825,8 @@ class Bucket:
         assert callable(fn), f"fn must be callable for post hooks, but got {type(fn)}"
         self._post_hooks.append(fn)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A357 [violated] Reducer pre-hooks see the grads before any synchronization
     def _apply_pre_hooks(self):
         """Apply pre hooks before gradient synchronization.
 
@@ -905,7 +941,12 @@ class Bucket:
         return bucket
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A38 [held] A parameter is in _z3_gathered_params iff its .data holds the full gathered tensor
 class Reducer:
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A73 [held] zero subgroups of the npp sync group exist in DeviceGroup when build_optimizer's
+    #   compute_config has zero_ngroups>1 but the ParallelModule was compiled without ZeRO
     def __init__(self, ranks: List[int],
         *,
         max_bucket_size_bytes: Optional[int] = None,
@@ -1132,6 +1173,8 @@ class Reducer:
             (self.buffer_length,), dtype=self._params[0].dtype,
             device=torch.cuda.current_device(), requires_grad=False)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A332 [violated] When wake_up runs, every ZeRO-3 param holds its 1-D shard (numel == chunk)
     def _bind_params(self):
         for params in self.seq_buckets:
             # replace underlying parameter content using shared storage from parameter
@@ -1141,6 +1184,19 @@ class Reducer:
                     self._contiguous_params[param_info.param_buffer_start:param_info.param_buffer_end].copy_(param.data.view(-1))
                     param.data = self._contiguous_params[param_info.param_buffer_start:param_info.param_buffer_end].view(param.size())
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A5 [held] Each bucket buffer length is divisible by the zero subgroup size, so the opt
+    #   chunks tile it exactly (param-level: max_group_size*zero_size; element-level: padded to
+    #   align*len(ranks))
+    # - A125 [held] Bucket layout follows the add_param order (a stable sort only by param class),
+    #   so it is identical across ranks only if the add_param order is identical.
+    # - A379 [held] Under use_zero=3 every trainable param is split element-wise in step 0 even with
+    #   zero_param_level_sharding=True, so param-level sharding only changes the local buffer layout
+    # - A433 [held] Parameters with different resolved ParamBucketConfig never share a bucket (also
+    #   with zero_param_level_sharding tail-bucket merging)
+    # - A590 [held] Under ZeRO-3 a rank's z3 shard of a param is [z3_rank*chunk,
+    #   min((z3_rank+1)*chunk, numel)), and pend-pstart equals the padded chunk, so the i-th
+    #   sub_rank holds slice i.
     def build_buckets(self, param_clss: Optional[dict[torch.nn.Parameter, 'PARAM_CLASS_TYPE']]=None):
         """
         Build buckets in the reducer.
@@ -1452,6 +1508,17 @@ class Reducer:
         """
         return self._params_info.get(param, None)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A83 [violated] All ranks of a ZeRO-3 zero subgroup reach prefetch_param of the same param at
+    #   matching points of their schedule
+    # - A199 [violated] All ranks of a ZeRO-3 zero subgroup call prefetch_param
+    #   (all_gather_into_tensor) for the same parameter in the same order and the same number of
+    #   times.
+    # - A350 [violated] param.shape == info.shape means the param is already gathered
+    # - A355 [held] An evicted ZeRO-3 param never has its full shape (else the gather is skipped):
+    #   shard shape is (ceil(n/zgroup),), which equals the full shape only for n==1 or zgroup==1
+    # - A380 [violated] param.shape == info.shape iff the param is gathered, except for numel==1
+    #   params or zero_size==1
     @torch.no_grad()
     def prefetch_param(self, param: torch.nn.Parameter):
         """Prefetch parameter before forward and backward.
@@ -1477,6 +1544,19 @@ class Reducer:
         )
         param.data = full_data[0:math.prod(info.shape)].view(info.shape).contiguous()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A88 [violated] Parameters are only modified by the optimizer, so the all-gathered ZeRO-3
+    #   copy can be dropped without writing back
+    # - A216 [violated] Under ZeRO-3, changes made to the gathered full parameter between
+    #   prefetch_param and postevict_param are kept (written back to the shard).
+    # - A345 [violated] Writes to a gathered ZeRO-3 parameter between prefetch and evict persist to
+    #   the shard
+    # - A349 [violated] Gathered ZeRO-3 params are read-only between prefetch and postevict (no
+    #   write-back is needed)
+    # - A353 [violated] A parameter's value after forward equals its value as modified in forward
+    #   (in-place writes persist).
+    # - A362 [violated] Writes made to the gathered full parameter in forward are carried back to
+    #   the local shard before eviction
     @torch.no_grad()
     def postevict_param(self, param: torch.nn.Parameter):
         """Release parameter after forward and backward.

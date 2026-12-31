@@ -56,6 +56,8 @@ class Grouping(PlanPass):
                         execplan.at(devid).remove(adapter)
         return execplan
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A105 [violated] A user recompute group is emitted as a single checkpoint per device
     @staticmethod
     def group(execplan) -> Tuple[Dict[int, List[List[IRCell]]],]:
         """

@@ -115,6 +115,10 @@ class ConcreteProxy(Proxy):
     def __next__(self) -> ConcreteProxy:
         return self.tracer.create_proxy('call_function', next, (self,), {})
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A570 [held] len() of a tensor with a dynamic dim 0 stays a runtime value
+    # - A605 [violated] __len__ returns a concrete int only when the caller is unpacking *proxy at
+    #   the user call site
     def __len__(self) -> Union[int, ConcreteProxy]:
         insts, cur = get_instructions(1)
 
@@ -162,10 +166,15 @@ class ConcreteProxy(Proxy):
         else:
             return self.tracer.create_proxy('call_function', orig_func.bool, (self,), {})
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A580 [violated] An int proxy marked non-constant (Item output, mark_dynamic size) stays a
+    #   graph value when used as a Python container index
     def __index__(self) -> Union[int, ConcreteProxy]:
         # should only be in list/tuple getitem
         return self._call_or_meta_error(orig_func.index, 'index')
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A581 [violated] A dict lookup keyed by a non-constant int is re-evaluated at runtime
     def __hash__(self) -> Union[int, ConcreteProxy]:
         # should only be in dict getitem
         return hash(self.value)
@@ -303,6 +312,8 @@ class ConcreteAttrProxy(ConcreteProxy):
         return self.tracer.create_proxy('call_method', self.attr, (self.root,) + args, kwargs)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A595 [violated] Any root with __getitem__ can be iterated as root[0..len-1]
 @compatibility(is_backward_compatible=True)
 class ConcreteUnpackIterProxy(ConcreteProxy):
     """

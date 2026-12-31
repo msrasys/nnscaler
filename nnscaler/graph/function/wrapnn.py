@@ -32,6 +32,9 @@ from nnscaler.ir.cten import IRObject, IRTensor, IR
 from nnscaler.runtime.device import DeviceGroup
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A139 [held] SyncBN with batch split over the whole plan (plan == runtime == 2) equals full-batch
+#   BN, including momentum=None CMA and dummy microbatches.
 def wrap_batchnorm2d_func(
     input: Tensor,
     weight: Tensor,
@@ -209,6 +212,13 @@ def batchnorm2d_reinit(module: _BatchNorm) -> _BatchNorm:
     return new_module
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A137 [violated] The process_group of a batch-partitioned wrapped BN equals exactly the ranks
+#   that execute this BN instance.
+# - A468 [violated] A batch-partitioned wrapped BN has exactly one batch chunk per rank, so syncing
+#   over range(runtime_ngpus) covers each chunk exactly once.
+# - A531 [held] Wrapped BatchNorm2d under dp computes global-batch (SyncBN) statistics across scale
+#   units
 def emit_batchnorm2d(
     node: IRFwOperation,
     args: List[str],

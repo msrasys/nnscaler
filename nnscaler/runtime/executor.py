@@ -345,6 +345,10 @@ class Executor:
                 f'and pass the tensor itself (not inside a container) as a module input.'
             )
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A444 [held] A registered tensor consumed by several segments on one rank fires once, after
+    #   the last consumer's backward, with the sum of the gradients
+    # - A447 [violated] An input with no differentiable path delivers None to the callback
     @staticmethod
     def _run_input_grad_callbacks(
         saved_pairs: TensorPairs,
@@ -434,6 +438,18 @@ class Executor:
                 grad = grad_by_dtensor[id(dtensor)]
                 tensor.grad = grad if tensor.grad is None else tensor.grad + grad
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A39 [held] The k-th fexecute call of a segment in one train_step is microbatch k
+    # - A302 [held] A consumer stage never shares a TensorImpl with the producer stage's output, so
+    #   producer-side detach_ / .data swap cannot reach the consumer's saved tensors
+    # - A336 [violated] A forward segment whose backward is emitted is fexecute'd with
+    #   requires_grad=True
+    # - A532 [violated] A dummy microbatch does not influence real microbatches
+    # - A540 [violated] Under SyncBN, the scale-unit replicas of BatchNorm2d buffers stay identical
+    #   after a train step
+    # - A555 [held] A stage output consumed by a colocated segment is aliased via
+    #   detach().requires_grad_() before that segment's forward, so in-place detach_ of the original
+    #   after B does not affect it
     @staticmethod
     def fexecute(name: str, subgraph: Callable, *input_tensors: Tuple[Any], requires_grad=True):
         """
@@ -480,6 +496,9 @@ class Executor:
                 outputs = outputs.requires_grad_()
         return outputs
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A164 [held] Dedup by (id(output), id(grad)) keeps distinct gradients of a duplicated
+    #   (multiref) output and drops only true duplicates
     @staticmethod
     def backward(name: str,
                  input_tensors: List[torch.Tensor],
@@ -558,6 +577,12 @@ class Executor:
         elif  len(grads) == 1: return grads[0]
         else: return grads
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A136 [held] A stage whose inputs do not require grad (stage 0) defers the whole backward to
+    #   backward_weight, so its recompute regions replay only in W.
+    # - A445 [held] Under use_fbw the callback gets the full input gradient at B time
+    # - A556 [held] Same-object outputs with distinct grads are kept (summed by autograd), and
+    #   same-object outputs with the same grad object are deduped (the grad already sums all uses)
     @staticmethod
     def backward_input(
         name: str,
@@ -676,6 +701,18 @@ class Executor:
                 grad_tensors=state.output_tensor_grads,
             )
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A46 [held] Releasing a stage output's storage after the send never destroys data that the
+    #   deferred W pass needs, including outputs saved by their own grad_fn (exp/sigmoid) and
+    #   parameter leaves passed as stage outputs.
+    # - A163 [held] A view output is released together with its base only when the base has no
+    #   holder besides its own Python object and this view; a base shared with another output or
+    #   view is never swapped
+    # - A331 [held] A stage output saved inside an offload group can be released, because the
+    #   offload pack hook keeps no reference to it, and backward then uses the CPU snapshot.
+    # - A405 [held] A stage output saved for backward only through the CPU-offload pack hook may be
+    #   released because the backward reads the pinned CPU snapshot, not the impl
+    # - A431 [held] release_storage never frees the buffer of an in-flight async send
     @staticmethod
     def release_storage(*tensors: torch.Tensor):
         """
@@ -740,6 +777,9 @@ class Executor:
                 x.data = torch.full((), float('nan'), dtype=dtype, device=x.device).expand(x.shape)
             setattr(t, _RELEASED_TAG, True)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A21 [held] The loss is the first output with a None gradient among the deduplicated segment
+    #   outputs
     @staticmethod
     def _apply_backward_pre_hook(input_tensors, output_tensors, output_tensor_grads):
         """

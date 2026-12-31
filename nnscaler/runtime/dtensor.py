@@ -43,6 +43,8 @@ class DTensor:
 
         super().__init__()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A458 [held] get_groups in DTensor runs with identical memberships on every rank.
     def _create_pgs(self, groups: Optional[list[list[int]]]) -> tuple[Optional[torch.distributed.ProcessGroup], Optional[list[int]]]:
         if not groups:
             return None, None
@@ -72,6 +74,11 @@ class DTensor:
         # The gathered tensor may have extra padding elements, so we need to slice it to the full size and reshape it.
         return dest_tensor[:self.attr_meta.get_local_numel()].reshape(self.attr_meta.sub_shape).contiguous()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A389 [violated] The ranks that hold slices of a partitioned attribute, in rank order, form
+    #   consecutive full covers [0:a],[a:b],...,[..:N], one cover per TP group.
+    # - A399 [violated] All holders of an orig_name have the same partitioned dim / layout as the
+    #   first holder
     def _get_tp_groups(self):
         # Use the metadata of any rank holding the tensor (`attr_metas` is the same on every rank),
         # so every rank calls `_create_pgs` with the same groups:
@@ -122,6 +129,13 @@ class DTensor:
         del dest
         return ret
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A390 [inconclusive] Holders of an attribute are runs of consecutive ranks of equal length,
+    #   and each PP group has exactly one holder.
+    # - A398 [violated] Holders of a tensor form equal-length runs of consecutive ranks (no run
+    #   crosses a scale-unit boundary)
+    # - A537 [held] Consecutive-holder grouping yields exactly one holder per pp group when holders
+    #   are a per-scale-unit prefix
     def _get_pp_groups(self):
         if all(meta is not None for meta in self.attr_metas):
             # all ranks have tensor,
@@ -164,6 +178,9 @@ class DTensor:
                 pp_groups.append(pp_group)
         return pp_groups
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A401 [held] When every holder has the same layout, each PP group has exactly one holder,
+    #   which holds the full tensor after the TP gather, or an assert fires
     def _gather_pp(self, local_tensor: Optional[torch.Tensor]) -> torch.Tensor:
         if self.pp_ranks is None or len(self.pp_ranks) <= 1:
             assert local_tensor is not None, "Full tensor should be available on all ranks when pp_ranks is None."

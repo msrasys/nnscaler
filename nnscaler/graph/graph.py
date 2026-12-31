@@ -382,6 +382,15 @@ class IRGraph(IRSegment):
             bsegment.replace(node.mirror, bnodes)
         return fnodes
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A101 [violated] A partition algorithm only value-splits outputs when backward is needed
+    #   (from the docstring); a value-split input that requires grad is never produced.
+    # - A129 [held] A nested partition of a sub-node whose input grad valmap is (0,1) because of
+    #   no-grad-reduce keeps (0,1) when the second split is also marked no-reduce for that input
+    # - A150 [violated] A partitioned op that writes its input in place must not be fed a chunk view
+    #   of a tensor that other consumers hold replicated
+    # - A520 [held] The consumer side of every built-in adapter has V==1 (forward inputs never
+    #   V-split by built-in rules; producer output grads always valmap (0,1))
     def partition(self, node: Union[IRFwOperation, IRDataOperation],
                   algo: GenericDistAlgo, **config) -> List[IRCell]:
         """
@@ -787,6 +796,9 @@ class IRGraph(IRSegment):
 
     # ================= staging primitives ==================
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A27 [held] When a stage-0 tensor is both consumed in the stage and a stage output, its
+    #   gradient sums the in-stage consumer grad and the incoming segment-output grad exactly once.
     def group(self, nodes: List[IRCell]) -> IRSegment:
         """Group consecutive nodes into IRSegment.
 
@@ -913,6 +925,9 @@ class IRGraph(IRSegment):
         for sid in range(len(fstages)):
             self.group(fstages[sid])
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A550 [held] consumer.inputs().index(pobj) is reached only for IRTensors; non-tensor
+    #   IRObjects (also those in kwargs) go through replace_input
     def staging(self, nodes: Tuple[IRFwOperation]):
         """Group forward operators into sequential stages.
 
@@ -1009,6 +1024,9 @@ class IRGraph(IRSegment):
         def get_sid(fnode: IRCell) -> Optional[int]:
             return sid_of.get(fnode)
 
+        # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+        # - A547 [violated] A staging identity gets a gradient only if some consumer in its stage
+        #   produces one
         def insert_identity(tensor: Union[IRTensor, IRObject], sid: int) -> IRFwOperation:
             fwop = Identity(tensor)
             if not isinstance(tensor, IRTensor):
@@ -1116,6 +1134,23 @@ class IRGraph(IRSegment):
 
     # ================= Other optimizations ==================
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A55 [violated] Nodes trimmed from the head of a recompute region produce tensors that the
+    #   region never writes in place
+    # - A85 [held] A detach inserted after a recomputed stage-end op never runs inside the
+    #   checkpoint, because the group tail is trimmed when its inputs have no grad.
+    # - A115 [held] Group trimming removes no-grad ops only at the head/tail; an in-place buffer
+    #   update in the middle stays in the group.
+    # - A118 [violated] IRGraph.recompute rejects groups whose per-device contents differ around a
+    #   collective adapter.
+    # - A121 [violated] A node that head trimming leaves out of a user region is never written in
+    #   place by a node inside the region
+    # - A262 [held] Trimming leading or trailing no-grad nodes never reorders them relative to the
+    #   rest of the segment
+    # - A364 [violated] Ops with side effects (in-place param writes) run once per forward even
+    #   inside a recompute group
+    # - A512 [violated] A head/tail node left out of the region (no gradient) has no effect that the
+    #   region's replay depends on.
     def recompute(self, nodes: Union[IRSegment, List[IRFwOperation]]) -> bool:
         """!
         Recompute a set of nodes. The forward nodes will be assigned with a unique
@@ -1168,6 +1203,9 @@ class IRGraph(IRSegment):
                 fnode.recompute = recompute_group_id
         return True
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A514 [held] Offload groups preserve eager semantics for in-place buffer updates around the
+    #   group.
     def offload(self, nodes: Union[IRSegment, List[IRFwOperation]]) -> bool:
         """Offload tensors saved for backward by a sequence of forward nodes to CPU."""
         assert all(isinstance(node, IRFwOperation) for node in nodes) or isinstance(nodes, IRSegment), \
@@ -1253,6 +1291,9 @@ class IRGraph(IRSegment):
         if not hasattr(graph, '_node_set'):
             graph._reorder_producer_consumer()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A448 [held] IDGenerator state restored from graph.ckp equals the state of a fresh trace of
+    #   the same module/input
     @staticmethod
     def load(filename: str):
         """

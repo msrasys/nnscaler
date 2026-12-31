@@ -139,6 +139,10 @@ class Zero3AttrMeta:
         }
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A391 [held] Replicas of the same slicers are saved once, at the smallest rank, and the saved
+#   slicers cover the tensor.
+# - A413 [violated] Slicers of one orig_name across all ranks are equal or disjoint
 def dedup_attrs(rank2attr_area_map: Dict[int, Dict[str, Dict[str, AttrMeta]]]) -> Dict[int, Dict[str, Dict[str, AttrMeta]]]:
     '''
     Deduplicate the attributes according to `rank2attr_area_map`.
@@ -307,6 +311,11 @@ class CubeModule(torch.nn.Module):
             raise RuntimeError(f"Expected a Reducer but got {type(reducer)}")
         self._reducers.append(reducer)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A20 [violated] At the start of train_step, every trainable parameter's gradient is cleared,
+    #   not only reducer-managed ones
+    # - A359 [violated] pm.zero_grad() resets the grads of all parameters, as nn.Module.zero_grad
+    #   does.
     def zero_grad(self):
         """Make zero for gradients in weight reducer
 
@@ -478,6 +487,9 @@ class CubeModule(torch.nn.Module):
                 raise RuntimeError(
                     f'remaining graph parameters / buffers cannot find in model files: {list(attr_names)}')
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A416 [held] Every non-persistent local attr is initialised from
+    #   npbuffer.pt[meta.tid][meta.slicers], also when two attrs share one tid
     def _iter_np_buffer_content(self, filename: str) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Yield (attribute name, local content) from npbuffer.pt, including value-partition scaling."""
         if not self._non_persistent_buffers_set:
@@ -494,6 +506,9 @@ class CubeModule(torch.nn.Module):
                 content = content / meta.val_chunks
             yield attr_name, content
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A288 [held] A read-only stowed constant consumed by a tp-partitioned op gets the correct
+    #   slice on each rank, and pp moves it to the consuming stage
     def load_np_buffer_content(self, filename: str):
         """Copy saved local non-persistent buffer contents into the module."""
         with torch.no_grad():
@@ -501,6 +516,14 @@ class CubeModule(torch.nn.Module):
             for attr_name, content in self._iter_np_buffer_content(filename):
                 getattr(self, attr_name).copy_(content)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A256 [violated] Under FULL init every rank's instance matches npbuffer.pt.
+    # - A341 [held] value-partition scaling in _init_from_module and _iter_np_buffer_content is
+    #   identical (content / val_chunks on the same slicers)
+    # - A404 [violated] FULL init checks consistency across ranks for every attribute initialized
+    #   from the source
+    # - A461 [violated] npbuffer.pt equals the non-persistent buffers of a freshly constructed
+    #   module.
     def check_np_buffer_content(self, filename: str):
         """Compare local non-persistent buffers bitwise with saved contents without overwriting them."""
         with torch.no_grad():
@@ -568,6 +591,9 @@ class CubeModule(torch.nn.Module):
         else:
             return torch.equal(tensor1.cpu(), tensor2.cpu())
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A530 [violated] merge_state_dicts succeeds on the state dicts of any accepted plan after
+    #   training
     @classmethod
     def merge_model_state_dicts(
         cls,
@@ -901,6 +927,9 @@ class CubeModule(torch.nn.Module):
                 opt_states['step'] = bucket_states[0]['step'].cpu().clone()
             return opt_states
 
+        # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+        # - A157 [violated] A bucket has the same opt_idx (index in the flattened (reducer, bucket)
+        #   enumeration) on every rank of its ZeRO subgroup
         def _merge_opt_zero(param_shape, worker_idx, param_idx):
             if len(zero_idx_maps[worker_idx]) == 4:
                 model_idx2opt_idx, opt_idx2ranks, zero_version, _ = zero_idx_maps[worker_idx]
@@ -1256,6 +1285,11 @@ class _ModuleTensorRegistry:
     def _storage_key(tensor: torch.Tensor) -> Tuple[torch.device, torch.dtype, torch.UntypedStorage]:
         return tensor.device, tensor.dtype, tensor.untyped_storage()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A342 [violated] An owner found through the _base chain still holds the storage the saved
+    #   view was taken from when unpack runs
+    # - A408 [inconclusive] A saved tensor mapped to a module param by find() reads the same data at
+    #   unpack as it did at pack time (the param is gathered again before unpack)
     def find(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
         """Find the module parameter or buffer that owns ``tensor``'s data.
 
@@ -1434,6 +1468,15 @@ class ParallelModule(CubeModule):
             else:
                 _logger.warning(_non_persistent_buffers_load_warning)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A340 [violated] all dp replicas of a persistent buffer start equal under 'full' with a
+    #   supplied instance
+    # - A344 [violated] All replicas of a non-persistent buffer start with the same value under
+    #   every param_init_strategy
+    # - A403 [violated] Right after parallelize, data-parallel replicas of every parameter are
+    #   bitwise equal
+    # - A460 [violated] With 'full' init, all data-parallel replicas start from identical parameters
+    #   and buffers.
     def _post_init(self, init_params=True, build_buckets=True, *, init_module: Optional[torch.nn.Module] = None):
         """
         This is post init function to further initialize the model. Should be called by subclass's __init__().
@@ -1501,6 +1544,11 @@ class ParallelModule(CubeModule):
         if build_buckets:
             self.build_buckets()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A62 [violated] Right after parallelize, replicas of a buffer are bitwise identical across
+    #   ranks.
+    # - A473 [held] On CPU (gloo shim) the torch.device('cuda') context of the runtime capture does
+    #   not change the dispatch count.
     def _init_from_module(self, module: Optional[torch.nn.Module], *, init_params: bool = True) -> None:
         from nnscaler.runtime.initialization import capture_init_weights
         from nnscaler.parallel import ParamInitStrategy
@@ -1657,6 +1705,9 @@ class ParallelModule(CubeModule):
         reducer.prefetch_param(param)
         self._forward_prefetched_params.add(param)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A528 [held] Re-running prefetch_param/postevict_param inside the backward replay under
+    #   ZeRO-3 does not corrupt gradients.
     @torch.no_grad()
     def postevict_param(self, param: torch.nn.Parameter):
         """
@@ -1706,6 +1757,15 @@ class ParallelModule(CubeModule):
 
         return insert_backward_hook(activation, functools.partial(_prefetch_param, param))
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A202 [held] Saved views of gathered ZeRO-3 params are rebuilt from the re-gathered param in
+    #   backward, including recompute replay.
+    # - A232 [inconclusive] A tensor packed as (param, shape, stride, offset) is only unpacked after
+    #   the generated backward_prefetch_param hook has re-gathered the param (otherwise as_strided
+    #   reads the shard's base buffer)
+    # - A334 [held] The saved param of an op is gathered when its backward unpacks it (CPU, single
+    #   backward)
+    # - A351 [held] At unpack time the packed param is gathered (param.shape == full shape).
     def save_params_hooks(self) -> saved_tensors_hooks:
         """
         Avoid retaining ZeRO-3 gathered parameter storage in autograd.
@@ -1774,6 +1834,9 @@ class ParallelModule(CubeModule):
         for reducer in self._reducers:
             reducer.grad_accumulation_steps = steps
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A333 [violated] Every param in _backward_prefetched_params has been evicted before the next
+    #   forward
     def forward(self, *args, **kwargs):
         self._warn_uninitialized_non_persistent_buffers(raise_error=True)
         if self.training:
@@ -1847,6 +1910,11 @@ class ParallelModule(CubeModule):
         """
         raise NotImplementedError
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A19 [held] On every device holding the loss, the loss backward pre-hook fires once per
+    #   microbatch in microbatch order, so is_dummy_batch[accum_idx] masks the right microbatch
+    # - A539 [violated] A microbatch flagged dummy on one rank has no influence on the gradients,
+    #   weights or buffers of the real microbatches of other ranks
     def _scale_loss(self, is_dummy_batch: Optional[List[bool]], scale_fn: Optional[Callable[[torch.Tensor], torch.Tensor]]) -> None:
         """Setup cube backward hook for loss scale and dummy batch.
 
@@ -1895,6 +1963,9 @@ class ParallelModule(CubeModule):
 
         Executor.register_backward_pre_hook(cube_scale)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A358 [violated] After train_step(samples), every parameter's .grad equals the gradient of
+    #   this call's samples only ('gradients will be cleared in the beginning of this function').
     def train_step(self,
         samples: List[Any],
         is_dummy_batch: Optional[List[bool]] = None,
@@ -2003,6 +2074,11 @@ class ParallelModule(CubeModule):
 
         return clip_gnorm(self._nreplicas2localparams, max_norm)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A386 [held] The ZeRO layout saved for non-parallel params (model_idx2opt_idx, opt_idx2ranks)
+    #   is derived from the buckets actually built, not from ComputeConfig fields.
+    # - A392 [held] Parameters in buckets come first in parameters_for_optimizer, and opt_idx2ranks
+    #   per bucket matches the reducer's ZeRO subgroup.
     def _get_zero_metadata(self) -> ZeroMetadata:
         """
         Get zero related metadata for checkpointing.
@@ -2182,6 +2258,10 @@ class ParallelModule(CubeModule):
 
         return files
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A426 [held] Every fullmap attribute that is not a non-persistent buffer must be loaded, so a
+    #   dist_param_map value lost to a collision always raises unless the lost name is a
+    #   non-persistent buffer.
     def load_merged_state_dict(self, state_dict: Dict[str, Any], prefix: str = '', strict: bool = True):
         """
         Load the model from a merged state dict.
@@ -2222,6 +2302,10 @@ class ParallelModule(CubeModule):
         self._warn_uninitialized_non_persistent_buffers()
         return missing_keys
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A103 [held] Loading a full value into a value-split attribute stores value/val_chunks on
+    #   each chunk, so the chunks sum to the value.
+    # - A414 [held] Every local attribute of a tid is filled from the merged state dict
     def trim_merged_state_dict(
             self,
             state_dict: Mapping[str, Any],
@@ -2281,6 +2365,8 @@ class ParallelModule(CubeModule):
 
         return trimmed_state_dict
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A400 [violated] Each rank holds at most one local attribute per original state-dict name
     @torch.no_grad()
     def gather_state_dict(
         self,

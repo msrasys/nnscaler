@@ -142,6 +142,10 @@ class HybridOptimizer(torch.optim.Optimizer, TrainHookHost, TrainHook):
     # Identifier for hybrid optimizer
     is_hybrid = True
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A376 [held] For every sub-optimizer, the param indices in sub.state_dict()['param_groups']
+    #   (Muon renumbered with list(range(len(flat_map)))) match param_loc order, including empty and
+    #   padding-only Muon groups
     def __init__(
             self,
             params: Iterable[torch.nn.Parameter],

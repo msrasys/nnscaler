@@ -111,6 +111,19 @@ def _sync_shape_broadcast(
     return tuple(tensor.shape) if rank == src else tuple(shape_t.tolist())
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A367 [held] A tensor received by move is a new buffer, so writes to it never reach the sender's
+#   parameter
+# - A375 [inconclusive] An async move send buffer is not mutated before the send completes.
+# - A384 [violated] A tensor whose dim varies at runtime gets None in the move shape
+# - A409 [violated] The static shape passed to move() equals the runtime shape of the sent tensor
+# - A410 [violated] A send/recv size mismatch on the NCCL backend raises an error
+# - A411 [held] After a truncated NCCL p2p transfer, later transfers on the same pair stay aligned
+# - A479 [violated] A tensor passed to an async isend is not written until its work completes.
+# - A482 [held] Synchronous send completes before the next segment writes the sent storage.
+# - A492 [violated] The moved value on dst equals what the consumer would read in eager at
+#   consumption time
+# - A573 [violated] A recv with a too-large static buffer fails loudly
 def move(tensor: Optional[torch.Tensor], shape: Tuple[Optional[int], ...], dtype: torch.dtype,
          src: int, dst: int, async_op=False):
     """
@@ -188,6 +201,10 @@ def all_reduce(tensor: torch.Tensor,
     return tensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A17 [held] Collectives concatenate / scatter in the order of the ranks list, not the backend
+#   group order.
+# - A497 [violated] The local input of an async all_gather is not modified between issue and wait
 def all_gather(tensor: torch.Tensor, dim: int,
                ranks: Tuple[int], async_op=False) -> torch.Tensor:
     """Allgather"""
@@ -218,6 +235,9 @@ def all_gather(tensor: torch.Tensor, dim: int,
     return otensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A17 [held] Collectives concatenate / scatter in the order of the ranks list, not the backend
+#   group order.
 def reduce_scatter(tensor: torch.Tensor, dim: int,
                    ranks: Tuple[int], async_op=False) -> torch.Tensor:
     """ReduceScatter"""
@@ -241,6 +261,9 @@ def reduce_scatter(tensor: torch.Tensor, dim: int,
     return otensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A17 [held] Collectives concatenate / scatter in the order of the ranks list, not the backend
+#   group order.
 def all_to_all(tensor: torch.Tensor, idim: int, odim: int,
                ranks: Tuple[int, ...], async_op=False, *, dsts: Optional[Tuple[int, ...]] = None) -> torch.Tensor:
     """
@@ -334,6 +357,10 @@ def all_to_all_single(tensor: torch.Tensor, idim: int, odim: int,
     return otensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A127 [violated] An in-place write through a partitioned op on a replicated attribute reaches
+#   every replica of the attribute
+# - A366 [held] chunk returns a view of its input (an in-place write on it reaches the source)
 def chunk(itensor: torch.Tensor, dim: int, ranks: Tuple[int], async_op=False) -> torch.Tensor:
     """
     split dimension in n chunks and take idx-th chunk
@@ -419,6 +446,9 @@ def rvscatter(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: to
     return tensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A578 [held] All rdgather source shards have identical runtime shapes (shape synced from srcs[0]
+#   only)
 def rdgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
              dim: int, srcs: Tuple[int], dst: int, async_op=False):
     """
@@ -470,6 +500,10 @@ def rdgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: tor
     return otensor
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A47 [violated] A reduce-based adapter leaves its input tensor unchanged on non-destination
+#   ranks.
+# - A107 [violated] An adapter must not modify its input tensor on any rank.
 def rvgather(itensor: torch.Tensor, shape: Tuple[Optional[int], ...], dtype: torch.dtype,
              srcs: Tuple[int], dst: int, async_op=False, *, ranks=None):
     """

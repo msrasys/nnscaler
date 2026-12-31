@@ -213,6 +213,11 @@ class IRCell:
         """
         return tuple(self._inputs)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A219 [violated] Every pass that treats a tensor as consumed by a node uses the same view
+    #   (iobjs, which includes kwargs).
+    # - A490 [held] IRObjects inside IRExpr kwargs count as op inputs for adapter generation
+    #   (cross-stage move)
     @lru_cache(maxsize=None)
     def iobjs(self) -> Tuple[IRObject]:
         """

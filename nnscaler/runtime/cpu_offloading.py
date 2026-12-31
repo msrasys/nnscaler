@@ -52,6 +52,9 @@ class _OffloadBatch:
             if previous is not None:
                 previous.prefetch(prefetch_level=prefetch_level - 1)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A330 [held] prefetch_tensors only looks up handles in the unpacking context's own batch, so
+    #   F(m+1) appending to a new batch cannot affect what W(m) unpacks.
     def prefetch_tensors(self, handle: '_OffloadedStorage', count: int) -> None:
         handle_idx = self.handles.index(handle)
         handles = self.handles[:handle_idx]
@@ -68,6 +71,9 @@ class _OffloadBatch:
             handles = batch.handles
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A406 [held] release_storage's .data swap does not change the shared version counter, so the
+#   offload version check does not fire on released outputs
 class _VersionCounter:
     """Track a saved tensor's version counter without keeping its storage alive.
 
@@ -115,6 +121,9 @@ class _ModuleTensorRef:
         )
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A57 [held] A storage saved through several views gets one snapshot, and the views unpack with
+#   the original shape, stride and offset
 class _OffloadedStorage:
     def __init__(
         self,
@@ -156,6 +165,8 @@ class _OffloadedStorage:
                 self.device_tensor = self.host_tensor.to(self.device, non_blocking=True)
                 self.h2d_event = stream.record_event()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A329 [held] Unpacking an _OffloadedTensor twice (I then W) returns the same snapshot data.
     def unpack(self) -> torch.Tensor:
         self.version.check()
         self.prefetch()
@@ -275,6 +286,8 @@ class CPUOffloadContext:
             self.batch.done()
         return result
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A56 [held] Offload is active only for CUDA tensors (CPU mode is a no-op)
     def _pack(self, tensor: torch.Tensor) -> Any:
         if tensor.device.type != 'cuda':
             return tensor

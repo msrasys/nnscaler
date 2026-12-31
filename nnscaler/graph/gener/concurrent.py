@@ -42,6 +42,11 @@ def _temp_disable_reduce_scatter_adapter():
 
 class ConcurrentGener:
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A171 [violated] The inshard condition makes sure each device holds exactly one producer
+    #   tensor.
+    # - A575 [violated] Tensors passed to the RVD path finders hold at most one producer and one
+    #   consumer sub-tensor per device.
     @staticmethod
     def gen(fptensors: List[IRSubTensor], fctensors: List[IRSubTensor],
             bptensors: List[IRSubTensor], bctensors: List[IRSubTensor],
@@ -106,6 +111,12 @@ class ConcurrentGener:
 
         return fadapter
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A16 [violated] prim.is_valid() rejects primitives whose group size does not match the layout
+    #   change.
+    # - A70 [violated] prim.is_valid() rejects the 1-rank prims produced by bogus edges
+    # - A215 [violated] Generated prim chains are shape-consistent (the real tensor shape equals the
+    #   labelled subtensor shape)
     @staticmethod
     def _path(
         path_fn: Callable,
@@ -145,6 +156,9 @@ class ConcurrentGener:
     ) -> List[IRAdapterPrim]:
         return ConcurrentGener._path(InterPathFinder.path, ilayout, olayout, cost_fn)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A440 [held] When fw and bw groups differ for gather/scatter pairs, RVD does not produce
+    #   single paired prims.
     @staticmethod
     def gen_intra_rvd(fptensors: List[IRSubTensor], fctensors: List[IRSubTensor],
                       bptensors: List[IRSubTensor], bctensors: List[IRSubTensor],
@@ -232,6 +246,8 @@ class ConcurrentGener:
             IRAdapter.make_pair(fadapter, badapter)
         return fadapter
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A134 [violated] gen_general can rebuild a full value from k value partials for any k
     @staticmethod
     def gen_general(fptensors: List[IRSubTensor], fctensors: List[IRSubTensor],
                     bptensors: List[IRSubTensor], bctensors: List[IRSubTensor]) -> IRAdapter:
@@ -322,6 +338,11 @@ class ConcurrentGener:
             ret = True
         return ret, prims
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A169 [violated] The pairwise merge loop can reduce any complete set of value partials V(n)
+    #   to the full value.
+    # - A170 [held] When the merge loop stops with out == ctensor, every needed partial has been
+    #   summed exactly once (no partial dropped or double-counted).
     @staticmethod
     def gen_subtensor(ctensor: IRSubTensor, ptensors: List[IRSubTensor], workload: Dict[int, int]) -> List[IRAdapterPrim]:
         """

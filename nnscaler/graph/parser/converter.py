@@ -29,6 +29,9 @@ from torch.autograd.graph import saved_tensors_hooks
 _logger = logging.getLogger(__name__)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A296 [violated] A registered op that passes the 'resolves to its registered runtime function'
+#   check is traced as a call_function of that runtime function
 def _customized_leaf_functions() -> Dict[Any, LeafWrapInfo]:
     leaf_functions = {}
     for signature, runtime_fn in CustomizedOps.kOpRuntime.items():
@@ -71,6 +74,30 @@ class no_save_tensor_hook(saved_tensors_hooks):
         super().__init__(pack, unpack)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A35 [violated] After an in-place op, every later reader of any tensor that aliases the written
+#   storage reads the in-place op's output
+# - A80 [violated] Every later reader of the written storage is rewired to the in-place op's output
+# - A90 [violated] A later read of a buffer after an in-place update of that buffer depends (in the
+#   IR) on the update's output
+# - A194 [violated] Redirecting later uses of an operator.i* operand to the op output is only valid
+#   when the operand is mutable (tensor/list); for int/float/tuple the alias keeps the old value
+# - A196 [violated] After an in-place write through a view, later readers of the base tensor see the
+#   write
+# - A211 [violated] Views created before an in-place write on their base observe the write
+# - A217 [violated] The rewrite runs for every in-place method whose first argument is a tensor.
+# - A224 [violated] After the rewrite, every later read of the written storage uses the in-place
+#   op's output.
+# - A242 [violated] After x = base[...]; x.op_(), every later reader of base depends on the in-place
+#   node in the IR
+# - A365 [violated] Every later reader of a tensor written in place depends on the in-place op's
+#   output
+# - A476 [held] After an in-place op on a lookup result, later uses of the same Python variable read
+#   the in-place op's output, not the lookup
+# - A491 [violated] After an in-place write, every later reader of any alias of the written storage
+#   reads the written value
+# - A503 [violated] Every read of a buffer after an in-place Tensor-method update of that buffer
+#   depends, in the IR, on the update's SSA output
 def _rewrite_inplace_ops(traced_model: torch.fx.GraphModule):
     """Rewrite inplace ops to use its outputs so we can track them in IRGraph
 

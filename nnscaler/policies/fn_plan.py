@@ -424,6 +424,9 @@ def _pp_get_aux_outputs(
     return expanded, aux_param_uses
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A396 [held] After the fn pipeline pass, no graph output other than the loss requires grad, and
+#   every loss-dependent use stays differentiable
 def _pp_detach_aux_outputs(
     graph: IRGraph, op_plans: dict[IRFwOperation, OpPlan]
 ) -> tuple[dict[IRFullTensor, IRFwOperation], list[IRFwOperation]]:
@@ -664,6 +667,11 @@ def _identity_segment_output(graph: IRGraph, tensor: IRSubTensor, segment: IRSeg
 _SINKABLE_INDEX_SIGNATURES = ('_operator.getitem', 'builtins.dict.get')
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A54 [held] getitem copies inserted at stage_starts[stage] come before every consumer in that
+#   stage and keep each stage contiguous
+# - A474 [violated] A getitem/dict.get on a dataloader output gives the same value in any stage it
+#   is recomputed in (the lookup is pure, and the batch is never written before it)
 def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) -> None:
     """
     Duplicate cheap dataloader-derived indexing ops (e.g. ``data['loss']``) into
@@ -726,6 +734,8 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
     def _is_index_op(node) -> bool:
         return isinstance(node, IRPyFunc) and node.signature in _SINKABLE_INDEX_SIGNATURES
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A475 [held] A lookup with a pre_hook/post_hook is never cloned
     def _is_sinkable(node) -> bool:
         """A node is sinkable if it is a non-grad index/attr op whose tensor/object
         inputs are all either dataloader outputs or outputs of other sinkable ops."""
@@ -889,6 +899,38 @@ def _duplicate_dataloader_index_ops_per_stage(graph: IRGraph, op_plans: dict) ->
         op_plans.pop(node, None)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A51 [held] In a pass-through stage, a staging identity's input is consumed only by that
+#   identity, so overwriting tensor_splits[input][stage] with {'rn'} loses no consumer layout
+# - A52 [held] A parameter shared by two stages with one partitioned layout (no replicated use)
+#   needs no multiref; gen_weight synchronises the shards across stages
+# - A84 [violated] With default options fn never leaves a param shared across non-colocated stages
+#   (multiref inserted)
+# - A87 [violated] A buffer modified in place in an earlier pipeline stage is seen with its updated
+#   value by later stages that read it.
+# - A89 [violated] Per-stage replicas of a shared param stay identical because only the grad reducer
+#   + optimizer update them
+# - A91 [violated] A buffer mutated in one pipeline stage is either owned by one stage or
+#   synchronised to every stage that reads it
+# - A120 [held] Nodes that fn inserts itself (staging identities, segment-output identities, aux
+#   detaches, dataloader index copies) lie at a stage boundary or inherit the recompute_id of the op
+#   at their position, so groups stay contiguous
+# - A124 [held] With pipeline_multiref_replicated_params=None, params shared by stages on different
+#   pp ranks are multiref'd, so no reducer spans ranks that run different stages.
+# - A248 [violated] Every in-place write to a parameter is executed on the device/stage that owns
+#   the parameter
+# - A258 [violated] Keeping a colocated shared parameter local (no multiref) gives the same values
+#   as the multiref path for any model nnScaler accepts
+# - A259 [held] In the colocated path an in-place write to the shared parameter reaches the
+#   attribute that the other stage reads
+# - A271 [held] A buffer shared by colocated stages is a single local attribute (not a moved copy)
+#   in the generated code.
+# - A415 [held] A buffer with different splits among its consumers is multiref'd, so it has a single
+#   attribute
+# - A494 [held] Pipeline stage ids in OpPlans are non-decreasing in op order (a later stage never
+#   writes something an earlier stage reads afterwards)
+# - A510 [held] A buffer consumed with different partitions (replicated update, split reader) gets a
+#   multiref in fn, so both consumers see one live tensor
 def fn(
         graph: IRGraph, cfg: 'ComputeConfig',
         policy: Union[

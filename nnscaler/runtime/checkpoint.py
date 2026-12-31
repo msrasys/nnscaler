@@ -113,6 +113,11 @@ _MIN_SLICE_RUN = 512
 _GATHER_BLOCK_NUMEL = 1 << 22
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A24 [held] Flat ZeRO-3 target chunks are assembled correctly from TP boxes partitioned
+#   differently
+# - A565 [inconclusive] Overlapping shards of one tensor agree. Later shards overwrite earlier ones
+#   without a check (merge_model_state_dicts checks only shards with identical slicers).
 def _gather_region(
     target: Tuple[slice, ...], shards: List[_Shard], flat: Optional[Tuple[int, int]] = None,
 ) -> torch.Tensor:
@@ -307,6 +312,8 @@ class _ModuleStateReader:
             partial(self._read_model_region, name),
             self.model_states[entry.rank][entry.local_name].dtype, self.entries[name][0].meta.shape)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A23 [violated] Every original tensor in the checkpoint has at least one non-skipped shard
     def _read_model_region(self, name: str, target: Tuple[slice, ...], flat: Optional[Tuple[int, int]] = None) -> torch.Tensor:
         shards: Dict[Tuple, _Shard] = {}  # deduplicate replicas by (slicers, flat range)
         for entry in self.entries[name]:
@@ -329,6 +336,13 @@ class _ModuleStateReader:
                 f"{[sorted(state)[:6] for state in self.model_states]}")
         return _gather_region(target, list(shards.values()), flat)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A22 [violated] Every trained parameter in a ZeRO bucket gets at least one optimizer source,
+    #   so its state reaches the target
+    # - A178 [violated] The opt_idx of a bucket in extra_states[rank] names the same bucket in
+    #   optimizer_states[r] for every r in opt_idx2ranks[opt_idx]
+    # - A589 [violated] For a bucketed parameter, model_idx2opt_idx gives the same opt_idx on every
+    #   rank of opt_idx2ranks[opt_idx][0].
     def _optimizer_sources(self, name: str) -> List[_OptimizerSource]:
         """Optimizer states holding parts of `name`, one per distinct shard."""
         if self.optimizer_states is None:
@@ -423,6 +437,14 @@ def _track_id(slicers: Tuple[slice, ...]) -> Tuple[Tuple[Any, Any, Any], ...]:
     return tuple((s.start, s.step, s.stop) for s in slicers)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A368 [held] For a mixed module, the target model and optimizer state after
+#   load_from_rank_state_dicts equals the state after merge_state_dicts + load_merged_state_dict,
+#   for every ZeRO 0/1 source/target pair and both per-rank and deduped checkpoints.
+# - A601 [violated] States constructed for a target ParallelModule are only placed in [loc.offset,
+#   loc.offset + loc.count).
+# - A602 [violated] Non-parallel optimizer states are matched to target parameters by identity
+#   (name), as the ZeRO-1 NonParallelModule branch does.
 @torch.no_grad()
 def load_from_rank_state_dicts(
     module: torch.nn.Module,
@@ -598,6 +620,8 @@ def load_from_rank_state_dicts(
     optimizer.load_state_dict(opt_metadata)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A180 [held] Sharded / dedup loads reject any change of the ZeRO layout
 def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'module') -> Dict[str, str]:
     """
     Check that a parallel module saved with extra state `old` can be loaded into the module with
@@ -674,6 +698,9 @@ def align_extra_states(old: ExtraState, current: ExtraState, label: str = 'modul
     return name_map
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A603 [violated] A per-rank optimizer state dict whose trainable-parameter set differs from the
+#   target optimizer's is rejected.
 def _check_optimizer_layout(optimizer: torch.optim.Optimizer, optimizer_state_dict: Dict[str, Any]) -> None:
     """
     Raise ValueError unless the per-rank optimizer state dict fits the optimizer built by

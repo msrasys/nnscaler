@@ -96,6 +96,10 @@ def construct_reverse_graph(roots: list[Node]) -> dict[Node, list[Node]]:
     return reverse_edges_dict
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A44 [held] Every path from a stage parameter to a stage output either crosses a node of the
+#   input closure (an intermediate) or ends at an output outside the input closure (a direct group).
+#   So the W pass reaches every parameter contribution exactly once.
 def get_param_groups(
     inputs: list[Node], params: list[Node], reverse_edges_dict
 ) -> list[dict[str, Any]]:
@@ -184,6 +188,13 @@ def _autograd_grad_for_inputs(
     return tuple(result)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A145 [held] Nodes of a direct (input-independent) stage output are disjoint from inputs_closure,
+#   so a direct param group never counts a closure intermediate twice.
+# - A304 [held] On fixall the outputs are detached in place only when no weight backward is pending
+#   (param_groups empty)
+# - A554 [held] In fixall, an object detached in place is never needed with its graph later: detach_
+#   runs only when param_groups is empty, and a Parameter output always creates a direct param group
 def stage_backward_input(
     stage_outputs_or_loss: list[torch.Tensor],
     output_grads: list[torch.Tensor] | None,
@@ -290,6 +301,14 @@ def stage_backward_input(
             handle.remove()
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A45 [held] When the W pass enters at several intermediates, the clamp pre-hooks stop a gradient
+#   from being counted twice, while direct (unclamped) nodes still sum their seed with the gradient
+#   from upstream intermediates.
+# - A263 [held] A CopySlices node (in-place view write with a parameter factor) as an FBW
+#   intermediate gives the same dW as a full backward
+# - A432 [held] W does not write in place into any tensor that I returned (the input grads sent by
+#   hoisted adapters)
 def stage_backward_weight(
     weights: Iterator[Parameter], param_groups: list[dict[str, Any]], retain_graph=False
 ) -> tuple[torch.Tensor | None, ...]:

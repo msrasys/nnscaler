@@ -359,6 +359,17 @@ class IRSegment(IRCell):
         """
         return tuple(self._ctensors.get(ftensor, ()))
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A187 [violated] If a forward op passes a grad-requiring tensor through at runtime, the IR
+    #   gives it a gradient (consumer/producer) so that the adapters around it are differentiable
+    # - A203 [violated] A tensor that requires grad and is consumed by an IRPyFunc which PyTorch
+    #   differentiates gets a gradient in the IR.
+    # - A207 [violated] Every node whose output tensor needs grad at runtime is differentiable in
+    #   the IR (not an IRPyFunc)
+    # - A225 [held] Tensors produced or consumed by IRPyFunc get no gradient in the IR, even when
+    #   the real op is differentiable.
+    # - A454 [violated] A tensor that requires grad and is consumed downstream gets a gradient in
+    #   the IR even when an IRPyFunc produces it
     def infer_grad(self, ftensor: IRFullTensor) -> None:
         """
         Set gradient on sub-tensors of a fulltensor
@@ -763,6 +774,13 @@ class IRSegment(IRCell):
 
     # ===================== Advance Graph manipulations ==================
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A25 [held] A multiref alias consumed by an op without a backward (mirror None) gets grad
+    #   None and requires_grad False, so no consumer expects a gradient that is never produced.
+    # - A161 [violated] Every consumer registered for a tensor has that tensor in consumer.inputs().
+    # - A317 [violated] Every consumer returned for a tensor holds it in inputs()
+    # - A373 [held] A multiref with in_output keeps the old name for the graph output and gives it
+    #   grad (0,1), separate from the consumer alias
     def multiref(self, ftensor: IRFullTensor, comment: Optional[str] = None, *deprecated_args) -> IRFwOperation:
         """
         Multiref accepts a full tensor that used in multiple places (consumed by a node,
@@ -1153,6 +1171,9 @@ class IRSegment(IRCell):
                             continue
         return outputs
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A43 [held] A tensor produced in a recompute group and consumed outside it (or a segment
+    #   output) is a region output and is returned from recompute().
     def create_segment(self, nodes: List[IRCell], attr_as_inputs: bool = False) -> IRCell:
         """Create a segment (sub-graph) with part of the nodes.
 
@@ -1357,6 +1378,9 @@ class IRSegmentExpander:
     def segment(self):
         return self._segment
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A522 [violated] All ctensors of a narrowed stage input on one device are interchangeable
+    #   (same indmap AND same grad presence), so cts[0] may represent them
     def _try_narrow_segment_ctensors(self, ftensor: IRFullTensor) -> Optional[Dict[int, IRSubTensor]]:
         """Check if a segment's consumption of a full tensor can be narrowed to per-device partitions.
 
@@ -1443,6 +1467,11 @@ class IRSegmentExpander:
 
         return dev_unique
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A545 [held] On each device, all producers of a narrowed stage output share (indmap, valmap)
+    #   and therefore grad presence (pts[0].grad is representative)
+    # - A576 [held] Segment output narrowing refuses devices that hold more than one distinct
+    #   partition.
     def _try_narrow_segment_ptensors(self, ftensor: IRFullTensor) -> Optional[Dict[int,IRSubTensor]]:
         """Check if a segment's production of a full tensor can be narrowed to per-device partitions.
 
@@ -1513,6 +1542,8 @@ class IRSegmentExpander:
 
         return dev_unique
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A524 [violated] Backward per-device IO is co-indexed with seg_bw.inputs()/outputs()
     def get_per_device_inout(self):
         """
         Call this function after the graph is partitioned
@@ -1560,6 +1591,9 @@ class IRSegmentExpander:
 
         return self._per_device_input, self._per_device_output
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A546 [violated] Every device of a segment consumes/produces a partition of each narrowed IO
+    #   tensor
     def _fw_get_per_device_inout(self):
         assert self._segment.isfw(), "Only support forward segment"
 

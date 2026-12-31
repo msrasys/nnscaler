@@ -85,6 +85,8 @@ class DimSplitEinops(GenericDistAlgo):
         reduce = eshapes[idx].dims[dim].reduces[hidx]
         return adim, reduce
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A130 [violated] satisfy and infer select the same TransformRule for a given (idx, dim)
     def satisfy(self, idx: int, dim: Union[int, str], num: int) -> bool:
         """
         Check whether the condition satisfies.
@@ -131,6 +133,11 @@ class DimSplitEinops(GenericDistAlgo):
                     return True
             return False
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A111 [violated] An input annotated with the wildcard ': /' is never grad-reduced, whatever
+    #   rule partitions the op.
+    # - A246 [held] A dynamic IRObject hidden-dim kwarg is emitted as a runtime exact_div of the
+    #   runtime value, not the traced value
     def instantiate(self, idx: int, dim: Union[int, str], num: int) -> Optional[List[IRDimops]]:
 
         node: IRDimops = self.node
@@ -199,6 +206,10 @@ class DimSplitEinops(GenericDistAlgo):
             IRGraph.copy_node_meta_info(node, sub_node)
         return sub_nodes
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A130 [violated] satisfy and infer select the same TransformRule for a given (idx, dim)
+    # - A245 [violated] The modifier only rewrites kwargs that give the length of a hidden or
+    #   output-only identifier
     def infer(self, idx: int, dim: Union[int, str], num: int) -> Optional[TransformRule]:
         """
         Given the partition choice on `dim` dimension of the idx-th input/output tensor,
@@ -263,6 +274,13 @@ class DimSplitEinops(GenericDistAlgo):
                     )
                 otransform.append(DimopSplit.D(dims))
         # modifier
+        # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+        # - A12 [held] When a split identifier has the same name as a kwarg, that kwarg is divided
+        #   by num.
+        # - A95 [violated] modify() only divides kwargs that are integer lengths of the split
+        #   identifier
+        # - A487 [held] Each sub-node's identifier kwarg is runtime exact_div(original, num), and
+        #   nested partitions compose
         def modify(kwargs: Dict, idx: int, dim: int, num: int, pos: int):
             updated_kwargs = dict(**kwargs)
             if adim in updated_kwargs:

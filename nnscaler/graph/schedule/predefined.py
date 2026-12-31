@@ -14,6 +14,11 @@ from nnscaler.graph.segment import IRSegment
 
 class PredefinedSched:
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A279 [violated] On every stage, the backward weight W(m) runs before the forward F(m+1).
+    # - A305 [held] For each segment, I order equals F order and W order equals I order, for nmicros
+    #   2/3/4/6 and 2-3 local stages per group
+    # - A422 [held] zero_bubble rejects m % n != 0 and placements that are not round-robin
     @staticmethod
     def sched_zero_bubble(graph: IRGraph, num_microbatches: int, num_stages: int) -> SchedulePlan:
         """ZB1P scheduling with separate input- and weight-backward actions.
@@ -172,6 +177,11 @@ class PredefinedSched:
         schedule.finish()
         return schedule
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A272 [violated] Forward-time state mutations of a microbatch are not visible to an earlier
+    #   microbatch's backward (the schedule must not reorder F(k+1) before B(k) with respect to
+    #   module state).
+    # - A280 [held] The last stage runs F(m) B(m) F(m+1).
     @staticmethod
     def sched_1f1b(graph: IRGraph, num_microbatches: int, num_stages: int) -> SchedulePlan:
         """
@@ -212,6 +222,11 @@ class PredefinedSched:
         sched.finish()
         return sched
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A66 [violated] A schedule that the policy accepts runs every backward adapter that a
+    #   backward segment's inputs depend on.
+    # - A420 [held] A plan accepted with m = n*k always follows the i mod n placement
+    # - A502 [held] Two segments of different stages never share a step on the same device group
     @staticmethod
     def sched_1f1b_interleaved(graph: IRGraph, num_microbatches: int, num_stages: int) -> SchedulePlan:
         """

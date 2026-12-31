@@ -488,6 +488,10 @@ class IntervalInfo:
     buffer_mem: int
     activation_mem: int
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A100 [inconclusive] Intervals grouped as isomorphic contain the same op sequence
+    # - A505 [violated] Equivalent intervals contain the same operators (TODO in code); only length,
+    #   fw_span and memory are compared.
     def equivalent(self, other):
         if self.end - self.start != other.end - other.start:
             return False

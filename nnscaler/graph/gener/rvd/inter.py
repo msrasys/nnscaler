@@ -125,6 +125,11 @@ class InterTransition:
         rvd[1] = rvd[1] // chunks
         return rvd, RVGatherPrim
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A18 [held] Inter edges require exact multiples/divisors for every changed factor.
+    # - A64 [held] When the producer and consumer group sizes do not divide (2 vs 3), there is no
+    #   inter-RVD edge and gen_general builds a correct point-to-point adapter.
+    # - A214 [held] The inter hop itself only accepts exact multiples or divisors
     @staticmethod
     def transitionable(src_rvd: TRVD, dst_rvd: TRVD) -> Optional[Callable]:
         """
@@ -405,6 +410,9 @@ class InterPathFinder:
         )
         return inter_rvds
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A213 [violated] Every intra hop on either side of an inter path changes R/V/D factors by the
+    #   same integer ratio
     @staticmethod
     def init_graph(ftensor: IRFullTensor, src_ndevs: int, dst_ndevs: int, cost_fn: Callable) -> Tuple[List[TRVD], np.ndarray]:
         """
@@ -486,6 +494,9 @@ class InterPathFinder:
 
         return prvds, crvds
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A109 [held] RVGatherPrim/RVScatterPrim are only selected when async_comm disables the 24x
+    #   inter-hop factor.
     @staticmethod
     def estimate_cost(ftensor: IRFullTensor, rvd_paths: Tuple[InterRVD],
                       cost_fn: Optional[Callable] = None) -> float:

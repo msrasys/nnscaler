@@ -66,6 +66,11 @@ def is_tensor_in_output(t: IRFullTensor, graph: IRSegment) -> bool:
     return False
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A92 [violated] A multiref'd buffer alias sent to a later stage never receives in-place writes
+#   there (writes would be lost)
+# - A480 [violated] Stage outputs produced by auto_multiref on a buffer are fresh tensors, not
+#   module state.
 def auto_multiref(graph: IRGraph):
     for ftensor in graph.full_tensors():
         if ftensor.is_grad(): continue
@@ -88,6 +93,8 @@ def pas_dp(graph: IRGraph, cfg: 'ComputeConfig'):
     return graph
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A168 [held] tp never partitions a dynamic dim (seq or batch) of created or derived tensors
 def pas_tp(graph: IRGraph, cfg: 'ComputeConfig'):
     """
     random tensor parallelism inside a scale unit, and dp across scale units
@@ -168,6 +175,15 @@ def pas_data(graph: IRGraph, env_resource: 'ComputeConfig'):
     return graph
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A235 [violated] Every in-place write on a buffer is executed on the device(s) that own the
+#   buffer
+# - A397 [held] Pipeline outputs that do not require grad are returned per microbatch on every rank
+#   with the eager value
+# - A466 [violated] Every stage's view of a dataloader output equals the single-device value at the
+#   point it is read (in-place writes in earlier stages are visible)
+# - A498 [held] A tensor from stage s to stage s+2 is routed through stage s+1 (identity), never
+#   directly between colocated stages
 def pas_hybrid(graph: IRGraph, cfg: 'ComputeConfig'):
     """
     pipeline and tensor parallelism inside a scale unit, and dp across scale units

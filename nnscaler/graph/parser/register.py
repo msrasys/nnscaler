@@ -340,6 +340,9 @@ OutputShapeSpec = Optional[Union[DimSpec, Tuple[DimSpec, ...], List[DimSpec]]]
 ShapeFn = Callable[..., Optional[Union[OutputShapeSpec, Tuple[OutputShapeSpec, ...], List[OutputShapeSpec]]]]
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A435 [held] A SymDim derived from a mark_dynamic batch keeps the output dim dynamic so later
+#   x.size() reads are emitted at runtime
 def apply_shape_fn(shape_fn: ShapeFn, ir_node: IRDimops) -> None:
     """Run a custom op's `shape_fn` and attach resulting `ValueTrack`s / `sym_expr`s to `ir_node.outputs()`."""
     wrapped_inputs = [_wrap_shape_fn_arg(x) for x in ir_node.inputs()]
@@ -511,6 +514,8 @@ class CustomizedOps:
             CustomizedOps.kOpShapeFn[signature] = shape_fn
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A298 [violated] register_op rejects functions not defined at module level, as the docs require
 def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
                 code_impl_pattern: str = 'import',
                 *,
@@ -707,6 +712,20 @@ def register_op(annotation: Union[str, Callable], name: Optional[str] = None,
         if not (isinstance(annotation, str) or callable(annotation)):
             raise TypeError(f"annotation should be either str or callable, got {type(annotation)}")
 
+        # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+        # - A96 [violated] Any user kwarg name of a registered op is stored as an op kwarg
+        # - A230 [held] An annotated tensor passed by keyword ends up in IRDimops.inputs, not in
+        #   kwargs
+        # - A252 [violated] Every tensor argument of a registered op call ends up in node.inputs()
+        #   (never in node.kwargs).
+        # - A253 [violated] An input filled from kwargs can be passed positionally to the runtime
+        #   function.
+        # - A267 [violated] Every positional arg beyond the annotated inputs is re-emitted with the
+        #   same value and the same binding (keyword emission equals positional binding).
+        # - A268 [violated] arg_names for an autograd.Function.apply equals forward's parameters
+        #   without ctx.
+        # - A270 [held] Annotating every non-tensor positional with '?' avoids the kwarg conversion
+        #   and computes correctly.
         def udfop(*args, signature=None, **kwargs):
             anno = annotation if isinstance(annotation, str) else annotation(*args, **kwargs)
             if not isinstance(anno, str):

@@ -115,6 +115,8 @@ def microbatches(samples: List[Any], cycle: bool = False) -> MicroBatchDataLoade
     return MicroBatchDataLoader(samples, cycle=cycle)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A381 [held] keep_order=True returns exactly g contiguous groups whose max sum is minimal
 def split_array_min_max(nums: list[int], g: int, *, keep_order: bool = True) -> tuple[list[list[int]], list[list[int]]]:
     """
     Split the array nums into g continuous subarrays such that the maximum sum

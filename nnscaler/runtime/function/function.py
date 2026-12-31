@@ -94,6 +94,9 @@ def in_recompute_replay() -> bool:
     return getattr(_RECOMPUTE_REPLAY, 'active', False)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A314 [held] OpPlan hooks inside a recompute region run exactly once per forward, also under
+#   zero_bubble's W-time replay.
 def call_hook(hook: Callable, *args) -> None:
     """
     Call an `OpPlan` or segment pre/post hook under `torch.no_grad()`,
@@ -111,6 +114,18 @@ def call_hook(hook: Callable, *args) -> None:
             hook(*args)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A114 [violated] Side effects of a recompute group (in-place buffer writes) run once per forward
+#   pass.
+# - A135 [held] Under split backward each autograd graph task (B, and each W autograd.grad call)
+#   that unpacks a region's saved tensor replays the whole region including its collectives; ranks
+#   of a TP group replay at the same schedule points.
+# - A312 [violated] A recompute region is replayed at most once per microbatch backward (B and W
+#   share the recomputed activations).
+# - A363 [violated] The backward replay of a recompute region sees the same parameter values as the
+#   original forward
+# - A525 [violated] Only hooks (call_hook) are suppressed during replay; model ops with side effects
+#   (in-place buffer or param writes) inside the group run again in backward.
 def checkpoint(fn: Callable, *args):
     """
     Activation checkpoint of a recompute region, marking its replay for `call_hook`.
@@ -178,6 +193,15 @@ def fold_constant(a: Any) -> Any:
     return a
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A36 [held] multiref with clone_level 0 returns the same tensor object for every alias, so
+#   aliasing survives when no adapter sits between
+# - A93 [held] multiref with clone_level=0 returns aliases, so an in-place update by one consumer is
+#   visible to the alias sent after the segment
+# - A249 [held] multiref aliases (clone_level 0) are the same tensor object, so in-place writes
+#   through one alias are seen by the others on the same device
+# - A493 [held] multiref with clone_level 0 (the default outside ZeRO-3 params) returns the same
+#   object, so single-rank aliasing is preserved
 def multiref(tensor: torch.Tensor, times: int, *, clone_level: int = 0) -> Union[torch.Tensor, Tuple[torch.Tensor]]:
     """
     identity forward. Create multiple same tensor.
@@ -264,6 +288,11 @@ def conv3d(input: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tenso
     return TorchF.conv3d(input, weight, bias, stride=stride, dilation=dilation, groups=groups)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A11 [violated] padding_idx semantics match torch.nn.functional.embedding for every legal
+#   padding_idx.
+# - A587 [violated] Index-valued keywords are normalized like PyTorch does (negative padding_idx ->
+#   num_embeddings + padding_idx).
 def embedding(input: torch.Tensor, weight: torch.Tensor, padding_idx: Optional[int], start: int, stop: int):
     """
     add start/stop to make vocab dim partitionable.
@@ -328,6 +357,9 @@ def layer_norm(input: torch.Tensor,
 
 # 'torch.select_scatter' isn't supported by Torch2ONNX yet.
 # Implement it with 'torch.masked_scatter' which is supported with ONNX opset=11.
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A142 [held] The masked_scatter emulation equals torch.select_scatter for negative index and dim
+#   > 0
 def select_scatter(input:torch.Tensor, src:torch.Tensor, dim:int, index:int):
     # e.g. [..., 1, -1, 1, ...]
     shape = [1] * input.ndim
@@ -455,6 +487,8 @@ def nndropout(input: torch.Tensor, p=0.5, inplace=False):
     return torch.nn.Dropout(p, inplace)(input)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A244 [held] x[idx] = v keeps SSA semantics under partitioning
 def setitem(__a, *__bc):
     """
     If __bc has more than 2 elements, that means idxs are flatten becasue idxs contains tensor.

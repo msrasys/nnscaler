@@ -193,6 +193,10 @@ class ValueTracker:
         for node in nodes:
             self._track_node(node)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A443 [held] No batch-derived output dim of the common shape ops is marked constant
+    # - A579 [held] Every output dim whose runtime length follows a mark_dynamic dim is tracked
+    #   non-constant (except case-3 IRPyFunc kwargs, already reported)
     def _track_node(self, node: IRFwOperation):
         # collect all involved value ids from node
         node_value_ids = set()
@@ -525,6 +529,8 @@ class ValueTracker:
             self._add_track_value(dt)
         return [self._vtm[dt.value_id] for dt in tracks]
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A552 [held] Output dim tracks of unregistered ops depend on kwargs too (iobjs)
     def _collect_input_tracks(self, node: IRFwOperation) -> list[ValueTrack]:
         """Tracks of the inputs (including kwargs) that output shapes can depend on (see `_shape_source_tracks`)."""
         return [dt for obj in node.iobjs() for dt in self._source_tracks(obj)]

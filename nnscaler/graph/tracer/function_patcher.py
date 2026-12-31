@@ -42,6 +42,9 @@ class _PatchedFnSetAttrReusable(_PatchedFnReusable):
         setattr(self.frame_dict, self.fn_name, self.orig_fn)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A269 [violated] After tracing, torch.autograd.Function.apply is restored to the original Python
+#   classmethod.
 class _PatchedFnSetAttrDelReusable(_PatchedFnReusable):
     def patch(self):
         setattr(self.frame_dict, self.fn_name, self.new_fn)
@@ -148,6 +151,12 @@ class FunctionPatcher(_Patcher):
         self._change_patch_mode_to(True)
         return self
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A290 [violated] After parallelize every patched namespace/class dict is identical (`is`,
+    #   same key set) to before
+    # - A291 [held] A trace that raises reverts all patches
+    # - A297 [violated] After tracing, every patched class attribute is restored to its original
+    #   descriptor
     def __exit__(self, exc_type, exc_val, exc_tb):
         """
         Undo all the changes made via self.patch() and self.patch_method()

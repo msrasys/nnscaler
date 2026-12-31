@@ -580,6 +580,10 @@ class SchedulePlan(PlanBase):
         # step 3: generate topological sequence, append reducers
         self.topo_sort()
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A33 [inconclusive] finish() checks that every (segment, microbatch) appears exactly once.
+    # - A419 [violated] Every forward segment is scheduled for every microbatch (and its backward if
+    #   it has a mirror)
     def validate(self) -> bool:
         """
         Validate the plan to check if it satisfies data dependency

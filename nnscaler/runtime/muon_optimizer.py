@@ -126,6 +126,9 @@ class MuonMixin:
 
         return new_state_dict
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A31 [held] Muon momentum buffers flattened per ZeRO chunk merge (merge_state_dicts) and
+    #   reload (load_merged_state_dict) into a different ZeRO layout without loss
     def _unflatten_state(self, state, key, dtype=None):
         new_state_dict = {}
         for flat_idx, (fpi, param_indices) in self._flat_map.items():
@@ -150,6 +153,9 @@ class MuonMixin:
 
         return new_state_dict
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A31 [held] Muon momentum buffers flattened per ZeRO chunk merge (merge_state_dicts) and
+    #   reload (load_merged_state_dict) into a different ZeRO layout without loss
     def state_dict(self):
         """
         Override state_dict to get the flattened states

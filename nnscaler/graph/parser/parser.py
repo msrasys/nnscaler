@@ -274,6 +274,21 @@ class FxModuleParser:
         else:
             raise RuntimeError(f'unknown module: {prim_module.__class__.__module__}')
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A173 [held] IR output tensor dtype is taken from the traced value (frame), so IR dtype ==
+    #   PyTorch dtype; only emitted kwargs can make runtime dtype differ
+    # - A185 [violated] The value the frame holds for a container after an IRPyFunc call equals the
+    #   traced (concrete) value
+    # - A228 [held] An unmapped torch op with a tuple output (single IRFwOperation output holding a
+    #   tuple of IRFullTensors) gets correct gradients for the tensors inside the tuple
+    # - A308 [violated] IRTensors in the kwargs of an unknown op are op inputs, so codegen can
+    #   reference them.
+    # - A315 [violated] An IRPyFunc output is constant only if no input, positional or keyword, is a
+    #   non-constant IRObject
+    # - A485 [violated] Every tensor an op reads or writes, kwargs included, is an input of its IR
+    #   node, so it is registered and named correctly in codegen.
+    # - A571 [violated] A case-3 IRPyFunc output is non-constant whenever any input, positional or
+    #   keyword, is non-constant
     def _parse_prim_function_method(self, node: torch.fx.Node) -> List[IRFwOperation]:
         """
         Convert `call_function`/`call_method` op to IRFwOperation.
@@ -495,6 +510,14 @@ class FxModuleParser:
         else:
             return [ir_node]
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A126 [held] A frozen nn.Parameter is traced as a persistent buffer (not a param), so it is
+    #   never in the Reducer and never ZeRO-3 sharded
+    # - A299 [violated] Every get_attr tensor that requires grad is a leaf parameter of the original
+    #   module.
+    # - A417 [violated] An IR buffer is persistent iff the original module saves the tensor in its
+    #   state_dict
+    # - A613 [held] self.training-derived values are never folded under constant_folding=True
     def _parse_prim_get_attr_node(self, node: torch.fx.Node) -> List[IRFwOperation]:
         """
         There are two types of get_attr, one is `FxNodeKind.PrimGetAttr` which is dealt with in this function.
@@ -597,6 +620,14 @@ class FxModuleParser:
         module = module.replace('torch._ops', 'torch.ops')  # WAR for bug in how torch.ops assigns module
         return f'{module}.{name}'
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A186 [violated] The receiver type in a call_method signature matches the runtime type of the
+    #   emitted receiver
+    # - A222 [violated] For every Tensor method X with callable torch.X, torch.X(self, *args, **kw)
+    #   == self.X(*args, **kw)
+    # - A599 [violated] Forwarding torch.Tensor.X to torch.X preserves argument meaning (self is
+    #   torch.X's first argument)
+    # - A607 [violated] For every forwarded Tensor.X, x.X(*a, **k) == torch.X(x, *a, **k)
     @classmethod
     def _get_qualified_name_of_call_method(cls, node_target: str, node: torch.fx.Node) -> str:
         """

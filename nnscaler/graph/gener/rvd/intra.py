@@ -136,6 +136,12 @@ class IntraTransition:
         rvd[0], rvd[1] = rvd[0] // chunks, rvd[1] * chunks
         return rvd, VChunkPrim
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A14 [violated] Every edge in the intra RVD graph changes exactly one factor by an integer
+    #   multiple k and the paired factor by the same k (src[decd] == dst[decd]*k and dst[incd] ==
+    #   src[incd]*k).
+    # - A518 [violated] Every accepted intra hop has src[decd] % dst[decd] == 0 and dst[incd] %
+    #   src[incd] == 0 (whole-number factor), so chunks = src[decd]//dst[decd] reproduces dst
     @staticmethod
     def transitionable(src_rvd: TRVD, dst_rvd: TRVD) -> Optional[Callable]:
         """
@@ -171,6 +177,9 @@ class IntraTransition:
             trans_fn = IntraTransition.r2v
         return trans_fn
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A132 [violated] Every collective emitted by an intra-RVD adapter spans at least 2 ranks
+    #   (chunks >= 2)
     @staticmethod
     def transition(src_layout: RVDLayout, dst_rvd: TRVD) -> List[Tuple[RVDLayout, List[IRAdapterPrim]]]:
         """
@@ -330,6 +339,11 @@ class IntraPathFinder:
         assert align, f"Fail to align devices of backup plan at right side: {rep} -> {dst}"
         return lprims + rprims
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A15 [violated] A successful align of the final layout (labels + devices) implies the
+    #   primitive chain realises the labelled slices.
+    # - A69 [violated] A path accepted by device_align realises the labelled output slices (correct
+    #   shape and values) at runtime
     @staticmethod
     def device_align(ilayout: RVDLayout, olayout: RVDLayout,
                      rvd_path: Tuple[TRVD, ...], _all_prims: Optional[None] = None) -> Tuple[bool, List[IRAdapterPrim]]:
@@ -372,6 +386,9 @@ class IntraPathFinder:
                     return True, ret_prims
             return False, []
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A519 [held] For a consumer layout with V==1, no optimal path contains an R->V (VChunkPrim)
+    #   hop
     @staticmethod
     def get_optimal_path(ftensor, src_rvd: TRVD, dst_rvd: TRVD,
                          cost_fn: Optional[Callable] = None) -> Tuple[TRVD]:
@@ -447,6 +464,8 @@ class IntraPathFinder:
         # print(f'get optimal path from {src_rvd} -> {dst_rvd}: {rvds}')
         return rvds
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A521 [violated] get_backup_path concatenates two path sequences of the same type
     @staticmethod
     def get_backup_path(ftensor: IRFullTensor, src_rvd: TRVD, dst_rvd: TRVD,
                         cost_fn: Optional[Callable] = None) -> Tuple[TRVD]:
@@ -487,6 +506,10 @@ class IntraPathFinder:
             devices.add(tuple(t.device[0] for t in rvd.mat.flatten()))
         return devices
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A67 [violated] No chosen optimal path contains an edge whose decreased and increased factors
+    #   differ by a non-integer ratio
+    # - A133 [violated] Building the RVD graph for ndevs devices never raises for any ndevs
     @staticmethod
     def init_graph(ftensor: IRFullTensor, ndevs: int, cost_fn: Optional[Callable] = None) -> Tuple[List[TRVD], np.ndarray]:
         """
@@ -573,6 +596,8 @@ class IntraPathFinder:
         return prim.volume() + 1 # 1 is hop penalty
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A68 [violated] IntraAutoPlacer.auto_place/advice is reachable from parallelize
 class IntraAutoPlacer:
 
     @staticmethod

@@ -157,6 +157,9 @@ def _extract_tensor_metadata(result: torch.Tensor) -> TensorMetadata:
     return TensorMetadata(shape, dtype, requires_grad, stride, memory_format, is_quantized, qparams, get_dynamic(result))
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A229 [violated] tensor_meta of a node whose value is a user typing.NamedTuple contains
+#   TensorMetadata, not raw tensors or ConcreteProxy
 def extract_metadata(results: Any, node: Node):
     if results is not EmptyResult:
         res = tuple(results) if isinstance(results, (DICT_KEYS_TYPE, DICT_VALUES_TYPE, DICT_ITEMS_TYPE)) else results

@@ -12,6 +12,9 @@ import traceback
 from typing import List, Tuple, Optional
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A594 [violated] The instruction found by get_instructions(1) in ConcreteProxy protocol methods
+#   is the user bytecode that triggered the protocol call
 def get_instructions(back_times=1) -> Tuple[List[dis.Instruction], int]:
     """
     Get the instructions of the (back_times)-th frame from the bottom.

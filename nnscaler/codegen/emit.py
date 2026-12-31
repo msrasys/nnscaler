@@ -105,6 +105,11 @@ def collect_known_vids(
                 collect_known_vids(f'{var_name}[{k!r}]', v, known_vids, shape_sources, vid_to_svar)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A437 [violated] The receiver shape computed from sym_expr equals the runtime shape of the moved
+#   tensor
+# - A442 [held] The move shape for an intersection chunk equals runtime_full // (traced_full /
+#   traced_chunk)
 def resolve_prim_shape_expr(
     prim: ShapeCommPrim,
     known_vids: Dict[int, str],
@@ -166,6 +171,13 @@ class IRValue:
         return self.name
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A499 [violated] Every literal returned by _safe_repr_value is a valid Python expression in the
+#   generated module's namespace
+# - A507 [violated] Every non-IR value accepted by the isinstance whitelist has a repr that is a
+#   valid literal in the gencode namespace
+# - A611 [violated] repr() of every whitelisted constant evaluates back to the same value in the
+#   gencode namespace
 def _safe_repr_value(val: Any, prefix_attr: Optional[str] = None,
     *,
     strip_star: bool = True,
@@ -256,6 +268,9 @@ class CodeEmission:
         """
         return repr(_safe_repr_value(val, prefix_attr, strip_star=strip_star))
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A506 [violated] Every graph output rendered into a 'return' statement evaluates in the
+    #   gencode namespace to a value equal to (and of the same type as) the traced output
     def complex_name(self, val: Any, prefix_attr: Optional[str]=None) -> str:
         """
         Return the val name with complex data type over IRObject
@@ -339,6 +354,10 @@ class FuncEmission(CodeEmission):
         outputs = self.return_name(node.outputs())
         return [f'{outputs} = next({self.tensor_name(node.input(0))})']
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A220 [violated] Attribute tensors in kwargs are rendered with prefix_attr (self.).
+    # - A316 [held] Tensor kwargs are emitted by bare local name {name}_{tid}, without the self.
+    #   attribute prefix
     def emit_fnode(self, node: IRFwOperation, runtime_devid: int, plan_ndevs: int, runtime_ndevs: int,
                    prefix_attr: str = None, *, share_scale_unit_code: bool = False) -> List[str]:
         """Emit forward node code
@@ -488,6 +507,13 @@ class FuncEmission(CodeEmission):
     def shape_arg_name(prim_idx: int) -> str:
         return f'_shape_{prim_idx}'
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A320 [violated] A custom autograd adapter with several local inputs is called with unpacked
+    #   arguments matching its forward signature
+    # - A324 [violated] A custom autograd adapter call passes one positional argument per adapter
+    #   input
+    # - A496 [held] A pending async prim output is waited before any later prim in the same adapter
+    #   consumes it, so a producer-side all_gather followed by move has no window
     def emit_adapter(self, node: IRAdapter, prefix_attr: Optional[str] = None,
                      async_op: bool = False, autograd_extra_args: Optional[List[str]] = None,
                      use_shape_args: bool = False) -> List[str]:
@@ -574,6 +600,12 @@ class FuncEmission(CodeEmission):
         tnames : Generator = (self.tensor_name(t) for t in tensors)
         return f'nnscaler.runtime.executor.release_storage({", ".join(tnames)})'
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A327 [violated] The segment holding the loss gets the loss in output_tensors for backward
+    # - A335 [violated] Every forward output whose grad is a backward input appears in
+    #   output_tensors (grads of distinct outputs are distinct)
+    # - A347 [inconclusive] No accepted flat-graph plan puts two same-grad value pieces in one
+    #   segment's outputs with a live downstream segment
     def get_backward_callsite_io_tensors(
         self, bwop: IRCell
     ) -> Tuple[List[IRSubTensor], List[IRSubTensor], List[IRSubTensor], List[IRSubTensor]]:

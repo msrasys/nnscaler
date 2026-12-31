@@ -340,7 +340,18 @@ def create_wrapped_leaf_class(clz, *, replace_cls: Optional[Callable]=None, defa
     return clz_wrapper_clz
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A285 [held] Each read of a registered parameter/buffer gives a fresh get_attr proxy of the
+#   current value
+# - A293 [violated] Attribute reads during tracing follow type(mod).__mro__ like eager Python
 def create_wrapped_module_getattribute(tracer: 'ConcreteTracer'):
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A286 [violated] A tensor attribute that aliases (views) a registered buffer is resolved to
+    #   that buffer's IR tensor, not to a separate attribute
+    # - A301 [violated] A plain-attribute tensor that aliases a parameter's storage keeps aliasing
+    #   it in the parallel module.
+    # - A582 [held] List attributes of a module are traced as get_attr, so indexing them with a
+    #   dynamic int is runtime
     @functools.wraps(orig_func.torch_module_getattribute)
     def module_getattribute_wrapper(mod, attr):
         global TEMP_CALL_ORIGIN
@@ -508,6 +519,8 @@ def create_wrapped_autograd_apply(default_tracer: 'ConcreteTracer'):
     return agfunc_apply_wrapper
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A560 [violated] The traced map keeps Python's lazy iterator semantics.
 class map_wrapper_clz:
     # used to track the original class
     _fx_wrapped_ori_clz = orig_func.map
@@ -569,6 +582,9 @@ class enumerate_wrapper_clz:
     # used to track the original class
     _fx_wrapped_ori_clz = orig_func.enumerate
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A568 [violated] The values enumerate yields during tracing stay traced (proxies) whenever
+    #   the same values would stay traced under plain iteration
     def __new__(cls, iterable, start=0):
         count = start
         for elem in iterable:
@@ -635,6 +651,10 @@ class torch_autocast_wrapper_clz:
 wrapped_cls_to_orig_cls[torch_autocast_wrapper_clz] = orig_func.torch_autocast
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A294 [violated] The torch._assert patch behaves like torch._assert
+# - A569 [violated] The torch._assert replacement accepts the torch._assert(condition, message)
+#   signature and behaves like an assert
 @functools.wraps(orig_func.torch_assert)
 def torch_assert_wrapper(condition, message):
     if orig_func.isinstance(condition, cct.ConcreteProxy):
@@ -702,6 +722,8 @@ def id_wrapper(obj):
         return orig_func.id(obj)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A295 [violated] Every callable in a module __dict__ is hashable
 def autowrap_check(tracer: 'ConcreteTracer', frame_dict : Dict[str, Any]):
     """
     Some methods, like `math.sqrt` are common enough we want to automatically wrap them as we see them.

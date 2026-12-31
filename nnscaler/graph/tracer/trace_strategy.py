@@ -184,6 +184,8 @@ class BaseTraceStrategy:
             raise ValueError(f'unsupported device type: {device}')
         return module
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A146 [held] Moving inputs to the trace device keeps mark_dynamic dims (fix #1).
     @staticmethod
     def _place_tensors_to(*args, device: str) -> Tuple[Any]:
         # In most cases, device placement operation keeps the source tensor's `requires_grad` attributes.
@@ -344,6 +346,8 @@ class CudaStrategy(BaseTraceStrategy):
         super().__init__(tracer, 'cuda')
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A257 [held] The meta trace leaves the user's module state untouched.
 class MetaStrategy(BaseTraceStrategy):
     """
     Meta strategy, run target is on meta, intermediate results are on meta.
@@ -394,6 +398,15 @@ class MetaStrategy(BaseTraceStrategy):
             raise RuntimeError(meta_guidance(_target_name(target))) from exc
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A289 [inconclusive] The default trace strategy runs in-place ops on copies so that module state
+#   is not mutated by the trace
+# - A462 [inconclusive] Under cuda_run_cpu_offload on a real GPU, function and method in-place
+#   writes go to a CUDA copy (x.to('cuda')), so only call_module (mod.cuda()/mod.cpu()) leaks.
+# - A477 [violated] The trace executes the forward with the same values as eager, including module
+#   state written in place earlier in the same forward.
+# - A484 [held] A Python float computed in the trace from a buffer (1/float(nbt)) reaches the
+#   generated code as a runtime value, not as a traced constant.
 class CudaRunCpuOffloadStrategy(BaseTraceStrategy):
     """
     This is the previous tracer run target logic (nnscaler <= v0.2).
@@ -415,6 +428,9 @@ class CudaRunCpuOffloadStrategy(BaseTraceStrategy):
             _logger.info(f'tracing {target} on cuda failed, try to trace on cpu, error message is: {str(e)}')
             return self._run_call_function_on(target, args, kwargs, 'cpu')
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A266 [held] On GPU, in-place ops on root buffers during the trace do not mutate the user's
+    #   module.
     def run_call_method(self, target: Target, args: Tuple[Any], kwargs: Dict[str, Any]) -> Tuple[Any, Tuple, Dict]:
         try:
             result, args_cuda, kwargs_cuda = self._run_call_method_on(target, args, kwargs, device='cuda')

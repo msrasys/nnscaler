@@ -613,6 +613,9 @@ class StepwiseConfig:
                 # last segment: `cur` holds for all remaining steps
                 return step + remaining // cur, remaining % cur
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A534 [held] Per-epoch step counts equal the grouping done by _global_batch_iterator for int
+    #   and dict update_freq, including partial last steps
     @staticmethod
     def steps_per_period(
         config: Union[int, Dict[int, int]],

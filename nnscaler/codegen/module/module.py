@@ -41,6 +41,11 @@ from nnscaler import __version__ as runtime_version
 _logger = logging.getLogger(__name__)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A553 [violated] Every module referenced by an emitted IRPyFunc signature is imported in the
+#   generated code
+# - A596 [violated] Every module referenced by an emitted IRPyFunc signature is imported in the
+#   generated file
 class ModuleCodeGen(FuncEmission):
     """
     Generate module code
@@ -93,6 +98,11 @@ class ModuleCodeGen(FuncEmission):
     # `torch.autograd.Function` adapters, which have no `self`.
     AUTOGRAD_SCALE_UNIT_INDEX_ARG = 'scale_unit_index'
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A184 [violated] Every leading module name of an emitted IRPyFunc signature is imported by
+    #   the gencode
+    # - A610 [violated] Every module prefix of an emitted IRPyFunc signature (math., numpy.) is
+    #   imported in the generated module
     def __init__(
         self,
         execplan: ExecutionPlan,
@@ -214,6 +224,14 @@ class ModuleCodeGen(FuncEmission):
         """Leading arguments of custom autograd adapter calls (see `scale`)."""
         return ['self.scale_unit_index'] if self.share_scale_unit_code else None
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A32 [violated] Every per-nmicros execution plan of a multi-scheduler module contains the
+    #   same weight reducers (intra-graph and scale-unit).
+    # - A48 [violated] All weights put into one DP rest-reducer have the same replication count
+    #   across the scale unit (assumed by gnorm's per-seq nreplicas).
+    # - A78 [held] The known multi-sched DP bug needs parameters that are outside graph reducers
+    # - A123 [held] DP peers of one plan device run identical code, so the order of their
+    #   add_scale_reducers reducer params is identical.
     def add_scale_reducers(self):
         """
         Insert reducers to for scale scenario
@@ -267,6 +285,13 @@ class ModuleCodeGen(FuncEmission):
             for reducer in IRWeightReducer.from_weights(rest_params_partitioned, device):
                 self.execplan.at(device).append(reducer)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A138 [held] Every process group that wrap_batchnorm2d_func asks for at runtime has been
+    #   created on all ranks by init_groups.
+    # - A457 [held] All reducer, ZeRO sub/cross, adapter and singleton groups used at runtime by a
+    #   generated module are created up front on every rank in init_groups.
+    # - A469 [held] Every non-WORLD group that wrap_batchnorm2d_func requests at runtime is in
+    #   comm_groups.
     def get_comm_groups(self):
         """
         Scale the communication groups to multiple devices
@@ -410,6 +435,11 @@ class ModuleCodeGen(FuncEmission):
             return segment
         return node
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A74 [held] The deduplicated node sequence of repr_execplan has every segment/adapter/reducer
+    #   that any other plan's schedule code calls
+    # - A77 [inconclusive] use_multi_streams / cuda_sync_required from repr_execplan hold for all
+    #   plans
     def gen(
         self,
         device: int,
@@ -852,6 +882,9 @@ class ModuleCodeGen(FuncEmission):
         self._init_attributes(node, attr_meta_map)
         return attr_meta_map
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A273 [held] Two sub-tensor attributes of one buffer on the same rank are both initialised
+    #   and reloaded from a merged checkpoint.
     def _init_attributes(self, node: IRCell, attr_meta_map: Dict[str, Any]):
         psign = (
             "self.register_parameter('{name}', "
@@ -921,6 +954,14 @@ class ModuleCodeGen(FuncEmission):
                 self._init_attributes(sub_node, attr_meta_map)
         return
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A75 [held] The bucket order from param_first_used_pos is the same for every nmicros
+    # - A82 [violated] All ranks of one reducer call add_param with the same parameters in the same
+    #   order (same flat buffer layout)
+    # - A122 [violated] All ranks of one Reducer call add_param in the same order (the bucket layout
+    #   must be identical across ranks).
+    # - A201 [held] When both ranks use the reducer params in the same first-use order, add_param
+    #   order (bucket layout) is identical across ranks.
     def init_reducer(self,
         node: IRWeightReducer,
         device: int,
@@ -986,6 +1027,17 @@ class ModuleCodeGen(FuncEmission):
         add_code = reducer_add.format(reducer=reducer_name)
         self.model_init_statements.append(add_code)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A41 [held] After an RC group, only region inputs with lifetime < line of the last region
+    #   node are deleted; inputs whose last use is the last region node are never deleted in the
+    #   outer scope (memory only, not correctness).
+    # - A58 [held] Adapters produced inside a recompute group are emitted inside the same recompute
+    #   function
+    # - A116 [violated] Every rank taking part in a differentiable collective adapter that sits
+    #   inside a recompute checkpoint replays that collective in backward exactly when the other
+    #   participating ranks do.
+    # - A261 [held] Nodes of a recompute group are emitted in graph order, and a dead in-place node
+    #   on a view stays before the base's reader, inside or right after the checkpoint
     def emit_segment(self, segment: IRSegment, runtime_devid: int) -> List[str]:
         """
         Emit IRSegment code.
@@ -1057,6 +1109,13 @@ class ModuleCodeGen(FuncEmission):
 
         return codes
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A343 [violated] Under ZeRO-3 the output of a param-reading op never aliases the parameter
+    #   object, so postevict_param after the op cannot change the output
+    # - A348 [violated] The output of an op with param inputs never aliases the parameter object, so
+    #   rebinding param.data after the op leaves the output unchanged
+    # - A356 [violated] The 'order' passed to backward_prefetch_param / backward_postevict_param is
+    #   monotone over the segment
     def _emit_nodes(self, nodes: List[IRCell], lifecycle: LifeCycle, runtime_devid: int) -> List[str]:
         """
         Emit code to invoke operations and adapter,
@@ -1261,6 +1320,16 @@ class ModuleCodeGen(FuncEmission):
 
         return node_codes
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A113 [violated] The backward replay of a recompute group sees the same input values as its
+    #   forward execution.
+    # - A313 [violated] The module state a recompute region reads at replay time equals its value at
+    #   the original forward.
+    # - A513 [violated] Every value read by def recompute is either an explicit checkpoint input or
+    #   immutable until backward.
+    # - A517 [violated] A recompute run emitted for a device has at least one output
+    # - A527 [held] A recompute group whose inputs are all attributes is emitted as a valid
+    #   zero-argument checkpoint.
     def _emit_recompute(self, nodes: Tuple[IRCell], inputs: List[IRSubTensor], outputs: List[IRSubTensor],
                         lifecycle: LifeCycle, runtime_devid: int) -> List[str]:
         """
@@ -1322,6 +1391,11 @@ class ModuleCodeGen(FuncEmission):
 
         return codes
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A275 [held] num_segments only counts segments whose use of the param produces a gradient
+    #   (detach / no_grad uses excluded)
+    # - A276 [violated] An IR param use counted as gradient-producing is reached by runtime autograd
+    #   from the segment outputs
     def _get_param_first_used_pos(self, segment: IRSegment) -> Dict[IRFullTensor, int]:
         """
         Get the first gradient-producing use's node index for each parameter.

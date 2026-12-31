@@ -152,6 +152,8 @@ class SplitAllGather(torch.autograd.Function):
         return grad, None, None
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A81 [violated] Adapter outputs do not alias tensors that other consumers hold
 def split_allgather(tensor, dim: int, ranks: Tuple[int]) -> torch.Tensor:
     return SplitAllGather.apply(tensor, dim, ranks)
 

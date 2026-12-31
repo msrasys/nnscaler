@@ -262,6 +262,9 @@ def _get_1f1b_rank_ops(
     return rank_ops
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A421 [held] For every accepted zero_bubble (n, k, p), each stage gets exactly one F, I and W per
+#   microbatch, in dependency and FIFO order
 def _add_bubbles_to_actions(
     actions: Dict[int, List[Optional[_Action]]],
     pp_group_size: int,
@@ -422,6 +425,9 @@ def _add_bubbles_to_actions(
 # ScheduleInterleaved1F1B._calculate_single_rank_operations and
 # ScheduleInterleavedZeroBubble._calculate_single_rank_operations:
 # https://github.com/pytorch/pytorch/blob/v2.10.0/torch/distributed/pipelining/schedules.py
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A34 [held] With microbatches_per_round > pp_group_size (nmicros=3, 2 groups) each local stage
+#   still gets every microbatch's F/I/W exactly once, in order.
 def _calculate_single_rank_operations(self, rank, enable_zero_bubble=False):
     def get_rank_warmup_ops(rank):
         # Warms up operations for last stage

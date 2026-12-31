@@ -35,6 +35,9 @@ class OperatorTransformer(TrackedTransformer):
             ast.IsNot: 'is_not', # operator.is_not
             ast.In: 'contains',  # operator.contains
     }
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A188 [held] The ifexpr rewrite of a call-free IfExp equals the IfExp when both branches are
+    #   side-effect-free
     def visit_IfExp(self, node: ast.IfExp):
         # only handle self.training case
         # Attribute(value=Name(id='self', ctx=Load()), attr='training', ctx=Load())
@@ -85,6 +88,8 @@ class OperatorTransformer(TrackedTransformer):
             )
         )
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A189 [held] not/in on data-dependent proxies stay evaluated at runtime (not folded)
     def visit_UnaryOp(self, node: ast.UnaryOp):
         if orig_func.isinstance(node.op, ast.Not):
             self.modified = True
@@ -96,6 +101,8 @@ class OperatorTransformer(TrackedTransformer):
         else:
             return self.generic_visit(node)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A189 [held] not/in on data-dependent proxies stay evaluated at runtime (not folded)
     def visit_Compare(self, node: ast.Compare):
         if not any(orig_func.isinstance(op, (ast.Is, ast.IsNot, ast.In, ast.NotIn)) for op in node.ops):
             return self.generic_visit(node)
@@ -129,12 +136,17 @@ class OperatorTransformer(TrackedTransformer):
         return self.generic_visit(ret_node)
 
 
+# nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+# - A542 [violated] super() inside a method body is equivalent to super(self.__class__, self)
 class SuperTransformer(TrackedTransformer):
     """
     Convert super() to super(self.__class__, self)
     Because in Patcher, we only patch funtions (instead of class).
     super() is not supported for a standalone function.
     """
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A153 [violated] super(self.__class__, self) is equivalent to zero-arg super() inside the
+    #   defining class's method
     def visit_Call(self, node: ast.Call):
         if orig_func.isinstance(node.func, ast.Name) and node.func.id == 'super' and orig_func.len(node.args) == 0:
             self.modified = True
@@ -213,6 +225,28 @@ class OperatorPatcher:
         else:
             return self.patch_func_helper(func_or_module)
 
+    # nnhunt assertions (written by LLM testing agents for this commit; see nnhunt/ASSERTIONS.md):
+    # - A144 [violated] A patched function behaves like the original for every call, including calls
+    #   that rely on default arguments (__defaults__/__kwdefaults__ preserved).
+    # - A154 [violated] the rebuilt function computes the same value as the original function object
+    # - A155 [violated] the function source rebuilt at module level compiles under the same compiler
+    #   flags/scopes as the original
+    # - A156 [violated] global reads in the rebuilt function see the live module globals
+    # - A543 [violated] Any FunctionType with a non-torch __module__ can be recompiled at module
+    #   level, with its closure cells passed as globals
+    # - A544 [held] Rebuilding torch.utils._contextlib decorate_context / generator_context keeps
+    #   the grad mode of the traced ops
+    # - A557 [violated] A closure variable read by a rebuilt function equals the live cell value at
+    #   the moment of the read (not at the moment of the call).
+    # - A558 [violated] Re-exec'ing a def at module scope preserves its default argument values and
+    #   scoping (nonlocal, class-body names).
+    # - A559 [violated] Every closure cell is non-empty when a nested function is called.
+    # - A561 [violated] The rebuilt function's parameters keep the caller's values (injected helper
+    #   names do not collide with user names).
+    # - A606 [violated] every user-level Python code executed during tracing is operator-patched
+    #   (in/not/is rewritten)
+    # - A614 [violated] Every user Python code reachable from forward is executed in its patched
+    #   form (not/is/in rewritten, nested calls via patch_run)
     def patch_func_helper(self, func):
         """
         Patch a function here means we will modify the function source code and recompile to a new one.
